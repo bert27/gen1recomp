@@ -1635,6 +1635,53 @@ function Loader:_api(mod)
       return { available = function() return false end,
                run = refuse, poll = refuse, release = refuse, cancel = refuse }
     end)(),
+    -- Native mesher (TERRARIUM), behind the "mesh" permission the player
+    -- sees in the mod manager.  The engine owns the native library -- a mod
+    -- never sees ffi, cdata, pointers or paths, it only receives numbers,
+    -- strings and ByteData (see src/mods/NativeMesher.lua).  available()
+    -- answers false without the permission (a probe stays quiet) or
+    -- without the library; the calls that would do something name the
+    -- missing permission instead, the way the steps gate does.  Either way
+    -- the mod keeps its Lua mesher as fallback.
+    mesher = (function()
+      local NativeMesher = engineRequire("src.mods.NativeMesher")
+      local api = NativeMesher and NativeMesher.api
+      if mod.manifest.permissionSet.mesh and api then
+        return {
+          available = function() return api.available() end,
+          version = function() return api.version() end,
+          loadError = function() return api.loadError() end,
+          terrainInto = function(_, ...) return api.terrainInto(...) end,
+          wallsInto = function(_, ...) return api.wallsInto(...) end,
+          waterInto = function(_, ...) return api.waterInto(...) end,
+          roofsInto = function(_, ...) return api.roofsInto(...) end,
+          quadsInto = function(_, ...) return api.quadsInto(...) end,
+          fillQuadIndices = function(_, ...) return api.fillQuadIndices(...) end,
+          maxQuads = function(_, ...) return api.maxQuads(...) end,
+          maxWallQuads = function(_, ...) return api.maxWallQuads(...) end,
+          maxRoofQuads = function(_, ...) return api.maxRoofQuads(...) end,
+          maxWaterQuads = function(_, ...) return api.maxWaterQuads(...) end,
+          setThreads = function(_, ...) return api.setThreads(...) end,
+          numThreads = function() return api.numThreads() end,
+        }
+      end
+      local function refuse()
+        error(('[%s] mod.mesher needs the "mesh" permission in '
+          .. "manifest.json"):format(modId), 2)
+      end
+      -- version/loadError answer nil without the permission instead of
+      -- refusing: a probe stays quiet, and the full load detail (which
+      -- names filesystem paths) never leaks to an unpermissioned mod.
+      return { available = function() return false end,
+               version = function() return nil end,
+               loadError = function() return nil end,
+               terrainInto = refuse, wallsInto = refuse, waterInto = refuse,
+               roofsInto = refuse, quadsInto = refuse,
+               fillQuadIndices = refuse, maxQuads = refuse,
+               maxWallQuads = refuse, maxRoofQuads = refuse,
+               maxWaterQuads = refuse, setThreads = refuse,
+               numThreads = refuse }
+    end)(),
     -- namespaced per mod; M11 backs these with save.modData /
     -- options.modOptions, the shape mods compile against is already final
     save = {
