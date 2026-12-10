@@ -221,6 +221,39 @@ bundle_shader_bridge() {
   warn "$name not found: this build can run converted presets but not CONVERT new ones (set $var or install cargo)"
 }
 
+# TERRARIUM native mesher (libterrarium_mesher).  Same shape as
+# bundle_shader_bridge, but the crate is NOT vendored here: its source of
+# truth is native/terrarium_mesher/ in bert27/pokemon3d, so a build points
+# at a prebuilt library (TERRARIUM_MESHER_<PLAT>, dist/native/<plat>/, or
+# TERRARIUM_MESHER) instead of cargo-building it.  A build without it still
+# runs -- mods keep their Lua mesher, the facade answers available() == false.
+bundle_terrarium_mesher() {
+  local dest="$1" name="$2" plat="$3"
+  local src="" var
+  [ -n "$plat" ] || fail "bundle_terrarium_mesher: no platform key for $name"
+
+  var="TERRARIUM_MESHER_$(printf '%s' "$plat" | tr 'a-z-' 'A-Z_')"
+  eval "src=\${$var:-}"
+
+  if [ -z "$src" ] && [ -f "$DIST/native/$plat/$name" ]; then
+    src="$DIST/native/$plat/$name"
+  fi
+  if [ -z "$src" ] && [ -n "${TERRARIUM_MESHER:-}" ]; then
+    src="$TERRARIUM_MESHER"
+  fi
+
+  if [ -n "$src" ] && [ -f "$src" ]; then
+    mkdir -p "$dest"
+    cp "$src" "$dest/$name"
+    say "bundled $name for the TERRARIUM native mesher ($plat)"
+    return 0
+  fi
+  if [ "${TERRARIUM_MESHER_REQUIRED:-}" = "1" ]; then
+    fail "$name ($plat) not found: set $var or stage it at dist/native/$plat/$name"
+  fi
+  warn "$name not found: this build runs the Lua mesher (set $var or stage a prebuilt library to enable the native one)"
+}
+
 build_mac() {
   say "building macOS app"
   local love_app="${LOVE_APP:-/Applications/love.app}"
@@ -234,6 +267,7 @@ build_mac() {
   find "$out_app/Contents/Resources" -maxdepth 1 -name '*.love' -delete
   cp "$LOVE_FILE" "$out_app/Contents/Resources/game.love"
   bundle_shader_bridge "$out_app/Contents/MacOS" "liblibrashader_bridge.dylib" mac
+  bundle_terrarium_mesher "$out_app/Contents/MacOS" "libterrarium_mesher.dylib" mac
 
   local plist="$out_app/Contents/Info.plist"
   /usr/libexec/PlistBuddy -c "Set :CFBundleName $APP_NAME" "$plist" 2>/dev/null \
