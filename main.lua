@@ -905,6 +905,12 @@ function love.load(args)
   -- rooms still work, wss:// just won't.
   pcall(function() require("src.net.Gen1Tls").install() end)
 
+  -- Load the TERRARIUM native mesher (libterrarium_mesher) before mods
+  -- boot, so permissioned mods get it as mod.mesher.  No library / no FFI
+  -- is fine -- mods keep their Lua mesher, the facade just answers
+  -- available() == false.  See src/mods/NativeMesher.lua.
+  pcall(function() require("src.mods.NativeMesher").install() end)
+
   -- NX fused mounts are unreliable for the blue|yellow cache overlay: wrap
   -- the love loaders once so every generated-asset read falls back to the
   -- versioned save-dir copy.  Never installed on desktop/Android/iOS.
