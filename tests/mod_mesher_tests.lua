@@ -67,10 +67,25 @@ for _, name in ipairs({
   "available", "version", "loadError", "terrainInto", "wallsInto",
   "waterInto", "roofsInto", "quadsInto", "fillQuadIndices", "maxQuads",
   "maxWallQuads", "maxRoofQuads", "maxWaterQuads", "setThreads",
-  "numThreads",
+  "numThreads", "resolveChunk",
 }) do
   check(type(api[name]) == "function", "api exposes " .. name)
 end
+local rcBad, rcBadErr = api.resolveChunk(nil)
+check(rcBad == nil and type(rcBadErr) == "string",
+  "resolveChunk(nil) fails soft (nil, err)")
+local rcBad2, rcBadErr2 = api.resolveChunk({})
+check(rcBad2 == nil and type(rcBadErr2) == "string",
+  "resolveChunk({}) fails soft (nil, err)")
+local rcBad3, rcBadErr3 = api.resolveChunk({
+  map = { tileAt = function() return 44 end,
+          isGrassCell = function() return false end },
+  S = { shapeAt = {}, tileAt = {} }, tw = 1, th = 1, r = 0,
+  waterShore = { heightAt = function() return 0 end,
+                 bedAt = function() return -6 end },
+})
+check(rcBad3 == nil and type(rcBadErr3) == "string",
+  "resolveChunk without map.tileset fails soft (nil, err)")
 local nq, qerr = api.terrainInto({ 44 }, { 0 }, nil, 1, 1, nil, nil, nil)
 if haveLib then
   check(nq == 1 and qerr == 0,
@@ -126,9 +141,12 @@ return function(mod)
   probe.callOk = ok
   probe.callQuads = r1
   probe.callErr = r2
-  mod.content.pokemon:register("MESHER_WITH", { name = ("a=%s v=%s e=%s call=%s q=%s"):format(
+  local okR, rR1, rR2 = pcall(function() return mod.mesher:resolveChunk(nil) end)
+  probe.resolveNil = (okR and rR1 == nil and type(rR2) == "string") and "soft" or "BAD"
+  mod.content.pokemon:register("MESHER_WITH", { name = ("a=%s v=%s e=%s call=%s q=%s rc=%s"):format(
     tostring(probe.available), tostring(probe.version),
-    tostring(probe.loadError), tostring(probe.callOk), tostring(probe.callQuads)) })
+    tostring(probe.loadError), tostring(probe.callOk), tostring(probe.callQuads),
+    tostring(probe.resolveNil)) })
 end
 ]],
   ["mods/withoutmesh/manifest.json"] = [[{"id":"withoutmesh","name":"withoutmesh","version":"1.0.0","entry":"main.lua"}]],
@@ -140,9 +158,12 @@ return function(mod)
   probe.loadError = mod.mesher:loadError()
   local ok, err = pcall(function() return mod.mesher:terrainInto({ 44 }, { 0 }, nil, 1, 1, nil, nil, nil) end)
   probe.refused = (not ok) and tostring(err):find('"mesh" permission', 1, true) ~= nil
-  mod.content.pokemon:register("MESHER_WITHOUT", { name = ("a=%s v=%s e=%s refused=%s"):format(
+  local okR, errR = pcall(function() return mod.mesher:resolveChunk({}) end)
+  probe.resolveRefused = (not okR) and tostring(errR):find('"mesh" permission', 1, true) ~= nil
+  mod.content.pokemon:register("MESHER_WITHOUT", { name = ("a=%s v=%s e=%s refused=%s rcrefused=%s"):format(
     tostring(probe.available), tostring(probe.version),
-    tostring(probe.loadError), tostring(probe.refused)) })
+    tostring(probe.loadError), tostring(probe.refused),
+    tostring(probe.resolveRefused)) })
 end
 ]],
 }
@@ -179,6 +200,10 @@ check(withoutName:find("e=nil", 1, true) ~= nil,
   "unpermissioned mod sees loadError() == nil (no path leak)")
 check(withoutName:find("refused=true", 1, true) ~= nil,
   "unpermissioned mod call refuses naming the mesh permission")
+check(withName:find("rc=soft", 1, true) ~= nil,
+  "permissioned mod resolveChunk(nil) fails soft through the Loader")
+check(withoutName:find("rcrefused=true", 1, true) ~= nil,
+  "unpermissioned mod resolveChunk refuses naming the mesh permission")
 
 -- ------- native smoke test (only with a real library)
 if haveLib then
@@ -205,6 +230,34 @@ if haveLib then
     { 44 }, { 0 }, nil, 0, 2, nil, nil, nil)
   check(badQ == nil and type(badErr) == "string",
     "terrainInto rejects width 0")
+  local k11 = (0 + 64) * 4096 + (0 + 64)
+  local spec = {
+    map = { tileAt = function() return 44 end,
+            isGrassCell = function() return false end,
+            tileset = { tilesPerRow = 16, imageWidth = 128,
+                        imageHeight = 48 } },
+    S = { shapeAt = { [k11] = { class = "ground", art = "flat", h = 0 } },
+          tileAt = { [k11] = 44 }, skip = {}, covered = {}, runs = {},
+          ground = {}, outdoor = true, hideBareRing = false, voidTile = 3 },
+    tw = 1, th = 1, r = 0, isUrban = false, isBeach = false,
+    waterShore = { heightAt = function() return 0 end,
+                   bedAt = function() return -6 end, DEEP = 6,
+                   spans = {}, SPAN = { class = "ground", art = "flat", h = 0 },
+                   shore = {}, clear = {} },
+    grassBaseShade = 0.72, waterBase = -2, tick = function() end, masks = nil,
+  }
+  local blocks, rcErr = NativeMesher.api.resolveChunk(spec)
+  check(blocks ~= nil, "resolveChunk on a flat 1x1 grid returns blocks: "
+    .. tostring(rcErr))
+  if blocks then
+    local total = 0
+    for _, b in ipairs(blocks) do total = total + b.n end
+    check(total == 1, "resolveChunk on a flat 1x1 grid emits exactly 1 quad")
+    local blocks2 = NativeMesher.api.resolveChunk(spec)
+    local total2 = 0
+    for _, b in ipairs(blocks2 or {}) do total2 = total2 + b.n end
+    check(total2 == total, "resolveChunk is deterministic on repeat")
+  end
 else
   check(true, "native smoke skipped (set TERRARIUM_MESHER_LIB to run)")
 end

@@ -24,6 +24,10 @@
 --     ByteData.  It never leaks ffi, cdata, pointers or paths to a mod.
 --   * every pass returns nQuads[, nSkipped] or nil, err.  A missing library
 --     is not a crash: available() is false and the mod keeps its Lua path.
+--   * resolveChunk(spec) runs the whole cell resolution HERE (engine Lua
+--     with FFI, same loop as the mod's MeshNativePass) and returns the
+--     finished geometry as fresh ByteData blocks; the mod never resolves
+--     in Lua and never marshals tables for this path.
 --   * the mesh itself (newMesh / setVertices / setVertexMap / draw) stays
 --     in the main thread, in the mod, as before; Rust only produces vertices.
 --   * B2 (workers) is NOT covered: a binding registered here is not visible
@@ -871,6 +875,681 @@ local function numThreads()
   return tonumber(okLib.tm_num_threads())
 end
 
+-- ============================================================================
+-- resolveChunk: resolucion de celdas EN EL MOTOR (opcion 2).
+-- ============================================================================
+-- El bucle de resolucion es el de MeshNativePass (PR #57) movido VERBATIM
+-- al Lua del motor: misma logica por celda (skipTile / normalTopTile /
+-- outdoorRemap, runs, agua, tejados, spans, mascaras), mismas rejillas
+-- cdata reutilizadas, mismo core serie. La diferencia es el contexto:
+-- aqui hay FFI (el motor capturo `ffi` al cargar, como el resto del
+-- facade) y las salidas son ByteData reutilizados por tamano (como el
+-- hook FFI reutiliza sus cdata): el mod no puede recibir cdata (sandbox)
+-- y los bloques ByteData los consume su sumidero nuevo (MeshSink, rama
+-- ByteData). Ver el CONTRATO en ensurePair: los bloques solo valen hasta
+-- la siguiente llamada.
+--
+-- Por que aqui y no en Rust (ver OPCION2_DISENO.md): el core toma
+-- rejillas YA resueltas; resolver en Rust exigiria aplanar `S` (tablas
+-- con clave + closures heightAt/bedAt) en ~20 arrays en el mod, y ese
+-- aplanado + la copia tabla->cdata cuestan lo mismo que la resolucion
+-- Lua que reemplazarian. Resolver aqui no paga marshalling: `S`,
+-- `waterShore` y `map` llegan por referencia (mismo estado Lua) y la
+-- resolucion escribe cdata directamente, como el hook FFI.
+--
+-- `spec` es el mismo ctx que MeshNativePass.tryRun, sin sinks:
+--   { map, S, tw, th, r, isUrban, isBeach, waterShore, grassBaseShade,
+--     waterBase, tick, masks }
+-- Devuelve la lista de bloques `{ target=1|2, verts, idx, n }`
+-- (target 1 = sink principal, 2 = waterSink) o `nil, err`. Todo o nada:
+-- si un pase falla no se devuelve ningun bloque. El motor no emite logs
+-- (el mod registra el estado); un spec invalido falla suave, nunca
+-- crashea el motor.
+--
+local floor = math.floor
+local ceil = math.ceil
+local min = math.min
+
+local VOLUME_TOP_SHADE = 0.85
+local GRASS_BASE_SHADE = 0.72
+local TILE_NONE = 0xFFFF
+local SHORE_NONE = -2147483648 -- TM_SHORE_NONE (i32::MIN): sin dato de orilla
+
+local function keyOf(tx, ty)
+  return (ty + 64) * 4096 + (tx + 64)
+end
+
+-- Remap outdoor de un topTile (comun a runs planos y celdas normales).
+local function outdoorRemap(topTile, S, defG, isUrban, isBeach, isForest)
+  if not S.outdoor then return topTile end
+  if topTile == 17 or topTile == 1 or topTile == 35
+     or (not isForest and topTile == 48)
+     or (not isUrban and not isBeach and topTile == 57) then
+    topTile = (isBeach and topTile == 35) and 57 or defG
+    if isUrban then topTile = 57 end
+  end
+  return topTile
+end
+
+-- Resolucion de la baldosa `g` de una celda skip (transcripcion literal
+-- de la rama skip de MeshTileGeometry.emit).
+local function skipTile(S, i, s, tile, defG, isUrban, isBeach, isForest, isPlateau)
+  local isTree = s and (s.art == "cylinder" or s.art == "canopy" or s.class == "stump")
+  local tileG = isTree and (isForest and 48 or (isPlateau and 35 or defG))
+                or (isUrban and 57 or defG)
+  local g = (type(S.ground and S.ground[i]) == "number" and S.ground[i])
+            or (S.outdoor and tileG)
+            or (not S.outdoor and type(tile) == "number" and tile)
+            or defG
+  if (not g or g == false) and S.outdoor then g = tileG end
+  if isTree and S.outdoor and not isPlateau and not isForest then g = 60 end
+  if g and isPlateau then g = 35 end
+  if S.outdoor and g and ((g >= 5 and g <= 9) or (g >= 21 and g <= 25)) then
+    g = 35
+  end
+  if S.outdoor and not isPlateau and not isTree
+     and (g == 17 or g == 1 or g == 35 or (not isUrban and not isBeach and g == 57)) then
+    g = (isBeach and g == 35) and 57 or defG
+    if isUrban then g = 57 end
+  end
+  return g
+end
+
+-- Resuelve el topTile de UNA celda normal (no skip, no tejado, no agua).
+-- El escaneo upright con autor es literal de MeshTileGeometry.emit
+-- (hasta 6 filas, misma clase, con autor).
+local function normalTopTile(S, tx, ty, k, s, tile, defG, isUrban, isBeach, isForest, isPlateau)
+  local isTree = s and (s.art == "cylinder" or s.art == "canopy" or s.class == "stump")
+  local topTile = (isTree and S.outdoor
+                   and (isForest and 48 or (isPlateau and 35 or 60)))
+                or (type(S.ground and S.ground[k]) == "number" and S.ground[k])
+                or (type(tile) == "number" and tile)
+                or defG
+  if not isTree then topTile = outdoorRemap(topTile, S, defG, isUrban, isBeach, isForest) end
+  if s.class == "void" and S.voidTile then topTile = S.voidTile end
+  if s.art == "upright" and s.authored then
+    local north, front = ty, ty
+    while ty - north < 6 do
+      local bs = S.shapeAt[keyOf(tx, north - 1)]
+      if bs and bs.authored and bs.class == s.class then
+        north = north - 1
+      else
+        break
+      end
+    end
+    while front - ty < 6 do
+      local bs = S.shapeAt[keyOf(tx, front + 1)]
+      if bs and bs.authored and bs.class == s.class then
+        front = front + 1
+      else
+        break
+      end
+    end
+    local row
+    local h = s.h or 0
+    if s.class == "table" or s.class == "desk" or s.class == "counter" then
+      row = ty
+    else
+      row = min(ty, front - floor(h * 0.125))
+      if row < north then
+        local above = S.shapeAt[keyOf(tx, north - 1)]
+        row = (above and above.authored and above.art == "upright")
+              and (north - 1) or north
+      end
+    end
+    topTile = S.tileAt[keyOf(tx, row)]
+    if topTile == nil then topTile = defG end
+  end
+  return topTile
+end
+-- Una salida por pase: ByteData fresco a la cota maxima (sin pase de
+-- conteo previo: el core corre una sola vez) o cdata si no hay love.data
+-- (harness sin LÖVE). Devuelve (objeto, punteroVerts, objetoIdx,
+-- punteroIdx); en el camino cdata objeto == puntero.
+local function newOut(ffi, nFloats, nIdx)
+  if love and love.data and love.data.newByteData then
+    local okV, bdV = pcall(love.data.newByteData, nFloats * 4)
+    local okI, bdI = pcall(love.data.newByteData, nIdx * 4)
+    if okV and bdV and okI and bdI then
+      local vPtr = dataPtr(bdV, "float")
+      local iPtr = dataPtr(bdI, "uint32_t")
+      if vPtr and iPtr then return bdV, vPtr, bdI, iPtr end
+    end
+    if okV and bdV and bdV.release then pcall(bdV.release, bdV) end
+    if okI and bdI and bdI.release then pcall(bdI.release, bdI) end
+  end
+  local vBuf = ffi.new("float[?]", nFloats)
+  local iBuf = ffi.new("uint32_t[?]", nIdx)
+  return vBuf, vBuf, iBuf, iBuf
+end
+
+-- Par (objeto, puntero) de salida, creado UNA vez por tamano y reutilizado
+-- entre llamadas (como el hook FFI). `b[vK]` guarda el PUNTERO (lo que el
+-- core escribe; en cdata es el propio objeto) y `b[vK .. "Obj"]` el objeto
+-- (ByteData en juego; lo que se devuelve al mod). CONTRATO: los bloques
+-- devueltos solo son validos hasta la siguiente llamada a resolveChunk;
+-- el mod debe terminar el mesh (finish) antes del siguiente chunk
+-- (ChunkMesher.build ya lo garantiza: finish corre dentro de build).
+local function ensurePair(b, vK, iK, ffi, nFloats, nIdx)
+  if b[vK] then return end
+  local vObj, vPtr, iObj, iPtr = newOut(ffi, nFloats, nIdx)
+  b[vK], b[vK .. "Obj"] = vPtr, vObj
+  b[iK], b[iK .. "Obj"] = iPtr, iObj
+end
+
+-- ============================================================================
+-- Buffers reutilizables por tamano de rejilla (W,H): solo ENTRADAS.
+-- ============================================================================
+-- Las entradas se escriben en cdata DURANTE la resolucion (nada de
+-- tablas Lua intermedias ni copias tabla->cdata al final). Los buffers
+-- viven en el modulo (una entrada por tamano de rejilla; los mapas
+-- tienen pocos tamanos distintos) y NUNCA se liberan a mitad de sesion.
+-- Las salidas NO se reutilizan: cada pase devuelve ByteData frescos
+-- (ver newOut), porque el mod los retiene en su sumidero hasta finish().
+
+local _bufCache = {}
+
+local function buffersFor(W, H, ffi)
+  local key = W .. "x" .. H
+  local b = _bufCache[key]
+  if b then return b end
+  local N = W * H
+  b = {
+    W = W, H = H, N = N,
+    -- Entradas compartidas.
+    heights = ffi.new("float[?]", N),
+    tileMap = ffi.new("uint16_t[?]", N),
+    -- Muros.
+    wTiles = ffi.new("uint16_t[?]", N),
+    wTopH = ffi.new("float[?]", N),
+    wHasRun = ffi.new("uint8_t[?]", N),
+    wRunFront = ffi.new("int32_t[?]", N),
+    wRunNorth = ffi.new("int32_t[?]", N),
+    wUpright = ffi.new("uint8_t[?]", N),
+    wShapeClass = ffi.new("uint16_t[?]", N),
+    wSkipSideWall = ffi.new("uint8_t[?]", N),
+    -- Agua.
+    aWater = ffi.new("uint8_t[?]", N),
+    aBed = ffi.new("uint8_t[?]", N),
+    aBedH = ffi.new("float[?]", N),
+    aBedTile = ffi.new("uint16_t[?]", N),
+    aBedShade = ffi.new("float[?]", N),
+    aShore = ffi.new("int32_t[?]", N),
+    aClear = ffi.new("double[?]", N),
+    aSurfTile = ffi.new("uint16_t[?]", N),
+    -- Tejados.
+    rHasRun = ffi.new("uint8_t[?]", N),
+    rRunH = ffi.new("float[?]", N),
+    rRise = ffi.new("float[?]", N),
+    rExtent = ffi.new("float[?]", N),
+    rFront = ffi.new("int32_t[?]", N),
+    rNorth = ffi.new("int32_t[?]", N),
+    rRoofRows = ffi.new("int32_t[?]", N),
+    rTiles = ffi.new("uint16_t[?]", N),
+    -- Salidas: pares (puntero, objeto) creados con ensurePair/newOut y
+    -- reutilizados entre llamadas; nil hasta el primer uso en este tamano.
+    bedV = nil, bedVObj = nil, bedI = nil, bedIObj = nil,
+    surfV = nil, surfVObj = nil, surfI = nil, surfIObj = nil,
+    roofV = nil, roofVObj = nil, roofI = nil, roofIObj = nil,
+    wallV = nil, wallVObj = nil, wallI = nil, wallIObj = nil,
+    wallVCap = 0, wallICap = 0, wallMaxBands = 0,
+    -- Grupos de shade de terreno: shade -> slot (se crean bajo
+    -- demanda; cada slot lleva sus entradas y su salida).
+    groups = {},
+    -- Salidas pequenas reutilizadas (las reescribe el nativo).
+    nSkipped = ffi.new("uint32_t[1]"),
+    nSurf = ffi.new("uint32_t[1]"),
+  }
+  _bufCache[key] = b
+  return b
+end
+
+-- Slot de un grupo de shade de terreno (entradas + salida propias).
+
+local function groupSlot(b, shade, ffi)
+  local g = b.groups[shade]
+  if not g then
+    local N = b.N
+    g = {
+      shade = shade,
+      tiles = ffi.new("uint16_t[?]", N),
+      topH = ffi.new("float[?]", N),
+      skip = ffi.new("uint8_t[?]", N),
+      vOut = nil, vOutObj = nil, iOut = nil, iOutObj = nil,
+      used = false,
+    }
+    b.groups[shade] = g
+    ensurePair(g, "vOut", "iOut", ffi, N * 24, N * 6)
+  end
+  return g
+end
+
+-- Resetea un grupo de terreno al estado inicial (igual que el hook
+-- viejo: tiles=TILE_NONE, topH=0, skip=1). memset de C, no bucle Lua.
+local function resetGroup(ffi, g, N)
+  ffi.fill(g.tiles, N * 2, 0xFF)
+  ffi.fill(g.topH, N * 4, 0)
+  ffi.fill(g.skip, N, 1)
+  g.used = false
+end
+
+-- Asegura el par de salida de muros para `bands` bandas por lado.
+-- Solo crece (nunca se achica); la primera vez se crea con las
+-- bandas observadas en esa llamada.
+local function ensureWalls(b, bands, ffi)
+  if bands < 1 then bands = 1 end
+  if b.wallVObj and bands <= b.wallMaxBands then return end
+  local maxQ = b.W * b.H * 4 * bands
+  local vObj, vPtr, iObj, iPtr = newOut(ffi, maxQ * 24, maxQ * 6)
+  b.wallVObj, b.wallV, b.wallIObj, b.wallI = vObj, vPtr, iObj, iPtr
+  b.wallVCap = maxQ * 24
+  b.wallICap = maxQ * 6
+  b.wallMaxBands = bands
+end
+
+-- Asegura el buffer de salida de muros para `bands` bandas por lado.
+
+local function resolveChunk(spec)
+  local okLib, libErr = checkLib()
+  if not okLib then return nil, libErr end
+  local lib = okLib
+  local ffi = ffiOf()
+  if type(spec) ~= "table" then return nil, "resolveChunk needs a spec table" end
+  local map = spec.map
+  local S = spec.S
+  local tw, th, r = spec.tw, spec.th, spec.r
+  local isUrban, isBeach = spec.isUrban, spec.isBeach
+  local waterShore = spec.waterShore
+  if type(map) ~= "table" or type(S) ~= "table" or type(waterShore) ~= "table" then
+    return nil, "spec needs map, S and waterShore tables"
+  end
+  if type(tw) ~= "number" or type(th) ~= "number" or type(r) ~= "number"
+      or math.floor(tw) ~= tw or math.floor(th) ~= th or math.floor(r) ~= r
+      or tw < 1 or th < 1 or r < 0 then
+    return nil, "spec needs integer tw, th >= 1 and r >= 0"
+  end
+  if type(S.shapeAt) ~= "table" or type(S.tileAt) ~= "table" then
+    return nil, "spec.S needs shapeAt and tileAt tables"
+  end
+  local heightAt = waterShore.heightAt
+  local bedAt = waterShore.bedAt
+  if type(heightAt) ~= "function" or type(bedAt) ~= "function" then
+    return nil, "spec.waterShore needs heightAt and bedAt functions"
+  end
+  if type(map.tileAt) ~= "function" or type(map.isGrassCell) ~= "function" then
+    return nil, "spec.map needs tileAt and isGrassCell functions"
+  end
+  if type(map.tileset) ~= "table" then
+    return nil, "spec.map needs a tileset table"
+  end
+  local DEEP = waterShore.DEEP or 6
+  local spans = waterShore.spans or {}
+  local SPAN = waterShore.SPAN
+  local grassBaseShade = spec.grassBaseShade or GRASS_BASE_SHADE
+  local waterBase = spec.waterBase or -2
+  local tick = spec.tick or function() end
+
+  -- defG / bosque / meseta: igual que en MeshTileGeometry.emit.
+  local mapIdStr = (map and (map.id or (map.def and (map.def.id or map.def.name)))) or ""
+  local tsId = (map and map.tileset and (map.tileset.id or (type(map.tileset) == "string" and map.tileset)))
+             or (map and map.def and (map.def.tileset or map.def.tileset_id))
+             or ((mapIdStr == "ROUTE_23" or mapIdStr == "INDIGO_PLATEAU") and "PLATEAU")
+  local isForest = (tsId == "FOREST")
+  local isPlateau = (tsId == "PLATEAU") or (mapIdStr == "ROUTE_23" or mapIdStr == "INDIGO_PLATEAU")
+  local defG = isForest and 48 or (isPlateau and 35 or 44)
+
+  local tileset = map.tileset
+  local perRow = tileset.tilesPerRow or 16
+  local atlasW = tileset.imageWidth or (perRow * 8)
+  local atlasH = tileset.imageHeight or 48
+  local masks = spec.masks
+  local function masked(px0, pz0, px1, pz1)
+    if not masks then return false end
+    for i = 1, #masks do
+      local mk = masks[i]
+      if px1 > mk[1] and px0 < mk[3] and pz1 > mk[2] and pz0 < mk[4] then
+        return true
+      end
+    end
+    return false
+  end
+
+  -- Rejilla acolchada: W+2 x H+2, celda (dx, dy) = emision (tx, ty)
+  -- con tx = dx - r - 1, ty = dy - r - 1. Origen (-(r+1), -(r+1)).
+  local W, H = tw + 2 * r + 2, th + 2 * r + 2
+  local N = W * H
+  local origin = -(r + 1)
+
+  -- Buffers reutilizables de esta rejilla (solo entradas cdata; las
+  -- salidas son ByteData frescos por pase, ver newOut). La resolucion
+  -- escribe AQUI, celda a celda: nada de tablas Lua intermedias ni
+  -- copias al final.
+  local b = buffersFor(W, H, ffi)
+  local heights, tileMap = b.heights, b.tileMap
+  local wTiles, wTopH = b.wTiles, b.wTopH
+  local wHasRun, wRunFront, wRunNorth = b.wHasRun, b.wRunFront, b.wRunNorth
+  local wUpright, wShapeClass, wSkipSideWall = b.wUpright, b.wShapeClass, b.wSkipSideWall
+  local aWater, aBed, aBedH = b.aWater, b.aBed, b.aBedH
+  local aBedTile, aBedShade = b.aBedTile, b.aBedShade
+  local aShore, aClear, aSurfTile = b.aShore, b.aClear, b.aSurfTile
+  local rHasRun, rRunH, rRise = b.rHasRun, b.rRunH, b.rRise
+  local rExtent, rFront, rNorth = b.rExtent, b.rFront, b.rNorth
+  local rRoofRows, rTiles = b.rRoofRows, b.rTiles
+
+  -- Reseteos por llamada (solo lo que la resolucion NO reescribe en
+  -- cada celda): las rejillas dispersas de orilla/agua clara (el
+  -- resto de entradas tiene defaults escritos en cada celda del
+  -- bucle). Los grupos de terreno se resetean en su primer uso en
+  -- la llamada (topGroup); aqui solo se baja su flag `used`.
+  -- aShore: TM_SHORE_NONE exacto (i32::MIN); el Rust solo trata
+  -- ese valor como "sin dato". aClear: NaN (0xFF en los 8 bytes:
+  -- exponente todo 1s + mantisa no nula); el Rust usa is_nan().
+  -- Ojo: LuaJIT lee ese NaN de vuelta como nil (NaN-boxing), pero
+  -- eso no importa: aClear solo lo lee el Rust, por bytes.
+  for _, g in pairs(b.groups) do g.used = false end
+  for j = 0, N - 1 do aShore[j] = SHORE_NONE end
+  ffi.fill(aClear, N * 8, 0xFF)
+
+  -- Defaults de las entradas (memset de C, no escrituras por celda):
+  -- el bucle solo escribe los valores reales (alturas, tileMap,
+  -- aBedShade) y los de cada rama. Los valores son los mismos que
+  -- el hook viejo escribia por celda: wTiles/aBedTile/aSurfTile/
+  -- rTiles = TILE_NONE (0xFF), wSkipSideWall = 1, el resto 0.
+  -- aBedShade (1.0) no se puede hacer con memset (0x3F800000 no es
+  -- un byte repetido) y se sigue escribiendo por celda, por seguridad
+  -- (el core solo lo lee en celdas de agua, pero el default debe ser
+  -- 1.0 en cada llamada, no un resto de la anterior).
+  ffi.fill(wTiles, N * 2, 0xFF)
+  ffi.fill(wTopH, N * 4, 0)
+  ffi.fill(wHasRun, N, 0)
+  ffi.fill(wRunFront, N * 4, 0)
+  ffi.fill(wRunNorth, N * 4, 0)
+  ffi.fill(wUpright, N, 0)
+  ffi.fill(wShapeClass, N * 2, 0)
+  ffi.fill(wSkipSideWall, N, 1)
+  ffi.fill(aWater, N, 0)
+  ffi.fill(aBed, N, 0)
+  ffi.fill(aBedH, N * 4, 0)
+  ffi.fill(aBedTile, N * 2, 0xFF)
+  ffi.fill(aSurfTile, N * 2, 0xFF)
+  ffi.fill(rHasRun, N, 0)
+  ffi.fill(rRunH, N * 4, 0)
+  ffi.fill(rRise, N * 4, 0)
+  ffi.fill(rExtent, N * 4, 0)
+  ffi.fill(rFront, N * 4, 0)
+  ffi.fill(rNorth, N * 4, 0)
+  ffi.fill(rRoofRows, N * 4, 0)
+  ffi.fill(rTiles, N * 2, 0xFF)
+
+  -- Terreno por grupos de shade (slots reutilizados; `usedGroups`
+  -- recoge los usados en ESTA llamada, en orden de shade para una
+  -- emision determinista).
+  local usedGroups = {}
+  local function topGroup(shade)
+    local g = groupSlot(b, shade, ffi)
+    if not g.used then
+      -- Primer uso en esta llamada: inicializar (tiles=0xFFFF,
+      -- topH=0, skip=1). Un slot nuevo nace a cero con ffi.new y un
+      -- slot reutilizado trae datos de la llamada anterior.
+      resetGroup(ffi, g, N)
+      g.used = true
+      usedGroups[#usedGroups + 1] = g
+    end
+    return g
+  end
+
+  -- Ids de clase para el escaneo upright (shapeClass del nativo).
+  local classIds, nextClassId = {}, 0
+  local function classId(class)
+    local id = classIds[class]
+    if not id then
+      nextClassId = nextClassId + 1
+      id = nextClassId
+      classIds[class] = id
+    end
+    return id
+  end
+
+  -- Cota de bandas de muros: el core emite por lado entre
+  -- floor(minH/8) y ceil(maxTop/8); se observa en la resolucion
+  -- (alturas + tops de muros) y se anade 1 de margen.
+  local hMin, hTopMax = math.huge, -math.huge
+
+  local S_shapeAt = S.shapeAt
+  local S_tileAt = S.tileAt
+  local S_skip = S.skip
+  local S_covered = S.covered
+  local S_runs = S.runs
+  local S_outdoor = S.outdoor
+  local S_hideBareRing = S.hideBareRing
+  local shoreTbl, clearTbl = waterShore.shore, waterShore.clear
+
+  for dy = 0, H - 1 do
+    local ty = dy - r - 1
+    local rowBase = dy * W
+    for dx = 0, W - 1 do
+      local tx = dx - r - 1
+      local ci = rowBase + dx -- indice cdata (base 0); las tablas Lua usaban i = ci + 1
+      local k = keyOf(tx, ty)
+      local s, tile = S_shapeAt[k], S_tileAt[k]
+      local inBody = tx >= 0 and ty >= 0 and tx < tw and ty < th
+      local inEmit = dx >= 1 and dy >= 1 and dx <= W - 2 and dy <= H - 2
+      if not inBody and (masked(tx * 8, ty * 8, tx * 8 + 8, ty * 8 + 8) or (s and s.class == "void")) then
+        s = nil
+      end
+      if not inBody and S_hideBareRing and not S_skip[k] then
+        s = nil
+      end
+      if spans[k] and s then s, tile = SPAN, spans[k] end
+
+      local hv = heightAt(tx, ty)
+      heights[ci] = hv
+      if hv < hMin then hMin = hv end
+      local tm = map:tileAt(tx, ty)
+      tileMap[ci] = (tm == nil) and TILE_NONE or tm
+      -- Unico default por celda (ver reseteos con ffi.fill arriba).
+      aBedShade[ci] = 1
+
+      if inEmit and s then
+        local isSkip = S_skip[k] and s ~= SPAN
+        if isSkip then
+          local g = skipTile(S, k, s, tile, defG, isUrban, isBeach, isForest, isPlateau)
+          if g then
+            if not (S_covered and S_covered[k]) then
+              local grp = topGroup(1)
+              grp.tiles[ci] = g
+              grp.topH[ci] = 0
+              grp.skip[ci] = 0
+            end
+            if not s.skipSideWall then
+              wTiles[ci] = g
+              wTopH[ci] = 0
+              wSkipSideWall[ci] = 0
+            end
+          end
+        else
+          local run = S_runs[k]
+          if S_outdoor and run and run.rise > 0 and ((tile >= 5 and tile <= 9) or (tile >= 21 and tile <= 25)) then
+            run = nil
+            tile = 44
+          end
+          local isWater = (not run) and s.class == "water"
+          local h = run and run.h or (isWater and bedAt(tx, ty)) or s.h
+
+          if run and run.rise > 0 then
+            rHasRun[ci] = 1
+            rRunH[ci] = run.h
+            rRise[ci] = run.rise
+            rExtent[ci] = run.extent
+            rFront[ci] = run.front + r + 1
+            rNorth[ci] = run.north + r + 1
+            rRoofRows[ci] = run.roofRows
+            rTiles[ci] = (type(tile) == "number") and tile or TILE_NONE
+          elseif run then
+            local m = min(2, run.extent)
+            local topTile = tileMap[(run.north + r + 1 + ((ty - run.north) % m)) * W + dx]
+            if topTile == nil or topTile == TILE_NONE then topTile = defG end
+            topTile = outdoorRemap(topTile, S, defG, isUrban, isBeach, isForest)
+            if not (h <= 0 and S_covered and S_covered[k] and not isWater) then
+              local grp = topGroup(VOLUME_TOP_SHADE)
+              grp.tiles[ci] = topTile
+              grp.topH[ci] = h
+              grp.skip[ci] = 0
+            end
+          else
+            local topTile = normalTopTile(S, tx, ty, k, s, tile, defG, isUrban, isBeach, isForest, isPlateau)
+            local shade = 1
+            if s.art == "upright" then
+              shade = VOLUME_TOP_SHADE
+            elseif s.art == "grass" and inBody
+               and map:isGrassCell(floor(tx * 0.5), floor(ty * 0.5)) then
+              shade = grassBaseShade
+            end
+            if not s.waterSurfaceOnly and not (h <= 0 and S_covered and S_covered[k] and not isWater) then
+              local grp = topGroup(shade)
+              grp.tiles[ci] = topTile
+              grp.topH[ci] = h
+              grp.skip[ci] = 0
+            end
+            if isWater then
+              aWater[ci] = 1
+              aBed[ci] = s.waterSurfaceOnly and 0 or 1
+              aBedH[ci] = bedAt(tx, ty)
+              aBedTile[ci] = topTile
+              aBedShade[ci] = shade
+              aSurfTile[ci] = (type(tile) == "number") and tile or TILE_NONE
+            end
+          end
+
+          -- Muros (salvo waterSurfaceOnly).
+          if not s.waterSurfaceOnly then
+            wTiles[ci] = (type(tile) == "number") and tile or TILE_NONE
+            wTopH[ci] = h
+            wSkipSideWall[ci] = 0
+            if h > hTopMax then hTopMax = h end
+            if run then
+              wHasRun[ci] = 1
+              wRunFront[ci] = run.front + r + 1
+              wRunNorth[ci] = run.north + r + 1
+            elseif s.art == "upright" then
+              wUpright[ci] = 1
+              if s.authored and s.class then
+                wShapeClass[ci] = classId(s.class)
+              end
+            end
+          end
+        end
+      end
+      -- Orilla / agua clara: rejillas densas del nativo (el reset de
+      -- arriba deja SHORE_NONE/NaN donde no hay dato).
+      local sh = shoreTbl[k]
+      if sh ~= nil then aShore[ci] = sh end
+      local cl = clearTbl[k]
+      if cl ~= nil then aClear[ci] = cl end
+    end
+    tick()
+  end
+
+  -- Bloques retenidos: no se devuelve nada hasta que los cuatro pases
+  -- tengan exito (todo o nada por chunk). target 1 = sink principal,
+  -- 2 = waterSink. Las salidas son ByteData reutilizados a la cota maxima
+  -- (sin pase de conteo: el core corre una sola vez por pase).
+  local maxQuads = W * H
+  local blocks = {} -- { target, verts, idx, n }
+  local function retain(target, vObj, iObj, n)
+    if n > 0 then
+      blocks[#blocks + 1] = { target = target, verts = vObj, idx = iObj, n = n }
+    end
+  end
+  local nSkipped = b.nSkipped
+
+  -- Parametros TmParams (struct pequena por llamada; el coste es
+  -- despreciable frente a las copias que se eliminan).
+  local baseOpts = { tileSize = 8, perRow = perRow, atlasW = atlasW, atlasH = atlasH,
+                     defaultTile = defG, originX = origin, originZ = origin }
+
+  -- 1. Terreno por grupos de shade, core SERIE (nada de _par: en
+  -- estos tamanos despertar hilos cuesta mas que el propio pase).
+  -- Orden determinista por shade (el hook viejo usaba pairs).
+  table.sort(usedGroups, function(a, c) return a.shade < c.shade end)
+  for gi = 1, #usedGroups do
+    local g = usedGroups[gi]
+    local groupOpts = { tileSize = 8, perRow = perRow, atlasW = atlasW, atlasH = atlasH,
+                        defaultTile = defG, baseShade = g.shade,
+                        originX = origin, originZ = origin }
+    local params = makeParams(W, H, groupOpts)
+    local rc = lib.tm_mesh_terrain_into(g.tiles, heights, g.topH, g.skip,
+      params, g.vOut, g.iOut, nSkipped)
+    if rc < 0 then return nil, ("tm_mesh_terrain_into devolvio %d"):format(rc) end
+    retain(1, g.vOutObj, g.iOutObj, rc)
+    tick()
+  end
+
+  -- 2. Muros (serie). El buffer se dimensiona por las alturas
+  -- observadas; si el core dice que es corto (-3), se duplica y se
+  -- reintenta UNA vez (no es un fallo: es crecimiento bajo demanda).
+  if hTopMax == -math.huge then hTopMax = hMin end
+  local wallBands = ceil(hTopMax / 8) - floor(hMin / 8) + 1
+  if wallBands < 1 then wallBands = 1 end
+  local wallParams = makeParams(W, H, baseOpts)
+  local wallFlags = makeWallFlags({ outdoor = S_outdoor, isUrban = isUrban, isBeach = isBeach })
+  ensureWalls(b, wallBands, ffi)
+  local rcWalls = lib.tm_mesh_walls_into(
+    heights, wTopH, wTiles, tileMap, wHasRun, nil, wRunFront, wRunNorth,
+    wUpright, wShapeClass, wSkipSideWall, wallParams, wallFlags,
+    b.wallV, b.wallVCap, b.wallI, b.wallICap, nSkipped)
+  if rcWalls == -3 then
+    ensureWalls(b, b.wallMaxBands * 2, ffi)
+    rcWalls = lib.tm_mesh_walls_into(
+      heights, wTopH, wTiles, tileMap, wHasRun, nil, wRunFront, wRunNorth,
+      wUpright, wShapeClass, wSkipSideWall, wallParams, wallFlags,
+      b.wallV, b.wallVCap, b.wallI, b.wallICap, nSkipped)
+  end
+  if rcWalls < 0 then return nil, ("tm_mesh_walls_into devolvio %d"):format(rcWalls) end
+  retain(1, b.wallVObj, b.wallIObj, rcWalls)
+  tick()
+
+  -- 3. Agua: lecho al sink principal, lamina al waterSink.
+  local waterParams = makeParams(W, H, baseOpts)
+  ensurePair(b, "bedV", "bedI", ffi, maxQuads * 24, maxQuads * 6)
+  ensurePair(b, "surfV", "surfI", ffi, maxQuads * 24, maxQuads * 6)
+  local rcBed = lib.tm_mesh_water_into(
+    aWater, aBed, aBedH, aBedTile, aBedShade, heights, aShore, aClear,
+    aSurfTile, DEEP, waterBase, waterParams,
+    b.bedV, maxQuads * 24, b.bedI, maxQuads * 6,
+    b.surfV, maxQuads * 24, b.surfI, maxQuads * 6, b.nSurf)
+  if rcBed < 0 then return nil, ("tm_mesh_water_into devolvio %d"):format(rcBed) end
+  retain(1, b.bedVObj, b.bedIObj, rcBed)
+  retain(2, b.surfVObj, b.surfIObj, tonumber(b.nSurf[0]))
+  tick()
+
+  -- 4. Tejados.
+  local roofParams = makeParams(W, H, baseOpts)
+  ensurePair(b, "roofV", "roofI", ffi, maxQuads * 3 * 24, maxQuads * 3 * 6)
+  local rcRoofs = lib.tm_mesh_roofs_into(
+    rHasRun, rRunH, rRise, rExtent, rFront, rNorth, rRoofRows,
+    tileMap, rTiles, heights, roofParams,
+    b.roofV, maxQuads * 3 * 24, b.roofI, maxQuads * 3 * 6)
+  if rcRoofs < 0 then return nil, ("tm_mesh_roofs_into devolvio %d"):format(rcRoofs) end
+  retain(1, b.roofVObj, b.roofIObj, rcRoofs)
+  tick()
+
+  -- Los cuatro pases OK: devolver los bloques (el mod los distribuye
+  -- a sus sinks; aqui no se toca ningun sink).
+
+  return blocks
+end
+
+
+-- Solo para el harness: expone la cache de buffers para comprobar
+-- que se reutilizan entre llamadas (misma identidad de cdata).
+local function _debugResolveBuffers()
+  return _bufCache
+end
+
+-- Test-only: reuse check for the resolver input buffers.
+NativeMesher._debugResolveBuffers = _debugResolveBuffers
+
 -- The public surface the Loader binds as mod.mesher (behind "mesh").
 -- Plain functions; the Loader wraps them in the colon-style facade, so a
 -- mod calls mod.mesher:terrainInto(...) like mod.fetch:get(...).
@@ -890,6 +1569,7 @@ NativeMesher.api = {
   maxWaterQuads = maxWaterQuads,
   setThreads = setThreads,
   numThreads = numThreads,
+  resolveChunk = resolveChunk,
 }
 
 return NativeMesher
