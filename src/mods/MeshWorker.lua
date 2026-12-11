@@ -191,6 +191,10 @@ local function drain()
         local job = msg.id and state.jobs[msg.id] or nil
         if w.busyId == msg.id then w.busyId = nil end
         if job and job.status == "running" then
+          -- The spec (map def/tileset/atlas, tree sites) is dead weight
+          -- once the job lands; results can be tens of MB (tree
+          -- buckets), so neither may linger in the pool tables.
+          job.payload = nil
           if msg.epoch ~= job.epoch or job.cancelled then
             job.status = "cancelled"
             state.dropped = state.dropped + 1
@@ -349,7 +353,13 @@ function MeshWorker.poll(modId, handle)
     return { status = "cancelled" }
   end
   if handle.status == "ok" then
-    return { status = "ok", result = handle.result, ms = handle.ms }
+    -- Consume-once: the caller takes ownership of the result (blobs /
+    -- ByteData buckets); the pool must not retain a second reference
+    -- for the life of the process.  A second poll reports ok with no
+    -- result, like a released handle.
+    local result = handle.result
+    handle.result = nil
+    return { status = "ok", result = result, ms = handle.ms }
   elseif handle.status == "error" then
     return { status = "error", err = handle.err }
   elseif handle.status == "cancelled" then

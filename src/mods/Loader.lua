@@ -1669,6 +1669,14 @@ function Loader:_api(mod)
             local MW = engineRequire("src.mods.MeshWorker")
             return MW ~= nil and MW.buildAvailable() and api.available()
           end,
+          -- Class E / tree buckets are Lua in the worker and do not
+          -- need the native library; buildAvailable also gates on it
+          -- because class G does.  Probe this for map jobs so a build
+          -- without the native mesher still gets worker trees/maps.
+          buildMapAvailable = function()
+            local MW = engineRequire("src.mods.MeshWorker")
+            return MW ~= nil and MW.buildAvailable()
+          end,
           buildChunkAsync = function(_, key, flat, rect, opts)
             local MW = engineRequire("src.mods.MeshWorker")
             if not MW then return nil, "mesh worker pool unavailable" end
@@ -1771,6 +1779,7 @@ function Loader:_api(mod)
                numThreads = refuse, resolveChunk = refuse,
           resolveFlat = refuse,
           buildAvailable = function() return false end,
+          buildMapAvailable = function() return false end,
           buildChunkAsync = refuse, buildMapAsync = refuse,
           poll = refuse, cancel = refuse, bumpEpoch = refuse,
           stats = function() return { workers = 0, available = false } end }
