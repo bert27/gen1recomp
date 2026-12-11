@@ -298,6 +298,36 @@ function HostShell.restart()
     return
   end
 
+  if osName == "OS X" then
+    -- quit("restart") re-runs love.boot in this process and LÖVE 11.5 dies
+    -- in love.filesystem.init ("already initialized") — the same failure
+    -- the Linux branch works around with execv (AppImage). Re-exec this
+    -- binary with the exact command line instead: same PID, so a launcher
+    -- script waiting on us keeps waiting, and stdout stays on the
+    -- terminal. execv only returns on failure; then fall through to the
+    -- in-process restart below (no worse than before).
+    local fs = love.filesystem
+    local exe = fs and fs.getExecutablePath and fs.getExecutablePath()
+    if type(exe) ~= "string" or exe == "" then
+      if type(arg) == "table" and type(arg[0]) == "string" then exe = arg[0] end
+    end
+    if type(exe) == "string" and exe ~= "" and type(arg) == "table" then
+      local okFfi, ffi = pcall(require, "ffi")
+      if okFfi and ffi then
+        pcall(ffi.cdef, [[
+          int execv(const char *path, char *const argv[]);
+        ]])
+        local cargv = ffi.new("const char *[" .. (#arg + 2) .. "]")
+        cargv[0] = exe
+        for i = 1, #arg do cargv[i] = tostring(arg[i]) end
+        cargv[#arg + 1] = nil
+        ffi.C.execv(exe, ffi.cast("char *const *", cargv))
+      end
+    end
+    love.event.quit("restart")
+    return
+  end
+
   if osName == "Windows" and love.filesystem.isFused and love.filesystem.isFused() then
     local exe = love.filesystem.getSource()
     if type(exe) ~= "string" or exe == "" then
