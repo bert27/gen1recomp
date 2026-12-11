@@ -36,7 +36,12 @@ local MeshWorker = {}
 local CLASS_RANK = { visible = 0, neighbor = 1, prefetch = 2 }
 local MAX_QUEUED_PER_MOD = 512
 local MAX_FLAT_BYTES = 8 * 1024 * 1024
-local WATCHDOG = { chunk = 2, map = 30 } -- seconds; generous, no debug hooks
+-- Class E builds whole maps (structures+aux): seconds on desktop,
+-- tens of seconds cold on low-tier ARM.  The watchdog only retires a
+-- worker that is plainly stuck; the mod's own deadline decides when
+-- it stops waiting and falls back.
+local WATCHDOG = { chunk = 2, map = 90 } -- seconds; generous, no debug hooks
+local MAX_SPEC_BYTES = 16 * 1024 * 1024
 
 local clock = function()
   return (love and love.timer and love.timer.getTime and love.timer.getTime())
@@ -52,6 +57,7 @@ local function freshState()
     nextId = 0, seq = 0, epochs = {}, started = false,
     dead = false, shutdownRegistered = false,
     done = 0, failed = 0, dropped = 0,
+    mapDone = 0, mapFailed = 0,
   }
 end
 
@@ -193,10 +199,14 @@ local function drain()
             job.result = msg.result
             job.ms = msg.ms
             state.done = state.done + 1
+            if job.kind == "map" then state.mapDone = state.mapDone + 1 end
           else
             job.status = "error"
             job.err = msg.err or "mesh worker error"
             state.failed = state.failed + 1
+            if job.kind == "map" then
+              state.mapFailed = state.mapFailed + 1
+            end
           end
         else
           state.dropped = state.dropped + 1
@@ -266,9 +276,33 @@ function MeshWorker.submit(modId, kind, key, payload, opts)
       return nil, "flat blob missing or out of bounds"
     end
   else
-    if type(payload.script) ~= "string" or type(payload.spec) ~= "table" then
+    if type(payload.script) ~= "string" or payload.script == ""
+       or #payload.script > 256 or type(payload.spec) ~= "table" then
       return nil, "map job needs script and spec"
     end
+    -- The spec crosses a channel and is retained while queued: plain
+    -- data only, bounded, and frozen by copy so the caller cannot
+    -- mutate a queued job's inputs.  Job.plain names the offending
+    -- value instead of letting the channel fail deep inside LÖVE.
+    local Job = require("src.mods.Job")
+    local plain, plainErr = Job.plain(payload.spec)
+    if plainErr then return nil, "map spec: " .. plainErr end
+    local bytes, stack = 0, { plain }
+    while #stack > 0 do
+      local t = table.remove(stack)
+      for k, v in pairs(t) do
+        if type(k) == "string" then bytes = bytes + #k end
+        if type(v) == "string" then bytes = bytes + #v
+        elseif type(v) == "table" then stack[#stack + 1] = v end
+        if bytes > MAX_SPEC_BYTES then
+          return nil, "map spec over the byte ceiling"
+        end
+      end
+    end
+    payload = { script = payload.script, modPath = payload.modPath,
+                spec = plain, permissions = payload.permissions,
+                readMods = payload.readMods,
+                lowMemory = payload.lowMemory }
   end
   if not ensureStarted(opts) then return nil, "mesh worker pool unavailable" end
   drain()
@@ -364,6 +398,8 @@ function MeshWorker.stats(modId)
               done = state and state.done or 0,
               failed = state and state.failed or 0,
               dropped = state and state.dropped or 0,
+              mapDone = state and state.mapDone or 0,
+              mapFailed = state and state.mapFailed or 0,
               available = MeshWorker.buildAvailable() }
   if state then
     for _, w in ipairs(state.workers) do
