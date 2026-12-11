@@ -30,8 +30,10 @@
 --     in Lua and never marshals tables for this path.
 --   * the mesh itself (newMesh / setVertices / setVertexMap / draw) stays
 --     in the main thread, in the mod, as before; Rust only produces vertices.
---   * B2 (workers) is NOT covered: a binding registered here is not visible
---     inside mod.job workers (fresh state, same sandbox); see job_worker.lua.
+--   * B2 (workers): job_worker.lua injects this same facade as env.mesher
+--     when the mod holds the "mesh" permission, so a class-E map job
+--     can call mesher:resolveFlat(flat) off the main thread. Class G
+--     jobs run resolveFlat directly in the pool worker.
 
 local NativeMesher = {}
 
@@ -1149,7 +1151,7 @@ end
 
 -- Asegura el buffer de salida de muros para `bands` bandas por lado.
 
-local function resolveChunk(spec)
+local function resolveChunkInner(spec)
   local okLib, libErr = checkLib()
   if not okLib then return nil, libErr end
   local lib = okLib
@@ -1541,6 +1543,30 @@ local function resolveChunk(spec)
 end
 
 
+
+-- resolveChunk con cancelacion cooperativa: spec.tick puede devolver
+-- false (p. ej. el job fue cancelado por cambio de mapa/invalidacion) y la
+-- resolucion aborta entre filas/pases sin devolver bloques. Sin tick o con
+-- tick que no devuelve false, el comportamiento es el de siempre.
+local CANCELLED = { cancelled = true }
+local function resolveChunk(spec)
+  if type(spec) == "table" and type(spec.tick) == "function" then
+    local userTick = spec.tick
+    local wrapped = {}
+    for k, v in pairs(spec) do wrapped[k] = v end
+    wrapped.tick = function()
+      if userTick() == false then error(CANCELLED, 0) end
+    end
+    spec = wrapped
+  end
+  local ok, blocks, err = pcall(resolveChunkInner, spec)
+  if not ok then
+    if blocks == CANCELLED then return nil, "cancelled" end
+    error(blocks, 0)
+  end
+  return blocks, err
+end
+
 -- Solo para el harness: expone la cache de buffers para comprobar
 -- que se reutilizan entre llamadas (misma identidad de cdata).
 local function _debugResolveBuffers()
@@ -1549,6 +1575,274 @@ end
 
 -- Test-only: reuse check for the resolver input buffers.
 NativeMesher._debugResolveBuffers = _debugResolveBuffers
+
+-- ============================================================================
+-- resolveFlat(flat, tick): paso 2+3 del ataque de base.
+-- ============================================================================
+-- `flat` es una cadena TSF1 (ver MeshFlat.lua del mod TERRARIUM): `S`
+-- aplanado en registros fijos de 32 B/celda + diccionarios de prototipos
+-- shape/run. Es un dato plano, asi que cruza el canal del pool a un hilo
+-- worker (las tablas S con closures no pueden) y tambien se puede guardar
+-- en disco/prehornear. Aqui se reconstruyen fachadas S/map/waterShore
+-- equivalentes y se corre el MISMO resolveChunk: misma geometria que la
+-- via por tablas, sin duplicar la logica de resolucion en Rust ni en Lua.
+--
+-- Devuelve bloques { target=1|2, n=quads, verts=<cadena de n*96 bytes> }
+-- (cadenas, no ByteData: un ByteData es userdata y Job.plain lo rechazaria
+-- al volver del worker; el hilo principal crea el ByteData y lo empuja al
+-- sink pack, que regenera los indices). tick opcional: devolver false
+-- cancela entre filas/pases -> nil, "cancelled". Todo o nada.
+--
+-- Formato TSF1 v1 (little-endian), espejo de MeshFlat.lua:
+--   "TSF1" u16 ver u16 W u16 H i16 tw i16 th i16 r u8 flags u8 pad
+--   f32 grassBaseShade f32 waterBase f32 DEEP
+--   u16 perRow u16 atlasW u16 atlasH i32 voidTile
+--   u16 nProto u16 nRun u16 nMask u16 spanProto
+--   u8 mapIdLen+mapId u8 tilesetLen+tilesetId
+--   proto[]: u8 artLen+art u8 classLen+class u8 flags f32 h
+--   run[]:   f32 h f32 rise f32 extent i16 front i16 north i16 roofRows u16
+--   mask[]:  i32 x0 i32 z0 i32 x1 i32 z1
+--   celda[W*H] 32 B: u16 proto u16 run i16 tile i16 ground i16 mapTile
+--     i16 spanTile u8 flags u8 pad f32 height f32 bed i32 shore f32 clear u16
+-- Celda (dx,dy) = tesela (dx-r-1, dy-r-1), como en resolveChunk.
+
+local function flatReader(flat)
+  local pos = 1
+  local R = {}
+  function R.bytes(n)
+    local s = flat:sub(pos, pos + n - 1)
+    if #s < n then error("TSF1 truncado", 0) end
+    pos = pos + n
+    return s
+  end
+  function R.u8()
+    local b = flat:byte(pos)
+    if not b then error("TSF1 truncado", 0) end
+    pos = pos + 1
+    return b
+  end
+  function R.u16()
+    local a, b = flat:byte(pos, pos + 1)
+    if not a or not b then error("TSF1 truncado", 0) end
+    pos = pos + 2
+    return a + b * 256
+  end
+  function R.i16()
+    local v = R.u16()
+    if v >= 32768 then v = v - 65536 end
+    return v
+  end
+  function R.i32()
+    local a, b, c, d = flat:byte(pos, pos + 3)
+    if not d then error("TSF1 truncado", 0) end
+    pos = pos + 4
+    local v = a + b * 256 + c * 65536 + d * 16777216
+    if v >= 2147483648 then v = v - 4294967296 end
+    return v
+  end
+  function R.f32()
+    -- love.data.unpack si existe (motor/worker); si no, IEEE-754 manual
+    -- (harness sin LOVE). Mismo resultado para los valores del formato.
+    if love and love.data and love.data.unpack then
+      local v = love.data.unpack("<f", flat, pos)
+      pos = pos + 4
+      return v
+    end
+    local bits = R.i32()
+    if bits < 0 then bits = bits + 4294967296 end
+    local sign = 1
+    if bits >= 2147483648 then sign = -1; bits = bits - 2147483648 end
+    local exp = math.floor(bits / 8388608)
+    local frac = bits % 8388608
+    if exp == 255 then
+      return frac == 0 and sign * math.huge or (0 / 0)
+    end
+    if exp == 0 then return sign * (frac / 8388608) * 2 ^ -126 end
+    return sign * (1 + frac / 8388608) * 2 ^ (exp - 127)
+  end
+  function R.str8()
+    return R.bytes(R.u8())
+  end
+  function R.pos() return pos end
+  return R
+end
+
+-- Firma del diseno: resolveFlat(flat, rect, opts). El blob TSF1 de esta
+-- implementacion ya viene recortado al slot (body/full con su anillo), asi
+-- que rect es opcional y, si viene, se valida contra las dims del blob en
+-- vez de recortar de nuevo. opts.tick devuelve false para cancelar.
+-- Tambien se acepta resolveFlat(flat, tickFn) y flat como ByteData.
+local function resolveFlat(flat, rect, opts)
+  local tick = nil
+  if type(rect) == "function" then tick, rect = rect, nil end
+  if type(opts) == "table" and type(opts.tick) == "function" then
+    tick = opts.tick
+  end
+  if type(flat) == "userdata" and flat.getString then
+    flat = flat:getString()
+  end
+  if type(flat) ~= "string" or flat:sub(1, 4) ~= "TSF1" then
+    return nil, "resolveFlat needs a TSF1 string"
+  end
+  local ok, result, err = pcall(function()
+    local R = flatReader(flat)
+    R.bytes(4)
+    local ver, W, H = R.u16(), R.u16(), R.u16()
+    if ver ~= 1 then error("TSF1 version no soportada: " .. ver, 0) end
+    if W < 1 or H < 1 or W > 4096 or H > 4096 then
+      error("TSF1 dimensiones invalidas", 0)
+    end
+    local tw, th, r = R.i16(), R.i16(), R.i16()
+    local headFlags = R.u8(); R.u8()
+    local grassBaseShade, waterBase, deep = R.f32(), R.f32(), R.f32()
+    local perRow, atlasW, atlasH = R.u16(), R.u16(), R.u16()
+    local voidTile = R.i32()
+    local nProto, nRun, nMask, spanProto = R.u16(), R.u16(), R.u16(), R.u16()
+    local mapId, tilesetId = R.str8(), R.str8()
+
+    local protos = {}
+    for i = 1, nProto do
+      local art, class = R.str8(), R.str8()
+      local flags, h = R.u8(), R.f32()
+      protos[i] = {
+        art = art ~= "" and art or nil,
+        class = class ~= "" and class or nil,
+        h = h,
+        authored = flags % 2 == 1 or nil,
+        skipSideWall = math.floor(flags / 2) % 2 == 1 or nil,
+        waterSurfaceOnly = math.floor(flags / 4) % 2 == 1 or nil,
+      }
+    end
+    local runs = {}
+    for i = 1, nRun do
+      local h, rise, extent = R.f32(), R.f32(), R.f32()
+      local front, north, roofRows = R.i16(), R.i16(), R.i16()
+      R.u16()
+      runs[i] = { h = h, rise = rise, extent = extent, front = front,
+                  north = north, roofRows = roofRows }
+    end
+    local masks = {}
+    for i = 1, nMask do
+      masks[i] = { R.i32(), R.i32(), R.i32(), R.i32() }
+    end
+    if nMask == 0 then masks = nil end
+
+    -- Celdas: fachadas con la misma forma que consume resolveChunk.
+    -- Las rejillas numericas quedan como arrays planos indexados por
+    -- celda (W*H numeros, sin objetos por celda); shape/run se comparten
+    -- por prototipo. En un worker esto es todo el estado del mapa.
+    local N = W * H
+    local heights, beds, mapTiles, grassCells = {}, {}, {}, {}
+    local S = {
+      shapeAt = {}, tileAt = {}, ground = {}, skip = {}, covered = {},
+      runs = {},
+      outdoor = headFlags % 2 == 1 or nil,
+      hideBareRing = math.floor(headFlags / 8) % 2 == 1 or nil,
+      voidTile = voidTile >= 0 and voidTile or nil,
+    }
+    local shore, clear, spans = {}, {}, {}
+    for dy = 0, H - 1 do
+      local ty = dy - r - 1
+      for dx = 0, W - 1 do
+        local tx = dx - r - 1
+        local ci = dy * W + dx + 1
+        local k = keyOf(tx, ty)
+        local proto, run = R.u16(), R.u16()
+        local tile, ground, mapTile, spanTile =
+          R.i16(), R.i16(), R.i16(), R.i16()
+        local flags = R.u8(); R.u8()
+        heights[ci], beds[ci] = R.f32(), R.f32()
+        local sh, cl = R.i32(), R.f32()
+        R.u16()
+        if proto > 0 then S.shapeAt[k] = protos[proto] end
+        if run > 0 then S.runs[k] = runs[run] end
+        if tile >= 0 then S.tileAt[k] = tile end
+        if ground >= 0 then S.ground[k] = ground end
+        if flags % 2 == 1 then S.skip[k] = true end
+        if math.floor(flags / 2) % 2 == 1 then S.covered[k] = true end
+        if math.floor(flags / 4) % 2 == 1 then grassCells[ci] = true end
+        if math.floor(flags / 8) % 2 == 1 then shore[k] = sh end
+        if math.floor(flags / 16) % 2 == 1 then clear[k] = cl end
+        mapTiles[ci] = mapTile >= 0 and mapTile or nil
+        if spanTile >= 0 then spans[k] = spanTile end
+      end
+    end
+    if R.pos() - 1 ~= #flat then
+      error("TSF1 longitud no coincide con la cabecera", 0)
+    end
+
+    local function cellIndex(tx, ty)
+      local dx, dy = tx + r + 1, ty + r + 1
+      if dx < 0 or dy < 0 or dx >= W or dy >= H then return nil end
+      return dy * W + dx + 1
+    end
+    local map = {
+      id = mapId,
+      tileset = { id = tilesetId ~= "" and tilesetId or nil,
+                  tilesPerRow = perRow, imageWidth = atlasW,
+                  imageHeight = atlasH },
+      tileAt = function(_, tx, ty)
+        local ci = cellIndex(tx, ty)
+        return ci and mapTiles[ci] or nil
+      end,
+      isGrassCell = function(_, cx, cy)
+        -- La bandera se guardo por tesela con el mismo floor(tx*0.5) que
+        -- usa resolveChunk; aqui se responde por la tesela par de la
+        -- celda consultada (cx,cy) -> tesela (2cx,2cy) tiene la misma
+        -- bandera que cualquier tesela de esa celda.
+        local ci = cellIndex(cx * 2, cy * 2)
+        return ci ~= nil and grassCells[ci] == true
+      end,
+    }
+    local waterShore = {
+      heightAt = function(tx, ty)
+        local ci = cellIndex(tx, ty)
+        return ci and heights[ci] or 0
+      end,
+      bedAt = function(tx, ty)
+        local ci = cellIndex(tx, ty)
+        return ci and beds[ci] or 0
+      end,
+      shore = shore, clear = clear, spans = spans,
+      SPAN = spanProto > 0 and protos[spanProto] or nil,
+      DEEP = deep,
+    }
+
+    local blocks, rerr = resolveChunk({
+      map = map, S = S, tw = tw, th = th, r = r,
+      isUrban = math.floor(headFlags / 2) % 2 == 1,
+      isBeach = math.floor(headFlags / 4) % 2 == 1,
+      waterShore = waterShore, grassBaseShade = grassBaseShade,
+      waterBase = waterBase, tick = tick, masks = masks,
+    })
+    if not blocks then return nil, rerr end
+
+    -- ByteData -> cadena (dato plano para volver del worker). Los indices
+    -- no viajan: el sink pack del hilo principal los regenera por quad.
+    local out = {}
+    for i = 1, #blocks do
+      local b = blocks[i]
+      local verts = b.verts
+      local bytes
+      if type(verts) == "string" then
+        bytes = verts:sub(1, b.n * 96)
+      elseif type(verts) == "userdata" and verts.getString then
+        bytes = verts:getString():sub(1, b.n * 96)
+      elseif type(verts) == "cdata" then
+        bytes = ffi.string(verts, b.n * 96)
+      else
+        return nil, "bloque de geometria no serializable"
+      end
+      if #bytes ~= b.n * 96 then
+        return nil, "bloque de geometria truncado"
+      end
+      out[i] = { target = b.target, n = b.n, verts = bytes }
+    end
+    return out
+  end)
+  if not ok then return nil, tostring(result) end
+  return result, err
+end
 
 -- The public surface the Loader binds as mod.mesher (behind "mesh").
 -- Plain functions; the Loader wraps them in the colon-style facade, so a
@@ -1570,6 +1864,7 @@ NativeMesher.api = {
   setThreads = setThreads,
   numThreads = numThreads,
   resolveChunk = resolveChunk,
+  resolveFlat = resolveFlat,
 }
 
 return NativeMesher

@@ -1664,6 +1664,43 @@ function Loader:_api(mod)
           setThreads = function(_, ...) return api.setThreads(...) end,
           numThreads = function() return api.numThreads() end,
           resolveChunk = function(_, ...) return api.resolveChunk(...) end,
+          resolveFlat = function(_, ...) return api.resolveFlat(...) end,
+          buildAvailable = function()
+            local MW = engineRequire("src.mods.MeshWorker")
+            return MW ~= nil and MW.buildAvailable() and api.available()
+          end,
+          buildChunkAsync = function(_, key, flat, rect, opts)
+            local MW = engineRequire("src.mods.MeshWorker")
+            if not MW then return nil, "mesh worker pool unavailable" end
+            return MW.submit(modId, "chunk", key,
+              { flat = flat, rect = rect, opts = opts }, opts)
+          end,
+          buildMapAsync = function(_, key, script, spec, opts)
+            local MW = engineRequire("src.mods.MeshWorker")
+            if not MW then return nil, "mesh worker pool unavailable" end
+            local okPath, safe = pcall(require("src.mods.SafePath").join,
+              mod.path, script, "a mesh map job script")
+            if not okPath then return nil, tostring(safe) end
+            return MW.submit(modId, "map", key,
+              { script = safe, modPath = mod.path, spec = spec }, opts)
+          end,
+          poll = function(_, handle)
+            local MW = engineRequire("src.mods.MeshWorker")
+            if not MW then return { status = "error", err = "no pool" } end
+            return MW.poll(modId, handle)
+          end,
+          cancel = function(_, handle)
+            local MW = engineRequire("src.mods.MeshWorker")
+            return MW ~= nil and MW.cancel(modId, handle) or false
+          end,
+          bumpEpoch = function()
+            local MW = engineRequire("src.mods.MeshWorker")
+            return MW and MW.bumpEpoch(modId) or 0
+          end,
+          stats = function()
+            local MW = engineRequire("src.mods.MeshWorker")
+            return MW and MW.stats(modId) or { workers = 0, available = false }
+          end,
         }
       end
       local function refuse()
@@ -1681,7 +1718,12 @@ function Loader:_api(mod)
                fillQuadIndices = refuse, maxQuads = refuse,
                maxWallQuads = refuse, maxRoofQuads = refuse,
                maxWaterQuads = refuse, setThreads = refuse,
-               numThreads = refuse, resolveChunk = refuse }
+               numThreads = refuse, resolveChunk = refuse,
+          resolveFlat = refuse,
+          buildAvailable = function() return false end,
+          buildChunkAsync = refuse, buildMapAsync = refuse,
+          poll = refuse, cancel = refuse, bumpEpoch = refuse,
+          stats = function() return { workers = 0, available = false } end }
     end)(),
     -- namespaced per mod; M11 backs these with save.modData /
     -- options.modOptions, the shape mods compile against is already final
