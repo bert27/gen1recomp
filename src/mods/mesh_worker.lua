@@ -1,15 +1,42 @@
 -- Worker state behind src/mods/MeshWorker.lua (persistent pool).
 -- ============================================================================
 -- Engine code, like atlas_worker/chip_worker: no sandbox for class G
--- (the mod only submits validated flat data), and the SAME sandbox as
--- mod.job for class E (mod script, env.mesher + scoped asset reader).
+-- (the mod only submits validated flat data), and for class E the SAME
+-- environment the mod's own code runs in on the main thread
+-- (Sandbox.envFor + LegacyCompat, built by Loader:_modEnv there): the
+-- deny list (io/os/debug/package/ffi, love.filesystem/thread/system/
+-- event) and the compat shims are identical, so a module that loads on
+-- the main thread loads here and one that is refused there is refused
+-- here.  Two additions behind the "mesh" permission (checked on the
+-- main thread before submit): env.mesher (the native mesher facade)
+-- and env.assets, a read-only byte reader scoped to the mod folder --
+-- plus, only for mods the manifest declares as (optional) dependencies
+-- and the caller names in opts.readMods, assets.readMod(otherId, path)
+-- scoped to that mod's folder.  require is NOT refused: it is the
+-- sandboxed require, so engine modules (src.render.Assets) and other
+-- mods' builders resolve exactly as they do on the main thread; what
+-- differs is the thread (no love.graphics, no live Game), and mod code
+-- that needs those fails loud and the caller falls back.
+--
+-- The class E environment is cached per mod in this worker (module
+-- caches -- building models, sprite sheets -- are the expensive part
+-- and are meant to survive between maps, as on the main thread).
+-- At most two mod environments are retained; the oldest is dropped.
+-- A fresh spec still arrives per job: settings/state sync is the
+-- bootstrap's contract, the engine only keeps the environment alive.
+--
+-- love.image is loaded engine-side so ImageData decode/paste works in
+-- the worker (the atlas_worker precedent); love.graphics is not, and
+-- never will be: GPU objects are main-thread only.
+--
 -- The whole loop runs under pcall: an error pushes { fatal = err } and
 -- the thread RETURNS -- never a thread error, never a hung demand()
 -- without quit (MeshWorker registers shutdown with SessionLifecycle).
 --
 -- Commands: { cmd="buildChunk", id, epoch, key, payload={flat,rect,opts} }
 --           { cmd="buildMap",   id, epoch, key,
---             payload={script, modPath, spec} }
+--             payload={script, modPath, spec, permissions, readMods,
+--                      lowMemory} }
 --           { cmd="quit" }
 -- Results:  { id, epoch, key, ok=true, result=..., ms=... }
 --           { id, epoch, key, ok=false, err=... } | { fatal=... }
@@ -22,6 +49,7 @@ require("love.thread")
 require("love.filesystem")
 require("love.timer")
 require("love.data")
+require("love.image")
 
 local cmdName, outName = ...
 local cmdCh = love.thread.getChannel(cmdName)
@@ -58,35 +86,107 @@ local function buildChunk(payload)
   return { blocks = out }
 end
 
-local function buildMap(modId, payload)
+-- Class E environments, cached per mod (see header).  The script chunk
+-- is cached with the environment: re-loading it per job would re-run
+-- its top level against warm module caches for no benefit.
+local MAX_ENVS = 2
+local envCache = {}   -- modId -> { env=, chunk=, script= }
+local envOrder = {}   -- modIds, oldest first
+
+local function scopedReader(SafePath, basePath, what)
+  return function(path)
+    local ok, safe = pcall(SafePath.join, basePath, path, what)
+    if not ok then return nil, tostring(safe) end
+    local data = love.filesystem.read(safe)
+    if data == nil then return nil, "asset not found: " .. tostring(path) end
+    return data
+  end
+end
+
+local function envFor(modId, payload)
+  local hit = envCache[modId]
+  if hit and hit.script == payload.script then
+    -- Refresh the per-job capabilities: readMods/lowMemory can change
+    -- between submits, the environment itself must not go stale.
+    hit.payload = payload
+    return hit
+  end
   local Sandbox = require("src.mods.Sandbox")
   local SafePath = require("src.mods.SafePath")
-  local Job = require("src.mods.Job")
-  -- Same sandbox as mod.job. Permissions are NOT forwarded: "compute"
-  -- would hand the script love.thread, which is exactly what the pool
-  -- exists to avoid. The only additions are env.mesher (mesh permission
-  -- was checked on the main thread before submit) and a read-only asset
-  -- byte reader scoped to the mod folder.
-  local env = Sandbox.envFor({ modId = modId, permissions = {} })
+  local LegacyCompat = require("src.mods.LegacyCompat")
+  -- The same compat layer Loader:_modEnv builds on the main thread.
+  -- game() answers nil: there is no live Game in a worker, so the
+  -- filesystem shim's storage arm stays off and writes land in the
+  -- mod's private compat overlay exactly as on the main thread.
+  local compat = LegacyCompat.new({
+    modId = modId, modPath = payload.modPath, fs = love.filesystem,
+    game = function() return nil end,
+  })
+  local env = Sandbox.envFor({
+    modId = modId, permissions = payload.permissions or {},
+    compat = compat,
+  })
   env.mesher = mesherFacade()
-  env.require = function(name)
-    error(("[%s] require(%q) is not available inside a mesh map job; "
-      .. "load mod files through assets.read + load"):format(modId,
-      tostring(name)), 2)
-  end
-  local modPath = payload.modPath or ""
+  local entry = { env = env, script = payload.script, payload = payload }
   env.assets = {
-    read = function(path)
-      local ok, safe = pcall(SafePath.join, modPath, path, "a mesh asset")
-      if not ok then return nil, tostring(safe) end
-      local data = love.filesystem.read(safe)
-      if data == nil then return nil, "asset not found: " .. tostring(path) end
-      return data
+    read = scopedReader(SafePath, payload.modPath or "", "a mesh asset"),
+    -- Only mods the Loader resolved from the manifest's declared
+    -- (optional) dependencies and the caller named: payload.readMods
+    -- maps otherId -> that mod's folder, resolved engine-side on the
+    -- main thread.  Anything else is refused by name.
+    readMod = function(otherId, path)
+      local base = entry.payload.readMods
+        and entry.payload.readMods[otherId]
+      if type(base) ~= "string" then
+        return nil, "readMod not granted for " .. tostring(otherId)
+      end
+      return scopedReader(SafePath, base, "a mesh asset")(path)
+    end,
+    list = function(rel)
+      local okPath, safe = pcall(SafePath.join, entry.payload.modPath,
+        type(rel) == "string" and rel or "", "a mesh asset")
+      if not okPath then return nil end
+      return love.filesystem.getDirectoryItems(safe)
+    end,
+    info = function(rel)
+      local okPath, safe = pcall(SafePath.join, entry.payload.modPath,
+        rel, "a mesh asset")
+      if not okPath then return nil end
+      local info = love.filesystem.getInfo(safe)
+      if not info then return nil end
+      return { type = info.type, size = info.size }
     end,
   }
-  local chunk, loadErr = Sandbox.loadFile(love.filesystem, payload.script, env)
+  local chunk, loadErr = Sandbox.loadFile(love.filesystem,
+    payload.script, env)
   if not chunk then return nil, loadErr or ("could not load " .. payload.script) end
-  local ok, result = pcall(chunk, payload.spec)
+  entry.chunk = chunk
+  if envCache[modId] then
+    for i = #envOrder, 1, -1 do
+      if envOrder[i] == modId then table.remove(envOrder, i) end
+    end
+  end
+  envCache[modId] = entry
+  envOrder[#envOrder + 1] = modId
+  while #envOrder > MAX_ENVS do
+    local old = table.remove(envOrder, 1)
+    envCache[old] = nil
+  end
+  return entry
+end
+
+local MAX_RESULT_BYTES = 64 * 1024 * 1024
+
+local function buildMap(modId, payload)
+  local Job = require("src.mods.Job")
+  local entry, envErr = envFor(modId, payload)
+  if not entry then return nil, envErr end
+  local ok, result = pcall(entry.chunk, payload.spec)
+  if payload.lowMemory then
+    -- Low tier (Anbernic-class): the module caches stay, the per-map
+    -- structures/quads do not get to linger into the next job.
+    collectgarbage("collect")
+  end
   if not ok then return nil, tostring(result) end
   if type(result) ~= "table" then
     return nil, "mesh map job must return a result table"
@@ -96,6 +196,13 @@ local function buildMap(modId, payload)
   -- Job.plain names it instead of dropping it silently.
   local plain, plainErr = Job.plain(result)
   if plainErr then return nil, plainErr end
+  local bytes = 0
+  for _, field in ipairs({ "terrainBlob", "auxBlob" }) do
+    if type(plain[field]) == "string" then bytes = bytes + #plain[field] end
+  end
+  if bytes > MAX_RESULT_BYTES then
+    return nil, "mesh map result over the byte ceiling"
+  end
   return plain
 end
 

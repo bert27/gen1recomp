@@ -1688,7 +1688,11 @@ local function resolveFlat(flat, rect, opts)
     local R = flatReader(flat)
     R.bytes(4)
     local ver, W, H = R.u16(), R.u16(), R.u16()
-    if ver ~= 1 then error("TSF1 version no soportada: " .. ver, 0) end
+    -- v2 = v1 + trailer TSX1 (QUADS/SPRITES/RETAINED del mod): al
+    -- resolver solo celdas se valida y se salta el trailer entero.
+    if ver ~= 1 and ver ~= 2 then
+      error("TSF1 version no soportada: " .. ver, 0)
+    end
     if W < 1 or H < 1 or W > 4096 or H > 4096 then
       error("TSF1 dimensiones invalidas", 0)
     end
@@ -1767,7 +1771,20 @@ local function resolveFlat(flat, rect, opts)
         if spanTile >= 0 then spans[k] = spanTile end
       end
     end
-    if R.pos() - 1 ~= #flat then
+    if ver == 2 then
+      local trailer = flat:sub(R.pos())
+      if trailer:sub(1, 4) ~= "TSX1" then
+        error("TSF1 v2 sin trailer TSX1", 0)
+      end
+      -- totalLen del trailer: tras magic+ver+flags+identidad
+      local idLen = trailer:byte(9) + trailer:byte(10) * 256
+      local tp = 11 + idLen
+      local total = trailer:byte(tp) + trailer:byte(tp + 1) * 256
+        + trailer:byte(tp + 2) * 65536 + trailer:byte(tp + 3) * 16777216
+      if total ~= #trailer then
+        error("TSX1 longitud no coincide", 0)
+      end
+    elseif R.pos() - 1 ~= #flat then
       error("TSF1 longitud no coincide con la cabecera", 0)
     end
 

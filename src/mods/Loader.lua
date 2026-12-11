@@ -1675,14 +1675,64 @@ function Loader:_api(mod)
             return MW.submit(modId, "chunk", key,
               { flat = flat, rect = rect, opts = opts }, opts)
           end,
+          -- Class E: build a whole map (structures+aux) in a pool
+          -- worker.  The worker environment is the mod's own sandbox
+          -- (see mesh_worker.lua), so the manifest permissions travel
+          -- with the job.  opts.readMods names other mods whose files
+          -- the job may read through assets.readMod; only declared
+          -- (optional) dependencies that are active are granted, and
+          -- their folders are resolved here, engine-side -- a job can
+          -- never name a path or a mod the manifest did not declare.
+          -- opts.lowMemory asks the worker to collect after the job.
+          -- The key must identify the work exactly (map, slot,
+          -- variant, generation, identity): dedupe returns the
+          -- in-flight job for a repeated key.
           buildMapAsync = function(_, key, script, spec, opts)
             local MW = engineRequire("src.mods.MeshWorker")
             if not MW then return nil, "mesh worker pool unavailable" end
             local okPath, safe = pcall(require("src.mods.SafePath").join,
               mod.path, script, "a mesh map job script")
             if not okPath then return nil, tostring(safe) end
+            local readMods = nil
+            if type(opts) == "table" and type(opts.readMods) == "table" then
+              local declared = {}
+              for _, list in ipairs({ mod.manifest.dependencySpecs,
+                                      mod.manifest.optionalSpecs }) do
+                for _, dep in ipairs(list or {}) do
+                  if dep.id then declared[dep.id] = true end
+                end
+              end
+              readMods = {}
+              for _, otherId in ipairs(opts.readMods) do
+                local other = loader.mods[otherId]
+                -- Reciprocal declaration counts too: morebuildings
+                -- declares TERRARIUM as an optional dependency, which
+                -- is the integration consent; forcing TERRARIUM to
+                -- declare it back would close an optional loop the
+                -- load order then has to break with a warning.
+                local reciprocal = false
+                if other and not declared[otherId] then
+                  for _, list in ipairs({
+                      other.manifest.dependencySpecs,
+                      other.manifest.optionalSpecs }) do
+                    for _, dep in ipairs(list or {}) do
+                      if dep.id == modId then reciprocal = true end
+                    end
+                  end
+                end
+                if other and isActive(other)
+                   and (declared[otherId] or reciprocal) then
+                  readMods[otherId] = other.path
+                end
+              end
+              if not next(readMods) then readMods = nil end
+            end
             return MW.submit(modId, "map", key,
-              { script = safe, modPath = mod.path, spec = spec }, opts)
+              { script = safe, modPath = mod.path, spec = spec,
+                permissions = mod.manifest.permissionSet,
+                readMods = readMods,
+                lowMemory = type(opts) == "table"
+                  and opts.lowMemory == true or nil }, opts)
           end,
           poll = function(_, handle)
             local MW = engineRequire("src.mods.MeshWorker")
