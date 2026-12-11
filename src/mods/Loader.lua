@@ -1663,6 +1663,7 @@ function Loader:_api(mod)
           maxWaterQuads = function(_, ...) return api.maxWaterQuads(...) end,
           setThreads = function(_, ...) return api.setThreads(...) end,
           numThreads = function() return api.numThreads() end,
+          resolveChunk = function(_, ...) return api.resolveChunk(...) end,
         }
       end
       local function refuse()
@@ -1680,7 +1681,7 @@ function Loader:_api(mod)
                fillQuadIndices = refuse, maxQuads = refuse,
                maxWallQuads = refuse, maxRoofQuads = refuse,
                maxWaterQuads = refuse, setThreads = refuse,
-               numThreads = refuse }
+               numThreads = refuse, resolveChunk = refuse }
     end)(),
     -- namespaced per mod; M11 backs these with save.modData /
     -- options.modOptions, the shape mods compile against is already final

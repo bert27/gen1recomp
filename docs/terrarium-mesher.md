@@ -47,6 +47,7 @@ and the mod keeps its Lua mesher.
 | `roofsInto(inp, w, h, opts, vertsOut, idxOut)` | `inp` table: `hasRun, runH, rise, extent, front, north, roofRows, tileMap, tiles, heights`. Returns `nQuads[, vertsOut, idxOut]`. |
 | `quadsInto(quads, groundAO, vertsOut, idxOut)` | `quads`: list of `{ c = {{x,y,z} x4}, uv = {{u,v} x4}, shade = number or {x4}, sky = nil/true/false }`. Returns `nQuads[, vertsOut, idxOut]`. |
 | `fillQuadIndices(nQuads, idxOut)` | Writes `0,1,2,0,2,3` per quad. Returns the index buffer. |
+| `resolveChunk(spec)` | **Whole-map resolution, engine side (opcion 2).** Runs the same cell-resolution loop as the mod's `MeshNativePass` (PR #57) HERE, in engine Lua with FFI, and returns the finished geometry as a list of blocks `{ target = 1\|2, verts, idx, n }` (`target` 1 = main sink, 2 = water sink; `verts`/`idx` are `ByteData` in the game, cdata in tests without `love.data`). `spec = { map, S, tw, th, r, isUrban, isBeach, waterShore, grassBaseShade, waterBase, tick, masks }` — the same context `MeshNativePass.tryRun` builds, minus the sinks; `S`/`waterShore`/`map` are passed by reference, never copied. Returns `nil, err` on a bad spec or a failed pass (never a crash; the mod falls back to Lua). |
 | `maxQuads(w, h)` / `maxWallQuads(w, h, maxBands)` / `maxRoofQuads(w, h)` / `maxWaterQuads(w, h)` | Output sizing queries. |
 | `setThreads(n)` / `numThreads()` | Rayon pool. `0` = auto. Serial passes are the default; `_par` is intentionally not exposed (the measured win is the serial core). |
 
@@ -66,6 +67,23 @@ pointer is dereferenced; the Rust side re-checks dims and caps
 mod; Rust only produces vertices. No `love.thread` worker sees this
 binding (a `mod.job` worker is a fresh state with the same sandbox);
 registering it in `job_worker.lua` is the later B2 phase.
+
+### `resolveChunk`: lifetime contract and sizing
+
+The output buffers are **reused by grid size** (one cached set per
+`W x H`, like the FFI hook reuses its cdata): a fresh `ByteData` per call
+would cost ~17 ms (25 MB per chunk, mostly walls at the `W*H*4*bands`
+bound). The returned blocks are therefore **only valid until the next
+`resolveChunk` call**; the mod must finish the mesh (`finish()`) before
+the next chunk, which `ChunkMesher.build` already guarantees. The
+`idx` buffers follow the standard per-quad pattern (`0,1,2,0,2,3`,
+verified in the crate); a sink that regenerates indices may ignore
+them. Measured in the VM harness (LuaJIT, synthetic maps at real
+scale): the resolver equals the FFI hook on identical data
+(R24 2.25 ms vs 2.33 ms; Celeste 3.75 ms vs 3.65 ms, median of 3 runs),
+and beats the table-passing path (1.87/2.75 ms on flat grids); see
+`capa2/opcion2/harness/bench_resolve.lua`. The absolute in-game number
+(R24 -> Celeste load) still has to be measured on the Mac.
 
 ## Library resolution (Mac first)
 
