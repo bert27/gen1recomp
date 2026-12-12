@@ -91,7 +91,15 @@ if grep -Eq '^(data|assets)/generated/[^/]+|^(data|assets)/generated/.+/' "$LIST
   fail "game.love unexpectedly contains generated ROM data"
 fi
 
-for required in tools/save-editor/App.lua tools/save-editor/Kit.lua \
+# Piezas del permiso "mesh" que el build empaquetado de pokemon3d
+# detecta por contenido antes de activar el permiso en el manifest
+# de TERRARIUM: si alguna falta, el game.love no debe presentarse
+# como fork completo (el mod caería a adopción plana sin que nadie
+# lo notara al empaquetar). Ver docs/subida-gpu.md.
+for required in src/mods/Manifest.lua src/mods/Loader.lua \
+                src/mods/GpuUpload.lua src/mods/NativeMesher.lua \
+                src/mods/MeshWorker.lua src/mods/mesh_worker.lua \
+                tools/save-editor/App.lua tools/save-editor/Kit.lua \
                 tools/save-editor/PadInput.lua \
                 tools/save-editor/panels/Party.lua \
                 tools/rom_manifest.json tools/rom_manifest_blue.json \
