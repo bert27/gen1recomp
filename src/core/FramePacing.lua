@@ -75,6 +75,9 @@ local state = {
   sleepMsTotal = 0,
   lastCap = nil,
   lastHz = nil,
+  lastPresentEnd = nil,
+  intervalEma = nil,
+  missed = 0,
   logStarted = false,
 }
 
@@ -92,6 +95,7 @@ function FramePacing.reset()
   state.workEma, state.lastMode, state.heapAtCycleEndKB = nil, nil, nil
   state.frames, state.gcMsTotal, state.gcMsWorst, state.gcCycles = 0, 0, 0, 0
   state.sleeps, state.sleepMsTotal = 0, 0
+  state.lastPresentEnd, state.intervalEma, state.missed = nil, nil, 0
   -- tuned stays: setpause/setstepmul are process-global, reset() is for
   -- tests of the planning math, not for un-tuning a live process.
 end
@@ -148,11 +152,14 @@ end
 local function maybeLogStats()
   if state.frames % LOG_EVERY_FRAMES ~= 0 then return end
   logLine(("[ritmo] resumen fotogramas=%d modo=%s cap=%s panel=%s "
-    .. "trabajoEMA=%sms gcTotal=%sms gcPeor=%sms gcCiclos=%d "
-    .. "sleeps=%d sleepTotal=%sms"):format(
+    .. "trabajoEMA=%sms intervaloEMA=%sms perdidos=%d gcTotal=%sms "
+    .. "gcPeor=%sms gcCiclos=%d sleeps=%d sleepTotal=%sms"):format(
     state.frames, tostring(state.lastMode), tostring(state.lastCap),
     state.lastHz and (tostring(state.lastHz) .. "Hz") or "sin-dato",
     state.workEma and ("%.2f"):format(state.workEma * 1000) or "sin-dato",
+    state.intervalEma and ("%.2f"):format(state.intervalEma * 1000)
+      or "sin-dato",
+    state.missed,
     ("%.1f"):format(state.gcMsTotal), ("%.2f"):format(state.gcMsWorst),
     state.gcCycles, state.sleeps, ("%.1f"):format(state.sleepMsTotal)))
 end
@@ -170,6 +177,26 @@ function FramePacing.plan(opts)
   local now = tonumber(opts.now) or 0
   local presentEnd = tonumber(opts.presentEnd) or now
   state.frames = state.frames + 1
+  -- Intervalo real entre presents y vblanks perdidos: discrimina en
+  -- juego si el resto es espera de rejilla (intervaloEMA en múltiplos
+  -- del periodo del panel, perdidos altos) o trabajo (trabajoEMA alto).
+  if state.lastPresentEnd and presentEnd > state.lastPresentEnd then
+    local interval = presentEnd - state.lastPresentEnd
+    if interval < 1 then
+      if state.intervalEma then
+        state.intervalEma = state.intervalEma
+          + (interval - state.intervalEma) * 0.1
+      else
+        state.intervalEma = interval
+      end
+      local budget = cap > 0 and (1 / cap)
+        or (hz and hz > 0 and (1 / hz) or (1 / 60))
+      if interval > budget * 1.4 then
+        state.missed = state.missed + 1
+      end
+    end
+  end
+  state.lastPresentEnd = presentEnd
 
   local panelPaced = opts.visible ~= false and opts.vsyncOn
     and opts.gated ~= false
@@ -192,7 +219,27 @@ function FramePacing.plan(opts)
   end
   local work = state.workEma or budget * 0.5
   if work > budget then work = budget end
-  local target = presentEnd + budget - work - GUARD
+  -- Alineación a la rejilla del panel (sesión 2026-12-12 15:49, cap 60
+  -- con resto ~10 ms y un 20-35 % de fotogramas en 25-50 ms): si el
+  -- vsync está confirmado (gated) y se conoce el panel, present() solo
+  -- voltea en vblanks. Dormir para que el trabajo acabe justo antes del
+  -- vencimiento (target clásico) es frágil: cualquier fotograma con
+  -- trabajo por encima de la EMA + guarda, o un sleep que se pasa,
+  -- pierde el vblank entero aunque el trabajo cupiera de sobra en el
+  -- presupuesto empezando al volver present(). En su lugar solo se
+  -- duerme lo imprescindible para no voltear ANTES del vencimiento:
+  -- el trabajo debe acabar después del vblank anterior al debido, y
+  -- present() espera el resto. Con trabajo pesado (el régimen real,
+  -- 9-13 ms de 16,7) el sleep es cero y la espera en present absorbe
+  -- la varianza; con trabajo ligero el sleep mantiene el cap.
+  local target
+  local panelPeriod = hz and hz > 0 and (1 / hz) or nil
+  if opts.vsyncOn and opts.gated == true and panelPeriod
+      and budget > panelPeriod * 1.05 then
+    target = presentEnd + budget - panelPeriod - work
+  else
+    target = presentEnd + budget - work - GUARD
+  end
   local sleep = target - now
   if sleep < 0 then sleep = 0 end
   if sleep > budget then sleep = budget end
@@ -212,14 +259,15 @@ function FramePacing.slack(opts)
   if opts.sleep and opts.sleep > 0 then return opts.sleep end
   local hz = tonumber(opts.hz)
   local cap = tonumber(opts.cap) or 0
-  local period
-  if hz and hz > 0 then
-    period = 1 / hz
-  elseif cap > 0 then
-    period = 1 / cap
-  else
-    period = 1 / 60
-  end
+  -- El presupuesto del fotograma es el mayor de cap y panel: con cap 60
+  -- en panel de 120 Hz el fotograma dura 16,7 ms, no 8,3; usar solo el
+  -- periodo del panel daba hueco cero siempre y el GC acotado nunca
+  -- corría en ese régimen (toda la deuda caía en el colector automático
+  -- dentro del trabajo). Con cap por encima del panel manda el panel.
+  local period = nil
+  if cap > 0 then period = 1 / cap end
+  if hz and hz > 0 then period = math.max(period or 0, 1 / hz) end
+  if not period then period = 1 / 60 end
   local work = state.workEma or period * 0.5
   local slack = period - work
   if slack < 0 then slack = 0 end
@@ -312,6 +360,8 @@ function FramePacing.stats()
     gcCycles = state.gcCycles,
     sleeps = state.sleeps,
     sleepMsTotal = state.sleepMsTotal,
+    intervalEmaMs = state.intervalEma and state.intervalEma * 1000 or nil,
+    missed = state.missed,
   }
 end
 
