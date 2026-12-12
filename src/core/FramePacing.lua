@@ -99,6 +99,7 @@ local state = {
   lastModeKey = nil, -- modo+cap+panel+origen ya logueados
   presentEmaMs = nil, -- espera media de present() medida en el bucle
   presentSamples = 0,
+  presentUltimoMs = nil, -- última espera de present (GC, ver gcStep)
 }
 
 -- El entorno no cambia dentro del proceso: cada variable se lee una
@@ -197,6 +198,7 @@ function FramePacing.reset()
   state.sleeps, state.sleepMsTotal = 0, 0
   state.lastPresentEnd, state.intervalEma, state.missed = nil, nil, 0
   state.presentEmaMs, state.presentSamples = nil, 0
+  state.presentUltimoMs = nil
   resto = restoNuevo()
   restoHabilitado = nil
   envCache = {}
@@ -551,6 +553,7 @@ function FramePacing.noteRestoPresent(inicio, fin)
         state.presentEmaMs = esperaMs
       end
       state.presentSamples = state.presentSamples + 1
+      state.presentUltimoMs = esperaMs
     end
   end
   if not restoActivo() or not resto.activo then return end
@@ -798,7 +801,13 @@ function FramePacing.slack(opts)
   if hz and hz > 0 then period = math.max(period or 0, 1 / hz) end
   if not period then period = 1 / 60 end
   local work = state.workEma or period * 0.5
-  local slack = period - work
+  -- [reparacion-128] Slack real: el GC tras present corre dentro
+  -- del periodo siguiente (logs 000817: gcMotor 1,32-1,37 ms en
+  -- 300/300 fotogramas empujando la fase a 13,97-14,71). Sin
+  -- margen para varianza/eventos, el presupuesto sobreestima el
+  -- hueco y el present siguiente llega tarde tras el vblank.
+  -- Dormir para alinear empeora: la palanca es llegar antes.
+  local slack = period - work - 0.002
   if slack < 0 then slack = 0 end
   return slack
 end
@@ -839,6 +848,13 @@ function FramePacing.gcStep(slackSeconds, opts)
   -- pesado real (trabajo >= periodo), donde cada fotograma pagaba un
   -- collectgarbage("count") para decidir no hacer nada.
   local forcedMs = tonumber(envFlag("POKEPORT_GC_BUDGET_MS"))
+  -- [reparacion-128] Present largo (>8,3 ms: vblank perdido o cola
+  -- GPU): el vencimiento siguiente está cerca, GC=0 este
+  -- fotograma y la deuda se paga con present corto o en menús.
+  if not forcedMs and (state.presentUltimoMs or 0) > 8.3 then
+    restoNoteGc(0, clock())
+    return 0, false
+  end
   if not forcedMs and (tonumber(slackSeconds) or 0) <= 0.00001 then
     restoNoteGc(0, clock())
     return 0, false
