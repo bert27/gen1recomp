@@ -134,6 +134,36 @@ spent, done = FramePacing.gcStep(0.01, {
 eq(done, true, "finished gc cycle reported")
 eq(steps, 1, "finished gc cycle stops at once")
 
+-- Sin hueco real no hay GC, aunque el fotograma anterior perdiera
+-- vblank: tras present el periodo siguiente ya corre y un suelo o un
+-- duplicado retrasa el fotograma que ya va tarde (sesión 15:37).
+FramePacing.reset()
+steps = 0
+spent, done = FramePacing.gcStep(0, {
+  clock = function() return now end, gc = fakeGc, missedFrame = true,
+})
+eq(spent, 0, "sin hueco el GC gasta cero aunque se perdiera vblank")
+eq(steps, 0, "sin hueco no se da ni un paso de GC")
+
+-- Con hueco pequeño el presupuesto es fracción del hueco, nunca más:
+-- 0,4 ms de hueco -> 0,2 ms de presupuesto (un paso de 0,2 ms).
+steps = 0
+spent = FramePacing.gcStep(0.0004, {
+  clock = function() return now end, gc = fakeGc,
+})
+check(spent <= 0.45, "GC dentro de la fracción del hueco (gastado "
+  .. tostring(spent) .. " ms)")
+check(steps >= 1, "con hueco el GC sí avanza")
+
+-- Perder vblank solo sube la fracción del hueco que haya (80 %),
+-- no crea hueco: 1 ms de hueco -> 0,8 ms de presupuesto.
+steps = 0
+spent = FramePacing.gcStep(0.001, {
+  clock = function() return now end, gc = fakeGc, missedFrame = true,
+})
+check(spent <= 1.05, "deuda/vblank no supera el hueco (gastado "
+  .. tostring(spent) .. " ms)")
+
 -- DrawBatch: many adds, one submission, state captured/restored,
 -- capacity overflow flushes and restarts.
 local draws, batches = 0, 0
