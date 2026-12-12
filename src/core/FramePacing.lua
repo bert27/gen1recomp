@@ -79,6 +79,8 @@ local state = {
   intervalEma = nil,
   missed = 0,
   logStarted = false,
+  logBuffer = nil, -- últimas líneas de ritmo.log en memoria (ver logLine)
+  lastModeKey = nil, -- modo+cap+panel+origen ya logueados
 }
 
 local function envFlag(name)
@@ -117,8 +119,11 @@ local function restoNuevo()
     ultimoPresentFin = nil,
     baseTrasPresent = nil, -- fin de present/plan/GC: desde ahí duerme
     sleepPrevisto = nil, -- segundos que plan() mandó dormir (nil: legacy/off)
+    planAhora = nil, -- reloj al decidir plan(): el GC descuenta de ahí
+    sleepTrasGc = nil, -- sleep que queda tras el GC (lo que duerme de verdad)
     presupuesto = nil, -- segundos por fotograma según cap/panel
     modo = nil, cap = nil, hz = nil, vsync = nil, gated = nil,
+    capOrigen = nil, -- de dónde sale el cap (opción/defecto/techo/bucle)
     updateFin = nil,
     -- Ventana de 300 fotogramas presentados: sumas en ms y contadores.
     frames = 0,
@@ -131,6 +136,8 @@ local function restoNuevo()
     sumaTrasPresent = 0, nTrasPresent = 0,
     sumaGc = 0, nGc = 0, gcConGasto = 0,
     sumaSleepPrevisto = 0, nSleepPrevisto = 0,
+    sumaSleepTrasGc = 0, nSleepTrasGc = 0,
+    sumaEventosYExceso = 0, nEventosYExceso = 0,
     sumaSleepYEventos = 0, nSleepYEventos = 0,
     sumaExcesoTrasSleep = 0, nExceso = 0,
     perdidosATiempo = 0, perdidosTarde = 0,
@@ -163,6 +170,7 @@ function FramePacing.reset()
   state.lastPresentEnd, state.intervalEma, state.missed = nil, nil, 0
   resto = restoNuevo()
   restoHabilitado = nil
+  state.logStarted, state.logBuffer, state.lastModeKey = false, nil, nil
   -- tuned stays: setpause/setstepmul are process-global, reset() is for
   -- tests of the planning math, not for un-tuning a live process.
 end
@@ -186,30 +194,90 @@ end
 -- ningún log de sesión (perf.log es del mod), así que la ausencia de
 -- [ritmo] allí no probaba que el ritmo no entrara. Todo con pcall:
 -- sin filesystem (tests, luajit pelado) degrada a solo print.
+--
+-- [cap-1718] Sesión 2026-12-12 17:18: ritmo.log llegó con UNA línea
+-- (modo=software cap=30) pese a miles de fotogramas: ni [resto] ni el
+-- resumen cada 300. La primera línea se escribía con write (truncando
+-- el fichero en cada arranque del proceso, p. ej. al volver al
+-- lanzador cerrando la ventana) y el resto dependía de append, sin
+-- comprobar su resultado. Ahora: al arrancar se lee la cola del
+-- fichero anterior, se guarda en memoria acotada y cada línea nueva
+-- reescribe esa cola con write (una escritura pequeña cada 300
+-- fotogramas, sin spam y sin depender de append). Si write no está,
+-- se cae a append como antes.
+local LOG_MAX_LINES = 240 -- cola conservada entre sesiones
+local function logSeed()
+  if state.logBuffer then return end
+  state.logBuffer = {}
+  if not (love and love.filesystem and love.filesystem.read) then return end
+  local ok, contenido = pcall(love.filesystem.read, "logs/ritmo.log")
+  if not ok or type(contenido) ~= "string" then return end
+  for linea in (contenido .. "\n"):gmatch("(.-)\n") do
+    if linea ~= "" then state.logBuffer[#state.logBuffer + 1] = linea end
+  end
+  while #state.logBuffer > LOG_MAX_LINES do
+    table.remove(state.logBuffer, 1)
+  end
+end
+
 local function logLine(line)
   print(line)
-  if not (love and love.filesystem and love.filesystem.append) then return end
+  if not (love and love.filesystem
+      and (love.filesystem.write or love.filesystem.append)) then
+    return
+  end
   pcall(function()
+    logSeed()
     if not state.logStarted then
       state.logStarted = true
       if love.filesystem.createDirectory then
         love.filesystem.createDirectory("logs")
       end
-      if love.filesystem.write then
-        love.filesystem.write("logs/ritmo.log", line .. "\n")
-        return
-      end
+      state.logBuffer[#state.logBuffer + 1] =
+        "[ritmo] --- arranque del motor (se conserva la cola anterior) ---"
     end
-    love.filesystem.append("logs/ritmo.log", line .. "\n")
+    state.logBuffer[#state.logBuffer + 1] = line
+    while #state.logBuffer > LOG_MAX_LINES do
+      table.remove(state.logBuffer, 1)
+    end
+    if love.filesystem.write then
+      love.filesystem.write("logs/ritmo.log",
+        table.concat(state.logBuffer, "\n") .. "\n")
+    else
+      love.filesystem.append("logs/ritmo.log", line .. "\n")
+    end
   end)
 end
 
-local function logMode(mode, cap, hz)
+-- [cap-1718] Origen del cap que plan() recibió: si coincide con el cap
+-- vivo de FrameCap, su origen registrado (opción guardada MAX FPS,
+-- defecto, techo de rendimiento, DISPLAY...); si difiere, lo impuso el
+-- bucle de main.lua (ventana oculta 10, importador 15, inactivo por
+-- entorno o DISPLAY sin vsync/confirmación, que cae al defecto 60).
+-- Solo se lee para el log: ningún valor se toca.
+local function capOrigenDe(cap, opts)
+  if opts and opts.capOrigen then return opts.capOrigen end
+  local ok, FrameCap = pcall(require, "src.core.FrameCap")
+  if ok and FrameCap and tonumber(cap) == tonumber(FrameCap.current) then
+    return FrameCap.origen or "cap vivo de FrameCap sin origen registrado"
+  end
+  return "bucle de main.lua (oculto/inactivo/importador o DISPLAY "
+    .. "sin ritmo de panel: cap distinto al vivo de FrameCap)"
+end
+
+local function logMode(mode, cap, hz, opts)
   state.lastCap, state.lastHz = cap, hz
-  if state.lastMode == mode then return end
+  local origen = capOrigenDe(cap, opts)
+  local clave = table.concat({ tostring(mode), tostring(cap),
+    tostring(hz), origen }, "|")
+  if state.lastModeKey == clave then return end
+  state.lastModeKey = clave
   state.lastMode = mode
-  logLine(("[ritmo] modo=%s cap=%s panel=%s"):format(
-    mode, tostring(cap), hz and (tostring(hz) .. "Hz") or "sin-dato"))
+  logLine(("[ritmo] modo=%s cap=%s panel=%s vsync=%s gated=%s "
+    .. "origenCap=%s"):format(
+    mode, tostring(cap), hz and (tostring(hz) .. "Hz") or "sin-dato",
+    tostring(opts and opts.vsyncOn), tostring(opts and opts.gated),
+    origen))
 end
 
 -- Resumen periódico que discrimina en juego: modo real, trabajo EMA
@@ -240,10 +308,11 @@ local function restoMedias()
     if not cuenta or cuenta <= 0 then return nil end
     return suma / cuenta
   end
-  return {
+  local medias = {
     frames = n,
     modo = resto.modo, cap = resto.cap, hz = resto.hz,
     vsync = resto.vsync, gated = resto.gated,
+    capOrigen = resto.capOrigen,
     cuadroMs = media(resto.sumaCuadro, resto.nCuadro),
     maxCuadroMs = resto.maxCuadro,
     updateMotorMs = resto.sumaUpdate / n,
@@ -260,12 +329,25 @@ local function restoMedias()
     gcMotorMs = media(resto.sumaGc, resto.nGc),
     gcConGasto = resto.gcConGasto, nGc = resto.nGc,
     sleepPrevistoMs = media(resto.sumaSleepPrevisto, resto.nSleepPrevisto),
+    sleepTrasGcMs = media(resto.sumaSleepTrasGc, resto.nSleepTrasGc),
+    eventosYExcesoMs = media(resto.sumaEventosYExceso,
+      resto.nEventosYExceso),
     sleepYEventosMs = media(resto.sumaSleepYEventos, resto.nSleepYEventos),
     excesoTrasSleepMs = media(resto.sumaExcesoTrasSleep, resto.nExceso),
     perdidosATiempo = resto.perdidosATiempo,
     perdidosTarde = resto.perdidosTarde,
     descartados = resto.descartados,
   }
+  -- [cap-1718] Hueco motor interior aproximado: lo que el mod ve como
+  -- un solo hueco (12,51 ms en la sesión 17:18) partido en espera
+  -- antes de present + present + tras present + GC + sleep que queda
+  -- tras el GC + eventos/exceso hasta el siguiente update. Medias de
+  -- denominadores casi iguales; sirve para ver qué manda, no como
+  -- suma exacta al céntimo.
+  medias.huecoMotorMs = medias.esperaAntesPresentMs + medias.presentMs
+    + (medias.trasPresentMs or 0) + (medias.gcMotorMs or 0)
+    + (medias.sleepTrasGcMs or 0) + (medias.eventosYExcesoMs or 0)
+  return medias
 end
 
 -- [resto-1294] Una línea en español claro por ventana de 300
@@ -284,7 +366,21 @@ local function restoLinea()
     return v and ("%.2f"):format(v) or "sin-dato"
   end
   local lectura
-  if m.presentMs >= 4 and m.perdidosATiempo > m.perdidosTarde then
+  if m.cap and m.hz and m.cap > 0 and m.cap < m.hz
+      and ((m.sleepTrasGcMs or 0) + m.presentMs) >= 4 then
+    -- Firma de la sesión 17:18 (cap 30, panel 60): el sleep software
+    -- apunta a acabar el trabajo justo en el vblank anterior al
+    -- debido, así que unos fotogramas voltean ahí (16,7 ms) y otros
+    -- esperan al debido (33,3 ms); la media 22,48 es esa mezcla y el
+    -- hueco es espera impuesta por el cap, no trabajo ni GC. El cap
+    -- se respeta: si no es el que el usuario quiere, se cambia en
+    -- OPCIONES > MAX FPS, no aquí.
+    lectura = ("manda el cap %s por debajo del panel %sHz "
+      .. "(origen: %s): sleep+present son espera del ritmo impuesto, "
+      .. "no CPU/GC; para ir al panel, subir MAX FPS en opciones")
+      :format(tostring(m.cap), tostring(m.hz),
+        tostring(m.capOrigen or "sin-dato"))
+  elseif m.presentMs >= 4 and m.perdidosATiempo > m.perdidosTarde then
     lectura = "manda present llegando a tiempo: espera vsync/GPU/compositor, no CPU"
   elseif m.presentMs >= 4 and m.perdidosTarde > 0 then
     lectura = "manda present llegando tarde: trabajo o sleep empuja tras el vblank"
@@ -304,7 +400,10 @@ local function restoLinea()
     .. "dibujoMotor=%s esperaAntesPresent=%s present=%s (max %s, "
     .. ">4ms %d, >8.3ms %d, >16.7ms %d) fasePresent=%s "
     .. "intervaloPresent=%s trasPresent=%s gcMotor=%s (%d/%df con gasto) "
-    .. "sleepPrevisto=%s sleepYEventos=%s excesoTrasSleep=%s "
+    .. "sleepPrevisto=%s sleepTrasGc=%s eventosYExceso=%s "
+    .. "sleepYEventos=%s excesoTrasSleep=%s "
+    .. "huecoMotorAprox=%sms (esperaAntesPresent+present+trasPresent"
+    .. "+gcMotor+sleepTrasGc+eventosYExceso) origenCap=%s "
     .. "vblanksPerdidos llegandoATiempo=%d llegandoTarde=%d "
     .. "descartados=%d | lectura: %s"):format(
     m.frames, tostring(m.modo), tostring(m.cap),
@@ -316,7 +415,9 @@ local function restoLinea()
     m.present4, m.present83, m.present167,
     f(m.fasePresentMs), f(m.intervaloPresentMs), f(m.trasPresentMs),
     f(m.gcMotorMs), m.gcConGasto, m.nGc,
-    f(m.sleepPrevistoMs), f(m.sleepYEventosMs), f(m.excesoTrasSleepMs),
+    f(m.sleepPrevistoMs), f(m.sleepTrasGcMs), f(m.eventosYExcesoMs),
+    f(m.sleepYEventosMs), f(m.excesoTrasSleepMs),
+    f(m.huecoMotorMs), tostring(m.capOrigen or "sin-dato"),
     m.perdidosATiempo, m.perdidosTarde, m.descartados, lectura)
 end
 
@@ -333,6 +434,7 @@ function FramePacing.noteRestoUpdate(inicio, fin, activo)
     resto.activo = false
     resto.ultimoUpdateInicio, resto.ultimoPresentFin = nil, nil
     resto.baseTrasPresent, resto.sleepPrevisto = nil, nil
+    resto.planAhora, resto.sleepTrasGc = nil, nil
     return
   end
   resto.activo = true
@@ -347,6 +449,17 @@ function FramePacing.noteRestoUpdate(inicio, fin, activo)
     local tramo = restoSuma("sumaSleepYEventos", resto.baseTrasPresent, inicio)
     if tramo then
       resto.nSleepYEventos = resto.nSleepYEventos + 1
+      -- [cap-1718] Partir el tramo: sleep que quedaba tras el GC
+      -- frente a eventos del sistema + exceso del sleep + paso de dt
+      -- hasta que empieza update. Sin tocar love.run (shell), los
+      -- eventos se miden como resto tras el sleep previsto restante:
+      -- si el sleep se pasa, cae aquí, y por eso se llama exceso.
+      local sleepMs = (resto.sleepTrasGc or resto.sleepPrevisto or 0) * 1000
+      resto.sumaSleepTrasGc = resto.sumaSleepTrasGc + sleepMs
+      resto.nSleepTrasGc = resto.nSleepTrasGc + 1
+      resto.sumaEventosYExceso = resto.sumaEventosYExceso
+        + (tramo - sleepMs)
+      resto.nEventosYExceso = resto.nEventosYExceso + 1
       if resto.sleepPrevisto then
         resto.sumaExcesoTrasSleep = resto.sumaExcesoTrasSleep
           + (tramo - resto.sleepPrevisto * 1000)
@@ -356,6 +469,7 @@ function FramePacing.noteRestoUpdate(inicio, fin, activo)
   end
   resto.ultimoUpdateInicio = inicio
   resto.baseTrasPresent, resto.sleepPrevisto = nil, nil
+  resto.planAhora, resto.sleepTrasGc = nil, nil
   restoSuma("sumaUpdate", inicio, fin)
   resto.updateFin = fin
 end
@@ -416,9 +530,11 @@ function FramePacing.noteRestoPresent(inicio, fin)
       ultimoPresentFin = resto.ultimoPresentFin,
       baseTrasPresent = resto.baseTrasPresent,
       sleepPrevisto = resto.sleepPrevisto,
+      planAhora = resto.planAhora, sleepTrasGc = resto.sleepTrasGc,
       presupuesto = resto.presupuesto,
       modo = resto.modo, cap = resto.cap, hz = resto.hz,
       vsync = resto.vsync, gated = resto.gated,
+      capOrigen = resto.capOrigen,
       updateFin = resto.updateFin,
     }
     resto = restoNuevo()
@@ -437,6 +553,9 @@ local function restoNotePlan(sleep, mode, opts)
   resto.hz = tonumber(opts.hz)
   resto.vsync = opts.vsyncOn
   resto.gated = opts.gated
+  resto.capOrigen = capOrigenDe(resto.cap, opts)
+  resto.planAhora = type(opts.now) == "number" and opts.now or nil
+  resto.sleepTrasGc = nil -- lo fija restoNoteGc al acabar el GC
   local cap, hz = resto.cap or 0, resto.hz
   if cap > 0 then
     resto.presupuesto = 1 / cap
@@ -468,7 +587,18 @@ local function restoNoteGc(spentMs, fin)
     resto.nGc = resto.nGc + 1
     if spentMs > 0.01 then resto.gcConGasto = resto.gcConGasto + 1 end
   end
-  if type(fin) == "number" then resto.baseTrasPresent = fin end
+  if type(fin) == "number" then
+    resto.baseTrasPresent = fin
+    -- [cap-1718] El GC corre dentro de la ventana de sleep (la hora
+    -- de despertar no se mueve): lo que de verdad se duerme después
+    -- es el sleep previsto menos lo ya gastado desde plan().
+    if resto.sleepPrevisto and resto.planAhora then
+      resto.sleepTrasGc = math.max(0,
+        resto.sleepPrevisto - (fin - resto.planAhora))
+    elseif resto.sleepPrevisto then
+      resto.sleepTrasGc = resto.sleepPrevisto
+    end
+  end
 end
 
 -- Decide how long to sleep after present.  Pure: all inputs in opts.
@@ -515,7 +645,7 @@ function FramePacing.plan(opts)
     and opts.gated ~= false
     and (cap == 0 or (hz and hz > 0 and cap >= hz))
   if panelPaced then
-    logMode("panel", cap, hz)
+    logMode("panel", cap, hz, opts)
     maybeLogStats()
     restoNotePlan(0, "panel", opts)
     return 0, "panel"
@@ -561,7 +691,7 @@ function FramePacing.plan(opts)
     state.sleeps = state.sleeps + 1
     state.sleepMsTotal = state.sleepMsTotal + sleep * 1000
   end
-  logMode("software", cap, hz)
+  logMode("software", cap, hz, opts)
   maybeLogStats()
   restoNotePlan(sleep, "software", opts)
   return sleep, "software"

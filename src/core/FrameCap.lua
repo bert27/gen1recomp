@@ -56,6 +56,13 @@ FrameCap.CYCLE[#FrameCap.CYCLE + 1] = FrameCap.DISPLAY
 -- save editor are paced before any save applies its stored option.
 FrameCap.current = FrameCap.DEFAULT
 
+-- [cap-1718] Origen del cap vivo, en español claro para logs/ritmo.log:
+-- sesión 2026-12-12 17:18, cap=30 con panel=60Hz y cuadro 22,48 ms.
+-- Sin origen no se podía distinguir opción guardada MAX FPS de defecto,
+-- techo de rendimiento o detección del panel. Solo se anota; el valor
+-- del cap no cambia en ningún caso (no se pisa la opción del usuario).
+FrameCap.origen = "defecto del motor 60 (aún sin aplicar opciones)"
+
 -- Nearest valid step for an arbitrary value (a hand-edited options.lua or
 -- an old save with no fpsCap key), so a bad number degrades to something
 function FrameCap.normalize(value)
@@ -97,8 +104,13 @@ end
 -- Store the chosen cap as the live value the run loop paces to.  Never
 -- touches love.timer, so it is safe headless -- the loop just reads the
 -- number back.  Returns the normalized value it stored.
-function FrameCap.apply(value)
+function FrameCap.apply(value, origen)
   local n = tonumber(value)
+  -- Sin origen explícito lo aplicó el menú MAX FPS (OptionsMenu
+  -- llama apply(o.fpsCap)) u otro código: se anota así, no se hereda
+  -- un origen anterior que ya no describe este valor.
+  FrameCap.origen = origen or ("opción MAX FPS aplicada "
+    .. "(menú o código) fpsCap=%s"):format(tostring(value))
   FrameCap.current = FrameCap.normalize(value)
   FrameCap.pendingDisplay = n ~= nil and n <= 0 and not FrameCap.loopSupportsPanelSync()
   FrameCap.displaySelected = FrameCap.current == FrameCap.DISPLAY
@@ -132,6 +144,8 @@ function FrameCap.refresh()
   local ok, PS = pcall(require, "src.core.PresentSync")
   if ok and PS.displayNeedsSoftwareCap() then
     live = FrameCap.displayFallback()
+    FrameCap.origen = "DISPLAY sin ritmo de panel confirmado: "
+      .. "respaldo por software al refresco del panel"
   end
   FrameCap.resolved = live
   FrameCap.current = live
@@ -140,23 +154,40 @@ end
 
 function FrameCap.applyOptions(opts)
   local cap = opts and opts.fpsCap
+  local origen
+  -- Migración única pedida por Yols (2026-12-12): el MAX FPS guardado
+  -- en 30 pasa a 60 y queda marcado en las opciones; si después elige
+  -- 30 en el menú, la marca impide volver a pisar su elección.
+  if opts and tonumber(cap) == 30 and not opts.fpsCap60Migrado then
+    opts.fpsCap = FrameCap.DEFAULT
+    opts.fpsCap60Migrado = true
+    cap = FrameCap.DEFAULT
+    origen = "MAX FPS migrado de 30 a 60 (migración única pedida)"
+  elseif cap == nil then
+    origen = "defecto 60 (sin fpsCap guardado en opciones)"
+  else
+    origen = ("opción guardada MAX FPS fpsCap=%s"):format(tostring(cap))
+  end
   -- Handheld / Android / iOS / UWP follow the panel through PresentSync; the
   -- stored default 60 would bypass DISPLAY pacing and force the software
   -- limiter (and on composed GLES nests that also prevents vsync locking).
   if (cap == nil or cap == FrameCap.DEFAULT) and FrameCap.prefersPanelSync() then
     cap = FrameCap.DISPLAY
+    origen = "DISPLAY por plataforma (móvil/consola portátil sigue al panel)"
   end
-  return FrameCap.apply(cap)
+  return FrameCap.apply(cap, origen)
 end
 
 -- Launcher / pre-save boot: same DISPLAY default before any save applies.
 function FrameCap.bootPanelSync()
   if FrameCap.pendingDisplay and FrameCap.loopSupportsPanelSync()
       and FrameCap.current == FrameCap.DEFAULT then
-    return FrameCap.apply(FrameCap.DISPLAY)
+    return FrameCap.apply(FrameCap.DISPLAY,
+      "DISPLAY guardado, aplicado al arrancar el bucle")
   end
   if FrameCap.prefersPanelSync() and FrameCap.current == FrameCap.DEFAULT then
-    return FrameCap.apply(FrameCap.DISPLAY)
+    return FrameCap.apply(FrameCap.DISPLAY,
+      "DISPLAY por plataforma al arrancar (sigue al panel)")
   end
   return FrameCap.current
 end
@@ -171,13 +202,16 @@ function FrameCap.clampToPerformance(fpsMax)
   if not fpsMax then return FrameCap.current end
   local selected = FrameCap.selected()
   if selected > fpsMax then
-    return FrameCap.apply(fpsMax)
+    return FrameCap.apply(fpsMax, ("techo de rendimiento fpsMax=%s "
+      .. "sobre %s"):format(tostring(fpsMax), tostring(FrameCap.origen)))
   end
   if selected == FrameCap.DISPLAY then
     local ok, RR = pcall(require, "src.core.RefreshRate")
     local hz = ok and RR.hz()
     if hz and hz > fpsMax then
-      return FrameCap.apply(fpsMax)
+      return FrameCap.apply(fpsMax, ("techo de rendimiento fpsMax=%s "
+        .. "sobre DISPLAY con panel %sHz"):format(
+        tostring(fpsMax), tostring(hz)))
     end
   end
   return FrameCap.current

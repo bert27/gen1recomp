@@ -297,6 +297,121 @@ FramePacing.noteRestoPresent(300.01, 300.02)
 check(FramePacing.stats().resto == nil,
   "resto: lanzador no alimenta la ventana")
 
+-- [cap-1718] Origen del cap y migración única pedida: el 30 guardado
+-- pasa a 60 una sola vez y queda marcado; una elección futura de 30
+-- con la marca se respeta. El defecto sin fpsCap es 60.
+local FrameCap = require("src.core.FrameCap")
+local opcionesMigracion = { fpsCap = 30 }
+eq(FrameCap.applyOptions(opcionesMigracion), 60,
+  "cap-1718: fpsCap guardado 30 migra a 60 una vez")
+check(opcionesMigracion.fpsCap == 60
+  and opcionesMigracion.fpsCap60Migrado == true,
+  "cap-1718: migración deja fpsCap=60 y marca en opciones")
+check(FrameCap.origen:find("migrado de 30 a 60", 1, true) ~= nil,
+  "cap-1718: origen = migración única (got "
+  .. tostring(FrameCap.origen) .. ")")
+eq(FrameCap.applyOptions({ fpsCap = 30, fpsCap60Migrado = true }), 30,
+  "cap-1718: 30 elegido tras la migración se respeta")
+check(FrameCap.origen:find("opción guardada MAX FPS fpsCap=30", 1, true)
+  ~= nil, "cap-1718: origen = opción guardada (got "
+  .. tostring(FrameCap.origen) .. ")")
+eq(FrameCap.clampToPerformance(60), 30,
+  "cap-1718: techo low fpsMax=60 no baja un cap 30 ni lo sube")
+eq(FrameCap.applyOptions({}), 60,
+  "cap-1718: sin fpsCap guardado, defecto 60 (no 30)")
+check(FrameCap.origen:find("defecto 60", 1, true) ~= nil,
+  "cap-1718: origen defecto anotado")
+eq(FrameCap.applyOptions({ fpsCap = 120 }), 120,
+  "cap-1718: fpsCap guardado 120 se respeta")
+eq(FrameCap.clampToPerformance(60), 60,
+  "cap-1718: techo de rendimiento sí baja 120 a 60")
+check(FrameCap.origen:find("techo de rendimiento fpsMax=60", 1, true)
+  ~= nil, "cap-1718: origen techo anotado (got "
+  .. tostring(FrameCap.origen) .. ")")
+FrameCap.applyOptions({ fpsCap = 30, fpsCap60Migrado = true })
+
+-- [cap-1718] Sesión 17:18 sintética: cap 30 (opción guardada), panel
+-- 60, trabajo motor ~10,6 ms. plan duerme ~6,07 ms para acabar el
+-- trabajo en el vblank anterior al debido; el GC gasta ~1,2 dentro
+-- de esa ventana, quedan ~4,87 de sleep y ~0,3 de eventos/exceso.
+-- El hueco interior debe partirse en sleepTrasGc/eventos/present/GC
+-- y la lectura debe culpar al cap, no a CPU/GC, sin cambiar el cap.
+FramePacing.reset()
+FramePacing.noteWork(0.0106)
+local c0 = 400
+FramePacing.noteRestoUpdate(c0, c0 + 0.0023, true)
+FramePacing.noteRestoDraw(c0 + 0.00255, c0 + 0.0106)
+FramePacing.noteRestoWaitBeforePresent(c0 + 0.0106, c0 + 0.0107)
+FramePacing.noteRestoPresent(c0 + 0.0107, c0 + 0.0109)
+sleep, mode = FramePacing.plan({
+  paced = true, visible = true, cap = 30, hz = 60, vsyncOn = true,
+  gated = true, now = c0 + 0.011, presentEnd = c0 + 0.0109,
+})
+eq(mode, "software", "cap-1718: cap30/panel60 es software")
+approx(sleep, 1 / 30 - 1 / 60 - 0.0106 - 0.0001, 1e-9,
+  "cap-1718: sleep apunta al vblank anterior al debido")
+now = c0 + 0.011
+steps = 0
+spent = FramePacing.gcStep(sleep, {
+  clock = function() return now end, gc = fakeGc,
+})
+check(spent > 0.9 and spent <= 1.45,
+  "cap-1718: GC dentro del sleep (gastado " .. tostring(spent) .. ")")
+-- Despertar previsto c0+0,011+sleep; eventos/exceso 0,3 ms más.
+local despertar = c0 + 0.011 + sleep + 0.0003
+FramePacing.noteRestoUpdate(despertar, despertar + 0.0023, true)
+FramePacing.noteRestoDraw(despertar + 0.00255, despertar + 0.0106)
+FramePacing.noteRestoPresent(despertar + 0.0107, despertar + 0.0167)
+restoStats = FramePacing.stats().resto
+check(restoStats ~= nil, "cap-1718: hay medias del hueco")
+approx(restoStats.sleepTrasGcMs, sleep * 1000 - spent, 0.05,
+  "cap-1718: sleepTrasGc = previsto menos GC")
+approx(restoStats.eventosYExcesoMs, 0.3, 0.05,
+  "cap-1718: eventos/exceso separados del sleep")
+check(restoStats.huecoMotorMs > restoStats.sleepTrasGcMs,
+  "cap-1718: huecoMotorAprox suma los tramos interiores")
+check(tostring(restoStats.capOrigen):find(
+  "opción guardada MAX FPS fpsCap=30", 1, true) ~= nil,
+  "cap-1718: la ventana anota el origen del cap (got "
+  .. tostring(restoStats.capOrigen) .. ")")
+restoLinea = FramePacing.stats().restoLinea
+check(restoLinea:find("sleepTrasGc=", 1, true) ~= nil
+  and restoLinea:find("eventosYExceso=", 1, true) ~= nil
+  and restoLinea:find("huecoMotorAprox=", 1, true) ~= nil
+  and restoLinea:find("origenCap=", 1, true) ~= nil,
+  "cap-1718: la línea parte el hueco interior")
+check(restoLinea:find("manda el cap 30 por debajo del panel 60Hz",
+  1, true) ~= nil,
+  "cap-1718: lectura culpa al cap, no a CPU/GC")
+
+-- [cap-1718] ritmo.log no se trunca al reiniciar el proceso ni
+-- depende de append: filesystem falso con append roto, solo
+-- read/write. Dos arranques deben conservar ambas líneas de modo.
+local ficheroRitmo = nil
+love = { filesystem = {
+  createDirectory = function() return true end,
+  read = function() return ficheroRitmo end,
+  write = function(_, contenido) ficheroRitmo = contenido return true end,
+  append = function() error("append roto a propósito") end,
+} }
+FramePacing.reset()
+FramePacing.plan({ paced = true, visible = true, cap = 30, hz = 60,
+  vsyncOn = true, gated = true, now = 500, presentEnd = 500 })
+check(ficheroRitmo ~= nil
+  and ficheroRitmo:find("cap=30", 1, true) ~= nil
+  and ficheroRitmo:find("origenCap=opción guardada", 1, true) ~= nil,
+  "cap-1718: primera línea con origen llega a ritmo.log sin append")
+FramePacing.reset() -- reinicio del proceso (volver al lanzador)
+FrameCap.applyOptions({ fpsCap = 60 })
+FramePacing.plan({ paced = true, visible = true, cap = 60, hz = 60,
+  vsyncOn = true, gated = true, now = 600, presentEnd = 600 })
+check(ficheroRitmo:find("cap=30", 1, true) ~= nil
+  and ficheroRitmo:find("cap=60", 1, true) ~= nil
+  and ficheroRitmo:find("arranque del motor", 1, true) ~= nil,
+  "cap-1718: el reinicio conserva la cola anterior de ritmo.log")
+love = nil
+FrameCap.applyOptions({ fpsCap = 60 })
+
 -- DrawBatch: many adds, one submission, state captured/restored,
 -- capacity overflow flushes and restarts.
 local draws, batches = 0, 0
