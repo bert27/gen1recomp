@@ -53,16 +53,44 @@ eq(mode, "software", "ungated verdict falls back to software pacing")
 approx(sleep, 1 / 60 - 0.015 - 0.0005, 1e-9,
   "software sleep anchors to presentEnd, not a carried phase")
 
--- Cap below panel Hz (60 on 120): sleep so work ends at the 2nd vblank.
+-- Cap por debajo del panel (60 en 120) con vsync confirmado y trabajo
+-- pesado: NO dormir hasta el vencimiento. Dormir para acabar justo
+-- antes del vblank debido pierde el vblank entero en cuanto el trabajo
+-- supera la EMA o el sleep se pasa, aunque cupiera empezando al volver
+-- present() (sesión 2026-12-12 15:49: resto ~10 ms, 20-35 % de
+-- fotogramas en 25-50 ms). present() espera en la rejilla.
 FramePacing.reset()
-FramePacing.noteWork(0.015)
+FramePacing.noteWork(0.012)
 sleep, mode = FramePacing.plan({
   paced = true, visible = true, cap = 60, hz = 120, vsyncOn = true,
   gated = true, now = 100, presentEnd = 100,
 })
 eq(mode, "software", "cap below panel Hz is software-paced")
-approx(sleep, 1 / 60 - 0.015 - 0.0005, 1e-9,
-  "cap-below-panel sleep targets the due present")
+eq(sleep, 0, "trabajo pesado en rejilla 120: sleep cero, espera present")
+
+-- Con trabajo ligero sí se duerme, solo para no voltear antes del
+-- vencimiento: el trabajo debe acabar tras el vblank anterior al
+-- debido (100 + 16,7 - 8,3 - 2 = sleep de 6,3 ms), y present voltea
+-- en el debido. El cap se respeta en escenas ligeras.
+FramePacing.reset()
+FramePacing.noteWork(0.002)
+sleep, mode = FramePacing.plan({
+  paced = true, visible = true, cap = 60, hz = 120, vsyncOn = true,
+  gated = true, now = 100, presentEnd = 100,
+})
+approx(sleep, 1 / 60 - 1 / 120 - 0.002, 1e-9,
+  "trabajo ligero duerme solo hasta pasar el vblank anterior")
+
+-- Sin vsync confirmado (ungated) se mantiene el objetivo clásico:
+-- acabar justo antes del vencimiento, porque present no gatea.
+FramePacing.reset()
+FramePacing.noteWork(0.012)
+sleep, mode = FramePacing.plan({
+  paced = true, visible = true, cap = 60, hz = 120, vsyncOn = true,
+  gated = false, now = 100, presentEnd = 100,
+})
+approx(sleep, 1 / 60 - 0.012 - 0.0005, 1e-9,
+  "ungated mantiene el objetivo clasico de sleep")
 
 -- Work already over budget: never sleep, never burst to catch up.
 FramePacing.reset()
@@ -98,6 +126,19 @@ approx(FramePacing.slack({ sleep = 0.004, cap = 60, hz = 60 }),
   0.004, 1e-9, "software slack is the sleep")
 approx(FramePacing.slack({ sleep = 0, cap = 60, hz = 60 }),
   1 / 60 - 0.015, 1e-9, "panel slack is period minus work")
+
+-- Hueco con cap 60 en panel 120: el presupuesto es 16,7 ms (cap), no
+-- 8,3 (panel). Antes daba cero siempre y el GC acotado nunca corría
+-- en ese régimen.
+FramePacing.reset()
+FramePacing.noteWork(0.012)
+approx(FramePacing.slack({ sleep = 0, cap = 60, hz = 120 }),
+  1 / 60 - 0.012, 1e-9, "hueco cap60/panel120 usa el presupuesto del cap")
+-- DISPLAY en panel 120: presupuesto 8,3 ms, sin inventar 16,7.
+FramePacing.reset()
+FramePacing.noteWork(0.005)
+approx(FramePacing.slack({ sleep = 0, cap = 0, hz = 120 }),
+  1 / 120 - 0.005, 1e-9, "hueco DISPLAY/panel120 usa el periodo del panel")
 
 -- Bounded GC: injected clock advances 0.2 ms per step slice; a 1 ms
 -- slack budget (60% -> 0.6 ms) must stop within one slice of budget.
