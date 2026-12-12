@@ -1759,6 +1759,55 @@ function Loader:_api(mod)
             local MW = engineRequire("src.mods.MeshWorker")
             return MW and MW.stats(modId) or { workers = 0, available = false }
           end,
+          -- Cola de subida GPU del motor (src/mods/GpuUpload.lua): el
+          -- worker construye ByteData, pero love.graphics es solo del
+          -- hilo principal; el motor bombea newMesh/setVertices/
+          -- setVertexMap en la holgura del cap (main.lua) o cuando el
+          -- mod llama uploadPump con su presupuesto. Mismos vertices e
+          -- indices que el finish() del mod; si available() es false o
+          -- un trabajo da error, el mod cae a su subida sincrona.
+          uploadAvailable = function()
+            local GU = engineRequire("src.mods.GpuUpload")
+            return GU ~= nil and GU.available()
+          end,
+          uploadSubmit = function(_, key, spec, opts)
+            local GU = engineRequire("src.mods.GpuUpload")
+            if not GU then return nil, "cola de subida GPU no disponible" end
+            return GU.submit(modId, key, spec, opts)
+          end,
+          uploadPoll = function(_, handle)
+            local GU = engineRequire("src.mods.GpuUpload")
+            if not GU then return { status = "error", err = "sin cola" } end
+            return GU.poll(modId, handle)
+          end,
+          uploadCancel = function(_, handle)
+            local GU = engineRequire("src.mods.GpuUpload")
+            return GU ~= nil and GU.cancel(modId, handle) or false
+          end,
+          uploadBumpEpoch = function()
+            local GU = engineRequire("src.mods.GpuUpload")
+            return GU and GU.bumpEpoch(modId) or 0
+          end,
+          uploadPump = function(_, budgetMs)
+            local GU = engineRequire("src.mods.GpuUpload")
+            if not GU then return 0, 0 end
+            return GU.pump(budgetMs)
+          end,
+          uploadNow = function(_, spec)
+            local GU = engineRequire("src.mods.GpuUpload")
+            if not GU then return nil, "cola de subida GPU no disponible" end
+            return GU.uploadNow(modId, spec)
+          end,
+          uploadRelease = function(_, mesh, format, usage)
+            local GU = engineRequire("src.mods.GpuUpload")
+            return GU ~= nil
+              and GU.releaseMesh(modId, mesh, format, usage) or false
+          end,
+          uploadStats = function()
+            local GU = engineRequire("src.mods.GpuUpload")
+            return GU and GU.stats(modId)
+              or { available = false, queued = 0, running = 0 }
+          end,
         }
       end
       local function refuse()
@@ -1782,7 +1831,15 @@ function Loader:_api(mod)
           buildMapAvailable = function() return false end,
           buildChunkAsync = refuse, buildMapAsync = refuse,
           poll = refuse, cancel = refuse, bumpEpoch = refuse,
-          stats = function() return { workers = 0, available = false } end }
+          stats = function() return { workers = 0, available = false } end,
+          uploadAvailable = function() return false end,
+          uploadSubmit = refuse, uploadPoll = refuse,
+          uploadCancel = refuse, uploadBumpEpoch = refuse,
+          uploadPump = refuse, uploadNow = refuse,
+          uploadRelease = refuse,
+          uploadStats = function()
+            return { available = false, queued = 0, running = 0 }
+          end }
     end)(),
     -- namespaced per mod; M11 backs these with save.modData /
     -- options.modOptions, the shape mods compile against is already final

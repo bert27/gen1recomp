@@ -270,6 +270,16 @@ local function wrapPresent()
   if presentWrapped or not (g and g.present) then return end
   presentWrapped = true
   local present = g.present
+  -- Cola de subida GPU de mods "mesh" (src/mods/GpuUpload.lua): se bombea
+  -- justo despues de present(), dentro de la holgura del cap, SIN tocar
+  -- love.run (shell 4 intacto): el plan de pacing de love.run se calcula
+  -- despues, con el reloj ya avanzado, asi que el sleep se acorta solo.
+  -- El presupuesto es una fraccion acotada de la holgura estimada porque
+  -- el slice de GC de love.run gasta de la misma holgura. Sin trabajos
+  -- encolados el coste es una comprobacion (hasWork).
+  local okGpuUpload, GpuUpload = pcall(require, "src.mods.GpuUpload")
+  if not okGpuUpload then GpuUpload = nil end
+  local FrameCap, RefreshRate
   g.present = function(...)
     FrameProfiler.push("present")
     local restoInicio = restoClock()
@@ -277,6 +287,19 @@ local function wrapPresent()
     FramePacing.noteRestoPresent(restoInicio, restoClock())
     FrameProfiler.pop("present")
     FrameProfiler.endFrame()
+    if GpuUpload and GpuUpload.hasWork() then
+      if not FrameCap then
+        local okCap, cap = pcall(require, "src.core.FrameCap")
+        local okHz, hz = pcall(require, "src.core.RefreshRate")
+        FrameCap = okCap and cap or false
+        RefreshRate = okHz and hz or false
+      end
+      local slack = FramePacing.slack({
+        cap = FrameCap and FrameCap.current or 0,
+        hz = RefreshRate and RefreshRate.hz() or nil,
+      })
+      GpuUpload.pumpSlack(slack)
+    end
   end
   local PresentSync = require("src.core.PresentSync")
   local waitBeforePresent = PresentSync.waitBeforePresent
