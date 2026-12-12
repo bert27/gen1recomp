@@ -10,6 +10,7 @@
 --      immediately; logic never snaps to panel Hz unless sync is confirmed.
 
 local PresentSync = {}
+local fixedMemo = nil -- clave de applyFixedStepPeriod (abajo)
 
 local function probe()
   return require("src.core.PresentProbe")
@@ -25,8 +26,7 @@ end
 
 -- True while DISPLAY+vsync still has no gated/ungated verdict.
 function PresentSync.probingDisplaySync()
-  local status = probe().status()
-  if status.gated ~= nil then return false end
+  if probe().gated() ~= nil then return false end
   local FrameCap = require("src.core.FrameCap")
   local VSync = require("src.core.VSync")
   return FrameCap.selected() == FrameCap.DISPLAY and VSync.isOn()
@@ -49,8 +49,7 @@ end
 function PresentSync.displaySyncConfirmed()
   if not require("src.core.VSync").isOn() then return false end
   if PresentSync.needsSoftwareCap() then return false end
-  local status = probe().status()
-  return status.gated == true
+  return probe().gated() == true
 end
 
 -- True while the probe has no gated/ungated verdict yet, whatever cap
@@ -59,7 +58,13 @@ end
 -- against vblank manufactures the jitter that fails the probe closed
 -- (observed on desktop numeric caps, where only DISPLAY had isolation).
 function PresentSync.probing()
-  return probe().status().gated == nil
+  return probe().gated() == nil
+end
+
+-- Veredicto escalar para main.lua: status().gated asignaba una tabla
+-- por fotograma solo para leer este campo.
+function PresentSync.gated()
+  return probe().gated()
 end
 
 -- True when display sync already gates at or above the numeric cap, so
@@ -74,7 +79,7 @@ function PresentSync.hardwarePacesCap(cap)
   if not cap or cap <= 0 then return false end
   if not require("src.core.VSync").isOn() then return false end
   if PresentSync.needsSoftwareCap() then return false end
-  local gated = probe().status().gated
+  local gated = probe().gated()
   if gated == false then return false end
   local hz = require("src.core.RefreshRate").hz()
   if not hz or hz <= 0 then return false end
@@ -104,6 +109,7 @@ function PresentSync.reprobe()
 end
 
 function PresentSync.reset()
+  fixedMemo = nil
   probe().reset()
 end
 
@@ -136,9 +142,35 @@ function PresentSync.logicRefreshPeriod()
   return nil
 end
 
+-- Memo escalar del camino caliente: applyFixedStepPeriod() corre tras
+-- cada present y antes rehacía refresh()+logicRefreshPeriod() enteros
+-- (varios require, status() con tabla, hz() con reloj) para asignar el
+-- mismo refreshPeriod. Si ninguna entrada cambió, el resultado es el
+-- mismo por construcción: cap seleccionado y vivo, vsync, veredicto de
+-- la sonda, needsSoftwareCap y hz del panel. Cualquier cambio de
+-- opción, foco/resize (re-sondeo: gated pasa a nil) o panel invalida
+-- la clave y se recalcula ese mismo fotograma. reset() la limpia.
 function PresentSync.applyFixedStepPeriod()
-  require("src.core.FrameCap").refresh()
+  local FrameCap = require("src.core.FrameCap")
+  local VSync = require("src.core.VSync")
+  local RefreshRate = require("src.core.RefreshRate")
+  local selected = FrameCap.selected()
+  local vsyncOn = VSync.isOn()
+  local gated = probe().gated()
+  local needsCap = PresentSync.needsSoftwareCap()
+  local hz = RefreshRate.hz()
+  local m = fixedMemo
+  if m and m.selected == selected and m.current == FrameCap.current
+      and m.vsyncOn == vsyncOn and m.gated == gated
+      and m.needsCap == needsCap and m.hz == hz then
+    return
+  end
+  FrameCap.refresh()
   require("src.core.FixedStep").refreshPeriod = PresentSync.logicRefreshPeriod()
+  fixedMemo = {
+    selected = selected, current = FrameCap.current,
+    vsyncOn = vsyncOn, gated = gated, needsCap = needsCap, hz = hz,
+  }
 end
 
 return PresentSync

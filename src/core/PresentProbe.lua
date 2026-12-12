@@ -38,6 +38,19 @@ local PROBE_SKIP = 5          -- drop first samples (startup hitch)
 -- Android/iOS/UWP: early swaps return near-instant while the composed
 -- swapchain / BufferQueue fills before back-pressure engages.
 local PROBE_SKIP_COMPOSITED = 12
+-- Sesión 2026-12-12 23:09 (Mac, panel 60 Hz): la sonda caía a
+-- gated=false en cuanto muestreaba con trabajo pesado (cadencia
+-- 20-36 ms, IQR ancho) y el motor dormía por software pese a que
+-- present() esperaba 6-7 ms de media, o sea el panel SÍ mandaba.
+-- Cadencia por encima del periodo no prueba «sin vsync»: prueba que
+-- manda el trabajo. Ese caso es no concluyente (nil) y se sigue
+-- sondando con ventana deslizante; si el trabajo baja y el vsync no
+-- manda, la cadencia caerá bajo el periodo y saldrá false. El tope
+-- evita sondar para siempre en un equipo sin vsync con trabajo
+-- justo por encima del periodo: agotado, fail-closed como antes, y
+-- FramePacing aún puede quedarse en panel si present() espera de
+-- verdad (espera medida, no cadencia).
+local PROBE_INCONCLUSIVE_MAX = 600 -- muestras no concluyentes seguidas
 local INSTANT_MS = 0.0005
 local BLOCK_MS = 0.002
 local WAIT_ABORT_S = 0.1
@@ -58,6 +71,7 @@ local state = {
   -- is the sole pacer (android / ios / uwp).
   silenceDriver = false,
   probeCount = 0,
+  inconclusive = 0, -- muestras seguidas sin veredicto por trabajo pesado
   lastPresent = nil,  -- love.timer time of previous present end (cadence)
   intervals = nil,    -- inter-present cadence while probing
   glxGen = 0,
@@ -176,11 +190,22 @@ local function classifyGated(intervals)
 
   local q1 = sorted[math.floor(#sorted * 0.25) + 1]
   local q3 = sorted[math.floor(#sorted * 0.75) + 1]
-  if not q1 or not q3 or (q3 - q1) > mid * 0.2 then return false end
+  if not q1 or not q3 then return false end
 
   if mid < expect * 0.5 then return false end
-  if mid >= expect * 0.85 and mid <= expect * 1.15 then return true end
-  if mid >= expect * 1.85 and mid <= expect * 2.15 then return true end
+  local estable = (q3 - q1) <= mid * 0.2
+  if estable and mid >= expect * 0.85 and mid <= expect * 1.15 then
+    return true
+  end
+  if estable and mid >= expect * 1.85 and mid <= expect * 2.15 then
+    return true
+  end
+  -- No concluyente: casi nunca se presenta más rápido que el panel
+  -- (q1 sobre el 85 % del periodo), así que no hay evidencia de
+  -- presents sin freno; la cadencia la manda el trabajo, no el
+  -- vsync. Devolver false aquí era el fallo de la sesión 23:09:
+  -- condenaba a sleep software a un panel que sí frenaba.
+  if q1 >= expect * 0.85 then return nil end
   return false
 end
 
@@ -493,6 +518,7 @@ local function ensureDetected()
   state.ready = true
   state.intervals = {}
   state.probeCount = 0
+  state.inconclusive = 0
   state.gated = nil
   pickStrategy()
 end
@@ -508,6 +534,7 @@ function PresentProbe.reset()
   state.needsSoftwareCap = false
   state.silenceDriver = false
   state.probeCount = 0
+  state.inconclusive = 0
   state.lastPresent = nil
   state.intervals = nil
   state.glxGen = state.glxGen + 1
@@ -523,6 +550,7 @@ function PresentProbe.onDisplayChange()
   state.bindGen = -1
   state.gated = nil
   state.probeCount = 0
+  state.inconclusive = 0
   state.intervals = {}
   state.lastPresent = nil
   state.strategy = "none"
@@ -537,6 +565,7 @@ function PresentProbe.reprobe()
   ensureDetected()
   state.gated = nil
   state.probeCount = 0
+  state.inconclusive = 0
   state.intervals = {}
   state.lastPresent = nil
   waitFn = nil
@@ -609,12 +638,40 @@ function PresentProbe.notePresent()
   intervals[#intervals + 1] = gap
   if #intervals < PROBE_FRAMES then return end
 
-  state.gated = classifyGated(intervals)
+  local veredicto = classifyGated(intervals)
+  if veredicto == nil then
+    -- Trabajo pesado: ni gated ni ungated. Ventana deslizante de las
+    -- últimas PROBE_FRAMES muestras y a seguir sondando en modo
+    -- panel (sin sleep, como todo el sondeo); solo el tope de
+    -- muestras no concluyentes cierra en fail-closed.
+    state.inconclusive = (state.inconclusive or 0) + 1
+    if state.inconclusive <= PROBE_INCONCLUSIVE_MAX then
+      while #intervals > PROBE_FRAMES do table.remove(intervals, 1) end
+      return
+    end
+    veredicto = false
+    print("[ritmo] sonda sin veredicto tras "
+      .. tostring(PROBE_INCONCLUSIVE_MAX)
+      .. " muestras con trabajo pesado: gated=false (fail-closed);"
+      .. " si present() espera, FramePacing se queda en panel")
+  end
+  state.gated = veredicto
+  print(("[ritmo] sonda de panel: gated=%s tras %d muestras"
+    .. " (no concluyentes=%d)"):format(tostring(veredicto),
+    state.probeCount, state.inconclusive or 0))
   pickStrategy()
 end
 
 function PresentProbe.needsSoftwareCap()
   return state.needsSoftwareCap == true
+end
+
+-- Veredicto escalar para el camino caliente: status() asigna una tabla
+-- de 10 campos y el bucle solo lee gated (una por fotograma en
+-- main.lua y otra en PresentSync). Mismo ensureDetected que status().
+function PresentProbe.gated()
+  ensureDetected()
+  return state.gated
 end
 
 function PresentProbe.status()
@@ -629,6 +686,7 @@ function PresentProbe.status()
     needsSoftwareCap = state.needsSoftwareCap,
     silenceDriver = state.silenceDriver,
     probeCount = state.probeCount,
+    inconclusive = state.inconclusive,
   }
 end
 

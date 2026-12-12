@@ -58,6 +58,22 @@ local GC_DEBT_MB = 24 -- crecimiento del montón desde el último ciclo = deuda
 -- retrasa el fotograma siguiente justo cuando ya va tarde y compite
 -- con el goteo presupuestado del mod (sesión 2026-12-12 15:37: trabajo
 -- 22-27 ms > periodo 16,7 ms, hueco cero, y aun así entraba GC).
+-- Panel empírico (sesión 2026-12-12 23:09): la sonda de cadencia
+-- puede decir gated=false muestreando con trabajo pesado aunque el
+-- panel frene de verdad (present esperaba 6-7 ms de media, >4 ms en
+-- 198/300 fotogramas). El sleep software que seguía apuntaba a
+-- acabar el trabajo 0,5 ms antes del vblank debido con una EMA que
+-- no ve la varianza (σ≈4 ms en esa sesión): ~35 % de fotogramas
+-- perdían el vblank y el cuadro se quedaba en ~22,5 ms aunque el
+-- trabajo bajara a 11,7 ms, frente a ~19,8 ms en modo panel. Si
+-- present() espera de verdad, el panel manda y dormir solo añade
+-- fase: con cap al nivel del panel y vsync pedido, una espera media
+-- de present sostenida manda sobre el veredicto de la sonda. Se
+-- autocorrige: si present deja de esperar (vsync realmente sin
+-- freno), la EMA cae bajo el umbral en ~25 fotogramas y vuelve el
+-- sleep software que respeta el cap.
+local PRESENT_ESPERA_MIN_MS = 2.0 -- espera media que prueba freno
+local PRESENT_MUESTRAS_MIN = 30 -- fotogramas antes de fiarse
 local GC_SLACK_FRACTION = 0.5
 local GC_DEBT_FRACTION = 0.8
 local LOG_EVERY_FRAMES = 300 -- resumen [ritmo] periódico, no por fotograma
@@ -81,11 +97,23 @@ local state = {
   logStarted = false,
   logBuffer = nil, -- últimas líneas de ritmo.log en memoria (ver logLine)
   lastModeKey = nil, -- modo+cap+panel+origen ya logueados
+  presentEmaMs = nil, -- espera media de present() medida en el bucle
+  presentSamples = 0,
 }
 
+-- El entorno no cambia dentro del proceso: cada variable se lee una
+-- vez y se cachea (antes plan()+gcStep() hacían 3 os.getenv por
+-- fotograma). reset() limpia la caché para los tests que fijan el
+-- entorno antes de cargar; en juego el valor es el del arranque,
+-- igual que con la lectura por fotograma de un entorno inmutable.
+local envCache = {}
+local frameCapMod = nil -- src.core.FrameCap cacheado (ver capOrigenDe)
 local function envFlag(name)
+  local cached = envCache[name]
+  if cached ~= nil then return cached or nil end
   local ok, value = pcall(os.getenv, name)
-  if not ok then return nil end
+  if not ok then value = nil end
+  envCache[name] = value or false
   return value
 end
 
@@ -168,9 +196,14 @@ function FramePacing.reset()
   state.frames, state.gcMsTotal, state.gcMsWorst, state.gcCycles = 0, 0, 0, 0
   state.sleeps, state.sleepMsTotal = 0, 0
   state.lastPresentEnd, state.intervalEma, state.missed = nil, nil, 0
+  state.presentEmaMs, state.presentSamples = nil, 0
   resto = restoNuevo()
   restoHabilitado = nil
+  envCache = {}
+  frameCapMod = nil
   state.logStarted, state.logBuffer, state.lastModeKey = false, nil, nil
+  state.lastModeCap, state.lastModeHz = nil, nil
+  state.lastModeOrigen, state.lastModeMotivo = nil, nil
   -- tuned stays: setpause/setstepmul are process-global, reset() is for
   -- tests of the planning math, not for un-tuning a live process.
 end
@@ -257,27 +290,42 @@ end
 -- Solo se lee para el log: ningún valor se toca.
 local function capOrigenDe(cap, opts)
   if opts and opts.capOrigen then return opts.capOrigen end
-  local ok, FrameCap = pcall(require, "src.core.FrameCap")
-  if ok and FrameCap and tonumber(cap) == tonumber(FrameCap.current) then
+  if frameCapMod == nil then
+    local ok, mod = pcall(require, "src.core.FrameCap")
+    frameCapMod = (ok and mod) or false
+  end
+  local FrameCap = frameCapMod or nil
+  if FrameCap and tonumber(cap) == tonumber(FrameCap.current) then
     return FrameCap.origen or "cap vivo de FrameCap sin origen registrado"
   end
   return "bucle de main.lua (oculto/inactivo/importador o DISPLAY "
     .. "sin ritmo de panel: cap distinto al vivo de FrameCap)"
 end
 
-local function logMode(mode, cap, hz, opts)
+-- Sin asignar por fotograma: antes cada plan() construía la clave con
+-- table.concat + 5 tostring (tabla y cadena de basura por fotograma)
+-- solo para descubrir que el modo no había cambiado. Ahora se comparan
+-- los campos escalares guardados; la cadena solo se forma al loguear.
+local function logMode(mode, cap, hz, opts, origen)
   state.lastCap, state.lastHz = cap, hz
-  local origen = capOrigenDe(cap, opts)
-  local clave = table.concat({ tostring(mode), tostring(cap),
-    tostring(hz), origen }, "|")
-  if state.lastModeKey == clave then return end
-  state.lastModeKey = clave
+  origen = origen or capOrigenDe(cap, opts)
+  local motivo = (opts and opts.motivoPanel ~= nil) or false
+  if state.lastModeKey == mode and state.lastModeCap == cap
+      and state.lastModeHz == hz and state.lastModeOrigen == origen
+      and state.lastModeMotivo == motivo then
+    return
+  end
+  state.lastModeKey, state.lastModeCap = mode, cap
+  state.lastModeHz, state.lastModeOrigen = hz, origen
+  state.lastModeMotivo = motivo
   state.lastMode = mode
   logLine(("[ritmo] modo=%s cap=%s panel=%s vsync=%s gated=%s "
-    .. "origenCap=%s"):format(
+    .. "origenCap=%s%s"):format(
     mode, tostring(cap), hz and (tostring(hz) .. "Hz") or "sin-dato",
     tostring(opts and opts.vsyncOn), tostring(opts and opts.gated),
-    origen))
+    origen,
+    (opts and opts.motivoPanel)
+      and (" motivoPanel=" .. opts.motivoPanel) or ""))
 end
 
 -- Resumen periódico que discrimina en juego: modo real, trabajo EMA
@@ -488,6 +536,23 @@ function FramePacing.noteRestoWaitBeforePresent(inicio, fin)
 end
 
 function FramePacing.noteRestoPresent(inicio, fin)
+  -- Espera de present para el panel empírico: se mide siempre, no
+  -- solo con el log de resto activo, porque plan() decide con ella.
+  -- Tope de 20 ms por muestra: una espera mayor es cola de GPU o
+  -- pausa, y no debe inflar la EMA más allá de probar el freno.
+  if type(inicio) == "number" and type(fin) == "number" then
+    local esperaMs = (fin - inicio) * 1000
+    if esperaMs >= 0 and esperaMs <= 250 then
+      if esperaMs > 20 then esperaMs = 20 end
+      if state.presentEmaMs then
+        state.presentEmaMs = state.presentEmaMs
+          + (esperaMs - state.presentEmaMs) * 0.05
+      else
+        state.presentEmaMs = esperaMs
+      end
+      state.presentSamples = state.presentSamples + 1
+    end
+  end
   if not restoActivo() or not resto.activo then return end
   if type(inicio) ~= "number" or type(fin) ~= "number" then return end
   local presentMs = restoSuma("sumaPresent", inicio, fin)
@@ -546,14 +611,14 @@ end
 -- modo/cap/panel/vsync/gated reales, sleep previsto y el tramo desde
 -- que present volvió hasta que plan() fue llamado (notePresent +
 -- applyFixedStepPeriod + entrada a plan).
-local function restoNotePlan(sleep, mode, opts)
+local function restoNotePlan(sleep, mode, opts, origen)
   if not restoActivo() or not resto.activo then return end
   resto.modo = mode
   resto.cap = tonumber(opts.cap)
   resto.hz = tonumber(opts.hz)
   resto.vsync = opts.vsyncOn
   resto.gated = opts.gated
-  resto.capOrigen = capOrigenDe(resto.cap, opts)
+  resto.capOrigen = origen or capOrigenDe(resto.cap, opts)
   resto.planAhora = type(opts.now) == "number" and opts.now or nil
   resto.sleepTrasGc = nil -- lo fija restoNoteGc al acabar el GC
   local cap, hz = resto.cap or 0, resto.hz
@@ -641,13 +706,31 @@ function FramePacing.plan(opts)
   end
   state.lastPresentEnd = presentEnd
 
-  local panelPaced = opts.visible ~= false and opts.vsyncOn
-    and opts.gated ~= false
+  -- Panel empírico: gated=false pero present() espera de verdad y
+  -- el cap no está por debajo del panel: el panel ya frena, el
+  -- sleep software solo empuja trabajo tras el vblank. Con cap por
+  -- debajo del panel NO aplica: ahí el sleep es el que respeta el
+  -- cap pedido (30 en panel 60 debe seguir durmiendo).
+  local panelEmpirico = opts.visible ~= false and opts.vsyncOn
+    and opts.gated == false
     and (cap == 0 or (hz and hz > 0 and cap >= hz))
+    and state.presentSamples >= PRESENT_MUESTRAS_MIN
+    and state.presentEmaMs ~= nil
+    and state.presentEmaMs >= PRESENT_ESPERA_MIN_MS
+  if panelEmpirico then
+    opts.motivoPanel = ("present espera %.2fms de media pese a "
+      .. "gated=false: manda el panel, sin sleep software")
+      :format(state.presentEmaMs)
+  end
+  local panelPaced = panelEmpirico
+    or (opts.visible ~= false and opts.vsyncOn
+      and opts.gated ~= false
+      and (cap == 0 or (hz and hz > 0 and cap >= hz)))
   if panelPaced then
-    logMode("panel", cap, hz, opts)
+    local origen = capOrigenDe(cap, opts)
+    logMode("panel", cap, hz, opts, origen)
     maybeLogStats()
-    restoNotePlan(0, "panel", opts)
+    restoNotePlan(0, "panel", opts, origen)
     return 0, "panel"
   end
 
@@ -691,9 +774,10 @@ function FramePacing.plan(opts)
     state.sleeps = state.sleeps + 1
     state.sleepMsTotal = state.sleepMsTotal + sleep * 1000
   end
-  logMode("software", cap, hz, opts)
+  local origen = capOrigenDe(cap, opts)
+  logMode("software", cap, hz, opts, origen)
   maybeLogStats()
-  restoNotePlan(sleep, "software", opts)
+  restoNotePlan(sleep, "software", opts, origen)
   return sleep, "software"
 end
 
@@ -749,6 +833,17 @@ function FramePacing.gcStep(slackSeconds, opts)
   end
   tuneGc(gc)
 
+  -- Sin holgura y sin presupuesto forzado por entorno el presupuesto
+  -- es cero sea cual sea la deuda (min(techo, 0 * fracción)): no hace
+  -- falta contar el montón ni mirar el reloj dos veces. Es el régimen
+  -- pesado real (trabajo >= periodo), donde cada fotograma pagaba un
+  -- collectgarbage("count") para decidir no hacer nada.
+  local forcedMs = tonumber(envFlag("POKEPORT_GC_BUDGET_MS"))
+  if not forcedMs and (tonumber(slackSeconds) or 0) <= 0.00001 then
+    restoNoteGc(0, clock())
+    return 0, false
+  end
+
   local heapKB = nil
   local okCount, count = pcall(gc, "count")
   if okCount and type(count) == "number" then heapKB = count end
@@ -761,7 +856,7 @@ function FramePacing.gcStep(slackSeconds, opts)
   -- NO crea hueco (el periodo siguiente ya corre); solo permite gastar
   -- una fracción mayor del que haya. POKEPORT_GC_BUDGET_MS sigue
   -- forzando presupuesto explícito para bisect en campo.
-  local budgetMs = tonumber(envFlag("POKEPORT_GC_BUDGET_MS"))
+  local budgetMs = forcedMs
   if not budgetMs then
     local slackMs = math.max(0, (tonumber(slackSeconds) or 0) * 1000)
     local fraction = (debt or opts.missedFrame)
@@ -774,8 +869,8 @@ function FramePacing.gcStep(slackSeconds, opts)
     return 0, false
   end
 
-  local deadline = clock() + budgetMs / 1000
   local start = clock()
+  local deadline = start + budgetMs / 1000
   local done = false
   while true do
     local ok, finished = pcall(gc, "step", GC_CHUNK_KB)
@@ -811,6 +906,8 @@ function FramePacing.stats()
     sleepMsTotal = state.sleepMsTotal,
     intervalEmaMs = state.intervalEma and state.intervalEma * 1000 or nil,
     missed = state.missed,
+    presentEmaMs = state.presentEmaMs,
+    presentSamples = state.presentSamples,
     resto = restoMedias(),
     restoLinea = restoLinea(),
   }
