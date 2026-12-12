@@ -1840,10 +1840,19 @@ end
 
 -- Shane #1830 idle render governor (POKEPORT_IDLE_*): drop presentation rate
 -- on static in-game screens; game logic and audio stay at full speed.
+-- Entorno cacheado: idlePresentationCap corre cada fotograma y el
+-- entorno no cambia dentro del proceso (antes 2 os.getenv + 2 tonumber
+-- por fotograma para leer siempre lo mismo).
+local idleEnv = nil
 local function idlePresentationCap(idleFor)
   if Importer then return 30 end
-  local after = tonumber(os.getenv("POKEPORT_IDLE_AFTER"))
-  local fps = tonumber(os.getenv("POKEPORT_IDLE_FPS"))
+  if not idleEnv then
+    idleEnv = {
+      after = tonumber(os.getenv("POKEPORT_IDLE_AFTER")),
+      fps = tonumber(os.getenv("POKEPORT_IDLE_FPS")),
+    }
+  end
+  local after, fps = idleEnv.after, idleEnv.fps
   if not after or after <= 0 or not fps or fps <= 0 then return nil end
   if idleFor < after then return nil end
   if Importer or Prelaunch or editorMode or not Game then return nil end
@@ -1898,6 +1907,10 @@ function love.run()
   local PresentSync = require("src.core.PresentSync")
   local FramePacing = require("src.core.FramePacing")
   local paced = pacingEnabled()
+  -- Tablas de opciones reutilizadas: plan()/slack() solo leen campos
+  -- (plan anota motivoPanel, que se limpia cada fotograma), así que no
+  -- hace falta asignar dos tablas por fotograma para el ritmo.
+  local planOpts, slackOpts = {}, {}
   local dt = 0
   local idleFor = 0
   local SLEEP_FLOOR = 0.001
@@ -2017,16 +2030,14 @@ function love.run()
         -- GC slice runs inside that slack (or the panel period's
         -- unused part) before any remaining sleep.
         local hz = RefreshRate.hz()
-        local sleep, mode = FramePacing.plan({
-          paced = paced,
-          visible = visible,
-          cap = cap,
-          hz = hz,
-          vsyncOn = VSync.isOn(),
-          gated = PresentSync.status().gated,
-          now = love.timer.getTime(),
-          presentEnd = presentEnd,
-        })
+        planOpts.paced, planOpts.visible = paced, visible
+        planOpts.cap, planOpts.hz = cap, hz
+        planOpts.vsyncOn = VSync.isOn()
+        planOpts.gated = PresentSync.gated()
+        planOpts.now = love.timer.getTime()
+        planOpts.presentEnd = presentEnd
+        planOpts.motivoPanel = nil
+        local sleep, mode = FramePacing.plan(planOpts)
         if mode == "legacy" then
           -- POKEPORT_FRAME_PACING=0: pre-shell-4 behaviour, verbatim
           -- enough to bisect pacing regressions in the field.
@@ -2039,9 +2050,8 @@ function love.run()
         else
           local wakeAt = sleep and sleep > 0
             and (love.timer.getTime() + sleep) or nil
-          local slack = FramePacing.slack({
-            sleep = sleep, cap = cap, hz = hz,
-          })
+          slackOpts.sleep, slackOpts.cap, slackOpts.hz = sleep, cap, hz
+          local slack = FramePacing.slack(slackOpts)
           local period = hz and hz > 0 and 1 / hz or nil
           FramePacing.gcStep(slack, {
             missedFrame = period ~= nil and dt >= period * 1.8,
