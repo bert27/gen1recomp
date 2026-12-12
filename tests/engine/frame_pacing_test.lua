@@ -205,6 +205,98 @@ spent = FramePacing.gcStep(0.001, {
 check(spent <= 1.05, "deuda/vblank no supera el hueco (gastado "
   .. tostring(spent) .. " ms)")
 
+-- [resto-1294] Reparto del resto con línea de tiempo sintética tipo
+-- sesión 17:01: update 1,25 + hueco 0,25 + dibujo 8,00 + espera antes
+-- de present 0,10 + present 9,00 + tras present 0,10 + GC ~1,20 +
+-- sleep/eventos hasta el siguiente update a los 21,65 ms.
+FramePacing.reset()
+FramePacing.noteWork(0.0095)
+local t0 = 100
+FramePacing.noteRestoUpdate(t0, t0 + 0.00125, true)
+FramePacing.noteRestoDraw(t0 + 0.0015, t0 + 0.0095)
+FramePacing.noteRestoWaitBeforePresent(t0 + 0.0095, t0 + 0.0096)
+FramePacing.noteRestoPresent(t0 + 0.0096, t0 + 0.0186)
+sleep, mode = FramePacing.plan({
+  paced = true, visible = true, cap = 60, hz = 120, vsyncOn = true,
+  gated = true, now = t0 + 0.0187, presentEnd = t0 + 0.0186,
+})
+eq(mode, "software", "resto: cap60/panel120 es software")
+eq(sleep, 0, "resto: trabajo pesado no duerme (rejilla)")
+now = t0 + 0.0187
+steps = 0
+spent = FramePacing.gcStep(0.008, {
+  clock = function() return now end, gc = fakeGc,
+})
+check(spent > 0.9 and spent <= 1.45,
+  "resto: GC acotado gasta ~1,2 ms (gastado " .. tostring(spent) .. ")")
+-- Siguiente update a los 21,65 ms del anterior: sleepYEventos es lo
+-- que queda tras el fin del GC, y el cuadro cierra la suma.
+FramePacing.noteRestoUpdate(t0 + 0.02165, t0 + 0.0229, true)
+FramePacing.noteRestoDraw(t0 + 0.02315, t0 + 0.03115)
+FramePacing.noteRestoWaitBeforePresent(t0 + 0.03115, t0 + 0.03125)
+FramePacing.noteRestoPresent(t0 + 0.03125, t0 + 0.04025)
+local restoStats = FramePacing.stats().resto
+check(restoStats ~= nil, "resto: hay medias de ventana")
+approx(restoStats.cuadroMs, 21.65, 0.01, "resto: cuadro medido")
+approx(restoStats.updateMotorMs, 1.25, 0.01, "resto: update del motor")
+approx(restoStats.dibujoMotorMs, 8.0, 0.01, "resto: dibujo del motor")
+approx(restoStats.presentMs, 9.0, 0.01, "resto: present")
+approx(restoStats.esperaAntesPresentMs, 0.1, 0.01,
+  "resto: espera antes de present")
+approx(restoStats.trasPresentMs, 0.1, 0.01, "resto: tras present")
+check(restoStats.gcMotorMs > 0.9, "resto: GC del motor medido")
+eq(restoStats.present83, 2, "resto: presents >8,3 ms contados")
+eq(restoStats.perdidosATiempo, 0,
+  "resto: 21,65 ms no es vblank perdido (1,4 presupuestos = 23,3)")
+eq(restoStats.perdidosTarde, 0, "resto: ninguno llegando tarde")
+check(restoStats.sleepYEventosMs > 0,
+  "resto: sleep+eventos medido tras el GC")
+local restoLinea = FramePacing.stats().restoLinea
+check(restoLinea ~= nil and restoLinea:find("%[resto%]", 1, false) ~= nil,
+  "resto: línea [resto] en español")
+check(restoLinea:find("present=", 1, true) ~= nil
+  and restoLinea:find("gcMotor=", 1, true) ~= nil
+  and restoLinea:find("sleepYEventos=", 1, true) ~= nil,
+  "resto: la línea nombra present/GC/sleep")
+
+-- Tercer fotograma: fase buena (12,65 < 16,7) pero present tarda
+-- 12 ms y el intervalo (24,65) supera 1,4 presupuestos: perdido
+-- llegando a tiempo, la firma de espera GPU/compositor.
+FramePacing.noteRestoUpdate(t0 + 0.0433, t0 + 0.04455, true)
+FramePacing.noteRestoDraw(t0 + 0.0448, t0 + 0.0528)
+FramePacing.noteRestoPresent(t0 + 0.0529, t0 + 0.0649)
+restoStats = FramePacing.stats().resto
+eq(restoStats.perdidosATiempo, 1,
+  "resto: vblank perdido llegando a tiempo (fase 12,65 < 16,7)")
+eq(restoStats.perdidosTarde, 0, "resto: sigue ninguno llegando tarde")
+
+-- Llegando tarde: fase por encima del presupuesto e intervalo de dos
+-- presupuestos cuenta como perdido tarde, no a tiempo.
+FramePacing.reset()
+FramePacing.noteWork(0.02)
+FramePacing.noteRestoUpdate(200, 200.01, true)
+FramePacing.noteRestoDraw(200.01, 200.02)
+FramePacing.noteRestoPresent(200.02, 200.021)
+FramePacing.plan({
+  paced = true, visible = true, cap = 60, hz = 60, vsyncOn = true,
+  gated = true, now = 200.021, presentEnd = 200.021,
+})
+FramePacing.noteRestoUpdate(200.0334, 200.0434, true)
+FramePacing.noteRestoDraw(200.0434, 200.0534)
+FramePacing.noteRestoPresent(200.0534, 200.0544)
+restoStats = FramePacing.stats().resto
+eq(restoStats.perdidosTarde, 1, "resto: vblank perdido llegando tarde")
+eq(restoStats.perdidosATiempo, 0, "resto: ninguno a tiempo llegando tarde")
+
+-- Fuera de juego (lanzador) no se cuenta y la cadena se corta: el
+-- hueco hasta el primer fotograma de juego no es resto.
+FramePacing.reset()
+FramePacing.noteRestoUpdate(300, 300.005, false)
+FramePacing.noteRestoDraw(300.005, 300.01)
+FramePacing.noteRestoPresent(300.01, 300.02)
+check(FramePacing.stats().resto == nil,
+  "resto: lanzador no alimenta la ventana")
+
 -- DrawBatch: many adds, one submission, state captured/restored,
 -- capacity overflow flushes and restarts.
 local draws, batches = 0, 0

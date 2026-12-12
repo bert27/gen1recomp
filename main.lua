@@ -229,6 +229,15 @@ end
 
 local Game, EditorApp, Importer, TouchEditor, Studio, Prelaunch
 local FrameProfiler = require("src.core.FrameProfiler")
+-- [resto-1294] Marcas del resto del cuadro (present/vsync/GC/sleep/
+-- eventos) en los wrappers de abajo; love.run no se toca (shell 4).
+local FramePacing = require("src.core.FramePacing")
+local function restoClock()
+  if love and love.timer and love.timer.getTime then
+    return love.timer.getTime()
+  end
+  return nil
+end
 -- Short label for a frame-time spike: top state's screenId/name plus map id.
 FrameProfiler.context = function()
   if not Game then return nil end
@@ -263,7 +272,9 @@ local function wrapPresent()
   local present = g.present
   g.present = function(...)
     FrameProfiler.push("present")
+    local restoInicio = restoClock()
     present(...)
+    FramePacing.noteRestoPresent(restoInicio, restoClock())
     FrameProfiler.pop("present")
     FrameProfiler.endFrame()
   end
@@ -271,7 +282,9 @@ local function wrapPresent()
   local waitBeforePresent = PresentSync.waitBeforePresent
   PresentSync.waitBeforePresent = function(...)
     FrameProfiler.push("present")
+    local restoInicio = restoClock()
     waitBeforePresent(...)
+    FramePacing.noteRestoWaitBeforePresent(restoInicio, restoClock())
     FrameProfiler.pop("present")
   end
 end
@@ -1825,16 +1838,21 @@ do
   local gameUpdate, gameDraw = love.update, love.draw
   function love.update(dt)
     -- records only while a game (not the launcher/editors) runs
-    FrameProfiler.beginFrame(Game ~= nil and not (Importer or editorMode
-      or Studio or TouchEditor or Prelaunch))
+    local enJuego = Game ~= nil and not (Importer or editorMode
+      or Studio or TouchEditor or Prelaunch)
+    FrameProfiler.beginFrame(enJuego)
     FrameProfiler.push("update")
+    local restoInicio = restoClock()
     local a, b = gameUpdate(dt)
+    FramePacing.noteRestoUpdate(restoInicio, restoClock(), enJuego)
     FrameProfiler.pop("update")
     return a, b
   end
   function love.draw(...)
     FrameProfiler.push("draw")
+    local restoInicio = restoClock()
     local a, b = gameDraw(...)
+    FramePacing.noteRestoDraw(restoInicio, restoClock())
     FrameProfiler.pop("draw")
     FrameProfiler.sampleGfx()
     return a, b

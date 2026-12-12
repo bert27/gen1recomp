@@ -87,6 +87,71 @@ local function envFlag(name)
   return value
 end
 
+-- [resto-1294] Reparto del "resto" del cuadro (sesión 2026-12-12
+-- 17:01, cuadro 21,65 ms = render 7,45 + update 1,25 + resto 12,94;
+-- el mod ya parte el resto en overlay 0,21 + hueco motor 12,48, pero
+-- desde un mod no se puede partir el hueco motor: dentro van el dibujo
+-- 2D del motor, la espera antes de present, present/vsync/espera de
+-- GPU, el GC tras present, el sleep de ritmo, los eventos y el update
+-- previo a TERRARIUM). Aquí, en el motor, sí se puede: marcas en los
+-- wrappers que ya existen en main.lua (update/draw/present/
+-- waitBeforePresent) y dentro de plan()/gcStep(), SIN tocar love.run
+-- (tocarlo sería una shell nueva, ver love_run_shell_matrix.lua).
+-- Coste: unas pocas lecturas de reloj y sumas escalares por fotograma,
+-- sin asignar tablas; una línea [resto] cada 300 fotogramas al log ya
+-- existente logs/ritmo.log. Fallback: POKEPORT_RESTO_LOG=0 lo apaga
+-- entero (las marcas vuelven sin hacer nada).
+local restoHabilitado = nil -- nil = aún no leído del entorno
+local function restoActivo()
+  if restoHabilitado == nil then
+    restoHabilitado = envFlag("POKEPORT_RESTO_LOG") ~= "0"
+  end
+  return restoHabilitado
+end
+
+local function restoNuevo()
+  return {
+    -- Cadena del fotograma en curso / anterior (segundos de reloj).
+    activo = false,
+    ultimoUpdateInicio = nil,
+    ultimoPresentFin = nil,
+    baseTrasPresent = nil, -- fin de present/plan/GC: desde ahí duerme
+    sleepPrevisto = nil, -- segundos que plan() mandó dormir (nil: legacy/off)
+    presupuesto = nil, -- segundos por fotograma según cap/panel
+    modo = nil, cap = nil, hz = nil, vsync = nil, gated = nil,
+    updateFin = nil,
+    -- Ventana de 300 fotogramas presentados: sumas en ms y contadores.
+    frames = 0,
+    sumaCuadro = 0, nCuadro = 0, maxCuadro = 0,
+    sumaUpdate = 0, sumaHuecoUpdateDibujo = 0, sumaDibujo = 0,
+    sumaEsperaAntesPresent = 0,
+    sumaPresent = 0, maxPresent = 0,
+    present4 = 0, present83 = 0, present167 = 0,
+    sumaFasePresent = 0, sumaIntervaloPresent = 0, nIntervalo = 0,
+    sumaTrasPresent = 0, nTrasPresent = 0,
+    sumaGc = 0, nGc = 0, gcConGasto = 0,
+    sumaSleepPrevisto = 0, nSleepPrevisto = 0,
+    sumaSleepYEventos = 0, nSleepYEventos = 0,
+    sumaExcesoTrasSleep = 0, nExceso = 0,
+    perdidosATiempo = 0, perdidosTarde = 0,
+    descartados = 0,
+  }
+end
+local resto = restoNuevo()
+
+-- Suma un tramo en ms si es plausible; un tramo negativo o de más de
+-- 250 ms es pausa/carga/reloj roto, no resto: se descarta y se cuenta.
+local function restoSuma(campo, inicio, fin)
+  if not (inicio and fin) then return nil end
+  local ms = (fin - inicio) * 1000
+  if ms < 0 or ms > 250 then
+    resto.descartados = resto.descartados + 1
+    return nil
+  end
+  resto[campo] = resto[campo] + ms
+  return ms
+end
+
 function FramePacing.enabled()
   return envFlag("POKEPORT_FRAME_PACING") ~= "0"
 end
@@ -96,6 +161,8 @@ function FramePacing.reset()
   state.frames, state.gcMsTotal, state.gcMsWorst, state.gcCycles = 0, 0, 0, 0
   state.sleeps, state.sleepMsTotal = 0, 0
   state.lastPresentEnd, state.intervalEma, state.missed = nil, nil, 0
+  resto = restoNuevo()
+  restoHabilitado = nil
   -- tuned stays: setpause/setstepmul are process-global, reset() is for
   -- tests of the planning math, not for un-tuning a live process.
 end
@@ -164,14 +231,260 @@ local function maybeLogStats()
     state.gcCycles, state.sleeps, ("%.1f"):format(state.sleepMsTotal)))
 end
 
+-- [resto-1294] Medias de la ventana actual del resto, para el log y
+-- para los tests. Sin fotogramas presentados devuelve nil.
+local function restoMedias()
+  if resto.frames <= 0 then return nil end
+  local n = resto.frames
+  local function media(suma, cuenta)
+    if not cuenta or cuenta <= 0 then return nil end
+    return suma / cuenta
+  end
+  return {
+    frames = n,
+    modo = resto.modo, cap = resto.cap, hz = resto.hz,
+    vsync = resto.vsync, gated = resto.gated,
+    cuadroMs = media(resto.sumaCuadro, resto.nCuadro),
+    maxCuadroMs = resto.maxCuadro,
+    updateMotorMs = resto.sumaUpdate / n,
+    huecoUpdateDibujoMs = resto.sumaHuecoUpdateDibujo / n,
+    dibujoMotorMs = resto.sumaDibujo / n,
+    esperaAntesPresentMs = resto.sumaEsperaAntesPresent / n,
+    presentMs = resto.sumaPresent / n,
+    maxPresentMs = resto.maxPresent,
+    present4 = resto.present4, present83 = resto.present83,
+    present167 = resto.present167,
+    fasePresentMs = media(resto.sumaFasePresent, resto.nIntervalo),
+    intervaloPresentMs = media(resto.sumaIntervaloPresent, resto.nIntervalo),
+    trasPresentMs = media(resto.sumaTrasPresent, resto.nTrasPresent),
+    gcMotorMs = media(resto.sumaGc, resto.nGc),
+    gcConGasto = resto.gcConGasto, nGc = resto.nGc,
+    sleepPrevistoMs = media(resto.sumaSleepPrevisto, resto.nSleepPrevisto),
+    sleepYEventosMs = media(resto.sumaSleepYEventos, resto.nSleepYEventos),
+    excesoTrasSleepMs = media(resto.sumaExcesoTrasSleep, resto.nExceso),
+    perdidosATiempo = resto.perdidosATiempo,
+    perdidosTarde = resto.perdidosTarde,
+    descartados = resto.descartados,
+  }
+end
+
+-- [resto-1294] Una línea en español claro por ventana de 300
+-- fotogramas: el cuadro del motor partido en tramos que suman (salvo
+-- descartados) y una lectura de qué tramo manda. Claves de lectura:
+-- present grande llegando a tiempo (fase < presupuesto) es espera de
+-- vsync/GPU/compositor, no trabajo de CPU; present grande llegando
+-- tarde es trabajo o sleep que empuja tras el vblank; sleepYEventos
+-- grande es el ritmo software o los eventos; gcMotor es el GC acotado
+-- tras present. dibujoMotor incluye el render de TERRARIUM y update
+-- Motor incluye su update: no son resto, son el contexto.
+local function restoLinea()
+  local m = restoMedias()
+  if not m then return nil end
+  local function f(v)
+    return v and ("%.2f"):format(v) or "sin-dato"
+  end
+  local lectura
+  if m.presentMs >= 4 and m.perdidosATiempo > m.perdidosTarde then
+    lectura = "manda present llegando a tiempo: espera vsync/GPU/compositor, no CPU"
+  elseif m.presentMs >= 4 and m.perdidosTarde > 0 then
+    lectura = "manda present llegando tarde: trabajo o sleep empuja tras el vblank"
+  elseif m.presentMs >= 4 then
+    lectura = "manda present sin perder vblank: espera al siguiente refresco (vsync/GPU)"
+  elseif (m.sleepYEventosMs or 0) >= 4 then
+    lectura = "manda sleep+eventos: ritmo software o eventos del sistema"
+  elseif (m.gcMotorMs or 0) >= 0.8 then
+    lectura = "manda el GC del motor tras present"
+  elseif m.esperaAntesPresentMs >= 2 then
+    lectura = "manda la espera antes de present (PresentSync)"
+  else
+    lectura = "ningún tramo del resto manda: está repartido o en update/dibujo del motor"
+  end
+  return ("[resto] ventana=%df modo=%s cap=%s panel=%s vsync=%s gated=%s "
+    .. "cuadro=%sms (max %s) updateMotor=%s huecoUpdateDibujo=%s "
+    .. "dibujoMotor=%s esperaAntesPresent=%s present=%s (max %s, "
+    .. ">4ms %d, >8.3ms %d, >16.7ms %d) fasePresent=%s "
+    .. "intervaloPresent=%s trasPresent=%s gcMotor=%s (%d/%df con gasto) "
+    .. "sleepPrevisto=%s sleepYEventos=%s excesoTrasSleep=%s "
+    .. "vblanksPerdidos llegandoATiempo=%d llegandoTarde=%d "
+    .. "descartados=%d | lectura: %s"):format(
+    m.frames, tostring(m.modo), tostring(m.cap),
+    m.hz and (tostring(m.hz) .. "Hz") or "sin-dato",
+    tostring(m.vsync), tostring(m.gated),
+    f(m.cuadroMs), f(m.maxCuadroMs), f(m.updateMotorMs),
+    f(m.huecoUpdateDibujoMs), f(m.dibujoMotorMs),
+    f(m.esperaAntesPresentMs), f(m.presentMs), f(m.maxPresentMs),
+    m.present4, m.present83, m.present167,
+    f(m.fasePresentMs), f(m.intervaloPresentMs), f(m.trasPresentMs),
+    f(m.gcMotorMs), m.gcConGasto, m.nGc,
+    f(m.sleepPrevistoMs), f(m.sleepYEventosMs), f(m.excesoTrasSleepMs),
+    m.perdidosATiempo, m.perdidosTarde, m.descartados, lectura)
+end
+
+-- [resto-1294] Marcas que main.lua llama desde los wrappers que ya
+-- existían (update/draw/present/waitBeforePresent). Todas con reloj
+-- inyectado (segundos) para poder probarlas con una línea de tiempo
+-- sintética; si falta el reloj o el resto está apagado, no hacen nada
+-- y el juego sigue igual (fallback).
+function FramePacing.noteRestoUpdate(inicio, fin, activo)
+  if not restoActivo() or type(inicio) ~= "number" then return end
+  if not activo then
+    -- Lanzador/editores: se corta la cadena para que el hueco hasta
+    -- el primer fotograma de juego no se cuente como resto.
+    resto.activo = false
+    resto.ultimoUpdateInicio, resto.ultimoPresentFin = nil, nil
+    resto.baseTrasPresent, resto.sleepPrevisto = nil, nil
+    return
+  end
+  resto.activo = true
+  if resto.ultimoUpdateInicio then
+    local cuadro = restoSuma("sumaCuadro", resto.ultimoUpdateInicio, inicio)
+    if cuadro then
+      resto.nCuadro = resto.nCuadro + 1
+      if cuadro > resto.maxCuadro then resto.maxCuadro = cuadro end
+    end
+  end
+  if resto.baseTrasPresent then
+    local tramo = restoSuma("sumaSleepYEventos", resto.baseTrasPresent, inicio)
+    if tramo then
+      resto.nSleepYEventos = resto.nSleepYEventos + 1
+      if resto.sleepPrevisto then
+        resto.sumaExcesoTrasSleep = resto.sumaExcesoTrasSleep
+          + (tramo - resto.sleepPrevisto * 1000)
+        resto.nExceso = resto.nExceso + 1
+      end
+    end
+  end
+  resto.ultimoUpdateInicio = inicio
+  resto.baseTrasPresent, resto.sleepPrevisto = nil, nil
+  restoSuma("sumaUpdate", inicio, fin)
+  resto.updateFin = fin
+end
+
+function FramePacing.noteRestoDraw(inicio, fin)
+  if not restoActivo() or not resto.activo then return end
+  if resto.updateFin then
+    restoSuma("sumaHuecoUpdateDibujo", resto.updateFin, inicio)
+  end
+  restoSuma("sumaDibujo", inicio, fin)
+end
+
+function FramePacing.noteRestoWaitBeforePresent(inicio, fin)
+  if not restoActivo() or not resto.activo then return end
+  restoSuma("sumaEsperaAntesPresent", inicio, fin)
+end
+
+function FramePacing.noteRestoPresent(inicio, fin)
+  if not restoActivo() or not resto.activo then return end
+  if type(inicio) ~= "number" or type(fin) ~= "number" then return end
+  local presentMs = restoSuma("sumaPresent", inicio, fin)
+  if not presentMs then return end
+  resto.frames = resto.frames + 1
+  if presentMs > resto.maxPresent then resto.maxPresent = presentMs end
+  if presentMs > 4 then resto.present4 = resto.present4 + 1 end
+  if presentMs > 8.3 then resto.present83 = resto.present83 + 1 end
+  if presentMs > 16.7 then resto.present167 = resto.present167 + 1 end
+  if resto.ultimoPresentFin then
+    local fase = restoSuma("sumaFasePresent", resto.ultimoPresentFin, inicio)
+    local intervalo = restoSuma("sumaIntervaloPresent",
+      resto.ultimoPresentFin, fin)
+    if fase and intervalo then
+      resto.nIntervalo = resto.nIntervalo + 1
+      -- Vblank perdido: el intervalo supera 1,4 presupuestos. Si la
+      -- fase (cuándo se llamó a present desde el present anterior)
+      -- cabía en el presupuesto, se llegó a tiempo y aun así se
+      -- perdió: espera de GPU/compositor. Si no cabía, se llegó
+      -- tarde por trabajo o sleep.
+      local presupuestoMs = resto.presupuesto and resto.presupuesto * 1000
+      if presupuestoMs and intervalo > presupuestoMs * 1.4 then
+        if fase <= presupuestoMs then
+          resto.perdidosATiempo = resto.perdidosATiempo + 1
+        else
+          resto.perdidosTarde = resto.perdidosTarde + 1
+        end
+      end
+    end
+  end
+  resto.ultimoPresentFin = fin
+  resto.baseTrasPresent = fin
+  if resto.frames >= LOG_EVERY_FRAMES then
+    local linea = restoLinea()
+    if linea then logLine(linea) end
+    -- Ventana nueva sin cortar la cadena del fotograma en curso.
+    local cadena = {
+      activo = resto.activo,
+      ultimoUpdateInicio = resto.ultimoUpdateInicio,
+      ultimoPresentFin = resto.ultimoPresentFin,
+      baseTrasPresent = resto.baseTrasPresent,
+      sleepPrevisto = resto.sleepPrevisto,
+      presupuesto = resto.presupuesto,
+      modo = resto.modo, cap = resto.cap, hz = resto.hz,
+      vsync = resto.vsync, gated = resto.gated,
+      updateFin = resto.updateFin,
+    }
+    resto = restoNuevo()
+    for k, v in pairs(cadena) do resto[k] = v end
+  end
+end
+
+-- [resto-1294] Lo que plan() decidió, anotado desde dentro de plan():
+-- modo/cap/panel/vsync/gated reales, sleep previsto y el tramo desde
+-- que present volvió hasta que plan() fue llamado (notePresent +
+-- applyFixedStepPeriod + entrada a plan).
+local function restoNotePlan(sleep, mode, opts)
+  if not restoActivo() or not resto.activo then return end
+  resto.modo = mode
+  resto.cap = tonumber(opts.cap)
+  resto.hz = tonumber(opts.hz)
+  resto.vsync = opts.vsyncOn
+  resto.gated = opts.gated
+  local cap, hz = resto.cap or 0, resto.hz
+  if cap > 0 then
+    resto.presupuesto = 1 / cap
+  elseif hz and hz > 0 then
+    resto.presupuesto = 1 / hz
+  else
+    resto.presupuesto = 1 / 60
+  end
+  if resto.ultimoPresentFin and type(opts.now) == "number" then
+    if restoSuma("sumaTrasPresent", resto.ultimoPresentFin, opts.now) then
+      resto.nTrasPresent = resto.nTrasPresent + 1
+    end
+    resto.baseTrasPresent = opts.now
+  end
+  if type(sleep) == "number" then
+    resto.sleepPrevisto = sleep
+    resto.sumaSleepPrevisto = resto.sumaSleepPrevisto + sleep * 1000
+    resto.nSleepPrevisto = resto.nSleepPrevisto + 1
+  else
+    resto.sleepPrevisto = nil
+  end
+end
+
+-- [resto-1294] Gasto real del GC acotado, anotado desde gcStep().
+local function restoNoteGc(spentMs, fin)
+  if not restoActivo() or not resto.activo then return end
+  if type(spentMs) == "number" and spentMs >= 0 and spentMs <= 250 then
+    resto.sumaGc = resto.sumaGc + spentMs
+    resto.nGc = resto.nGc + 1
+    if spentMs > 0.01 then resto.gcConGasto = resto.gcConGasto + 1 end
+  end
+  if type(fin) == "number" then resto.baseTrasPresent = fin end
+end
+
 -- Decide how long to sleep after present.  Pure: all inputs in opts.
 -- opts: paced, visible, cap (0 = DISPLAY), hz, vsyncOn,
 --       gated (true/false/nil while probing), now, presentEnd.
 -- Returns sleepSeconds, mode ("panel" | "software" | "legacy" | "off").
 function FramePacing.plan(opts)
   opts = opts or {}
-  if not FramePacing.enabled() then return nil, "legacy" end
-  if not opts.paced then return nil, "off" end
+  if not FramePacing.enabled() then
+    restoNotePlan(nil, "legacy", opts)
+    return nil, "legacy"
+  end
+  if not opts.paced then
+    restoNotePlan(nil, "off", opts)
+    return nil, "off"
+  end
   local cap = tonumber(opts.cap) or 60
   local hz = tonumber(opts.hz)
   local now = tonumber(opts.now) or 0
@@ -204,6 +517,7 @@ function FramePacing.plan(opts)
   if panelPaced then
     logMode("panel", cap, hz)
     maybeLogStats()
+    restoNotePlan(0, "panel", opts)
     return 0, "panel"
   end
 
@@ -249,6 +563,7 @@ function FramePacing.plan(opts)
   end
   logMode("software", cap, hz)
   maybeLogStats()
+  restoNotePlan(sleep, "software", opts)
   return sleep, "software"
 end
 
@@ -324,7 +639,10 @@ function FramePacing.gcStep(slackSeconds, opts)
     local capMs = (debt or opts.missedFrame) and GC_DEBT_MS or GC_MAX_MS
     budgetMs = math.min(capMs, slackMs * fraction)
   end
-  if budgetMs <= 0.01 then return 0, false end
+  if budgetMs <= 0.01 then
+    restoNoteGc(0, clock())
+    return 0, false
+  end
 
   local deadline = clock() + budgetMs / 1000
   local start = clock()
@@ -347,6 +665,7 @@ function FramePacing.gcStep(slackSeconds, opts)
   local spentMs = (clock() - start) * 1000
   state.gcMsTotal = state.gcMsTotal + spentMs
   if spentMs > state.gcMsWorst then state.gcMsWorst = spentMs end
+  restoNoteGc(spentMs, clock())
   return spentMs, done
 end
 
@@ -362,6 +681,8 @@ function FramePacing.stats()
     sleepMsTotal = state.sleepMsTotal,
     intervalEmaMs = state.intervalEma and state.intervalEma * 1000 or nil,
     missed = state.missed,
+    resto = restoMedias(),
+    restoLinea = restoLinea(),
   }
 end
 
