@@ -76,3 +76,36 @@ end
 Sin permiso, sin cola o con error de un trabajo, el mod sigue con su
 `finish()` síncrono de siempre. La cola no cambia la geometría: si el
 resultado difiriera, es un bug de la cola, no un modo de calidad.
+
+## Activación del permiso `mesh` (contrato con pokemon3d)
+
+El manifest de TERRARIUM en el repo de pokemon3d **no** lleva `mesh`:
+es `api: 2` y el motor stock trata un permiso desconocido como error
+de carga del mod entero. El permiso solo se añade a la copia que va
+con este fork, y solo tras verificar por contenido que el motor
+incluido lo soporta completo:
+
+- Flujo developer (Mac): `run.sh` comprueba el vocabulario exacto
+  `mesh = true` en `Manifest.PERMISSIONS` del checkout y parchea solo
+  el manifest **instalado**; antes de cualquier arranque stock
+  restaura el limpio del repo. Si el checkout no trae la cola
+  (`GpuUpload` + `upload*` en `Loader` + `pumpSlack` en `main.lua`),
+  lo registra en `run.log`/`RESUMEN.txt` y el mod sigue en adopción
+  plana, sin bloquear la sesión.
+- Builds empaquetados: `prepare_game_love` inspecciona el motor ya
+  extraído del `game.love` base. Con fork completo (permiso, fachada
+  tras `permissionSet.mesh`, `GpuUpload` con
+  `available`/`submit`/`pump`, `NativeMesher`/`MeshWorker`/
+  `mesh_worker`) añade `mesh` solo al manifest **empaquetado**; con
+  motor stock o fork incompleto lo retira aunque viniera en el repo,
+  para que `api: 2` cargue TERRARIUM y siga la adopción plana / el
+  mesher Lua. El log del build dice en español qué camino tomó y por
+  qué.
+- En juego, `MeshSink` registra una vez por estado si la cola está
+  activa o por qué no (sin fachada, sin permiso, techo de bloques,
+  envío rechazado o trabajo fallido), siempre con fallback exacto a
+  la subida plana.
+
+`scripts/pack_love.sh` exige las piezas de la fachada/cola en el
+listado del `game.love`: un paquete del fork sin ellas no debe salir
+como si pudiera activar el permiso.
