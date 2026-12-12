@@ -46,10 +46,21 @@ local FramePacing = {}
 
 local GUARD = 0.0005 -- submit present slightly before it is due
 local GC_CHUNK_KB = 4 -- one collectgarbage step slice; clock-checked
-local GC_MIN_MS = 0.15
 local GC_MAX_MS = 1.2
-local GC_DEBT_MS = 2.5 -- cap when heap debt or a missed frame gives room
-local GC_DEBT_MB = 24 -- heap growth since last finished cycle = debt
+local GC_DEBT_MS = 2.5 -- techo con deuda, siempre dentro del hueco real
+local GC_DEBT_MB = 24 -- crecimiento del montón desde el último ciclo = deuda
+-- El GC tras present() NO corre en tiempo muerto: en modo panel el
+-- periodo siguiente ya empezó y en modo software descuenta del sleep.
+-- Solo puede gastar una fracción del hueco real (periodo - trabajo, o
+-- el sleep software); el resto es margen para el error de la EMA y el
+-- sobrepaso de un paso atómico del colector. Sin hueco, cero GC: un
+-- suelo mínimo o duplicar tras perder vblank (comportamiento anterior)
+-- retrasa el fotograma siguiente justo cuando ya va tarde y compite
+-- con el goteo presupuestado del mod (sesión 2026-12-12 15:37: trabajo
+-- 22-27 ms > periodo 16,7 ms, hueco cero, y aun así entraba GC).
+local GC_SLACK_FRACTION = 0.5
+local GC_DEBT_FRACTION = 0.8
+local LOG_EVERY_FRAMES = 300 -- resumen [ritmo] periódico, no por fotograma
 
 local state = {
   workEma = nil, -- seconds of update+draw, EMA
@@ -62,6 +73,9 @@ local state = {
   gcCycles = 0,
   sleeps = 0,
   sleepMsTotal = 0,
+  lastCap = nil,
+  lastHz = nil,
+  logStarted = false,
 }
 
 local function envFlag(name)
@@ -96,11 +110,51 @@ function FramePacing.workEma()
   return state.workEma
 end
 
+-- Log en español por stdout y, si hay love.filesystem, a
+-- logs/ritmo.log en la carpeta de guardado: print() solo no llega a
+-- ningún log de sesión (perf.log es del mod), así que la ausencia de
+-- [ritmo] allí no probaba que el ritmo no entrara. Todo con pcall:
+-- sin filesystem (tests, luajit pelado) degrada a solo print.
+local function logLine(line)
+  print(line)
+  if not (love and love.filesystem and love.filesystem.append) then return end
+  pcall(function()
+    if not state.logStarted then
+      state.logStarted = true
+      if love.filesystem.createDirectory then
+        love.filesystem.createDirectory("logs")
+      end
+      if love.filesystem.write then
+        love.filesystem.write("logs/ritmo.log", line .. "\n")
+        return
+      end
+    end
+    love.filesystem.append("logs/ritmo.log", line .. "\n")
+  end)
+end
+
 local function logMode(mode, cap, hz)
+  state.lastCap, state.lastHz = cap, hz
   if state.lastMode == mode then return end
   state.lastMode = mode
-  print(("[ritmo] modo=%s cap=%s panel=%s"):format(
+  logLine(("[ritmo] modo=%s cap=%s panel=%s"):format(
     mode, tostring(cap), hz and (tostring(hz) .. "Hz") or "sin-dato"))
+end
+
+-- Resumen periódico que discrimina en juego: modo real, trabajo EMA
+-- frente a periodo, GC gastado por el motor y sleep software. Si
+-- trabajo >= periodo y gcMs sigue subiendo, el GC compite; con el
+-- arreglo debe quedarse plano en ese régimen.
+local function maybeLogStats()
+  if state.frames % LOG_EVERY_FRAMES ~= 0 then return end
+  logLine(("[ritmo] resumen fotogramas=%d modo=%s cap=%s panel=%s "
+    .. "trabajoEMA=%sms gcTotal=%sms gcPeor=%sms gcCiclos=%d "
+    .. "sleeps=%d sleepTotal=%sms"):format(
+    state.frames, tostring(state.lastMode), tostring(state.lastCap),
+    state.lastHz and (tostring(state.lastHz) .. "Hz") or "sin-dato",
+    state.workEma and ("%.2f"):format(state.workEma * 1000) or "sin-dato",
+    ("%.1f"):format(state.gcMsTotal), ("%.2f"):format(state.gcMsWorst),
+    state.gcCycles, state.sleeps, ("%.1f"):format(state.sleepMsTotal)))
 end
 
 -- Decide how long to sleep after present.  Pure: all inputs in opts.
@@ -122,6 +176,7 @@ function FramePacing.plan(opts)
     and (cap == 0 or (hz and hz > 0 and cap >= hz))
   if panelPaced then
     logMode("panel", cap, hz)
+    maybeLogStats()
     return 0, "panel"
   end
 
@@ -146,6 +201,7 @@ function FramePacing.plan(opts)
     state.sleepMsTotal = state.sleepMsTotal + sleep * 1000
   end
   logMode("software", cap, hz)
+  maybeLogStats()
   return sleep, "software"
 end
 
@@ -200,12 +256,6 @@ function FramePacing.gcStep(slackSeconds, opts)
   end
   tuneGc(gc)
 
-  local budgetMs = tonumber(envFlag("POKEPORT_GC_BUDGET_MS"))
-  if not budgetMs then
-    budgetMs = (tonumber(slackSeconds) or 0) * 600 -- 60% of slack, in ms
-    if budgetMs < GC_MIN_MS then budgetMs = GC_MIN_MS end
-    if budgetMs > GC_MAX_MS then budgetMs = GC_MAX_MS end
-  end
   local heapKB = nil
   local okCount, count = pcall(gc, "count")
   if okCount and type(count) == "number" then heapKB = count end
@@ -213,10 +263,20 @@ function FramePacing.gcStep(slackSeconds, opts)
   if heapKB and state.heapAtCycleEndKB then
     debt = (heapKB - state.heapAtCycleEndKB) / 1024 >= GC_DEBT_MB
   end
-  if (debt or opts.missedFrame) and budgetMs < GC_DEBT_MS then
-    budgetMs = math.min(GC_DEBT_MS, budgetMs * 2)
+  -- Presupuesto solo dentro del hueco real: fracción del hueco, techo
+  -- según deuda, y cero si no hay hueco. Perder vblank o tener deuda
+  -- NO crea hueco (el periodo siguiente ya corre); solo permite gastar
+  -- una fracción mayor del que haya. POKEPORT_GC_BUDGET_MS sigue
+  -- forzando presupuesto explícito para bisect en campo.
+  local budgetMs = tonumber(envFlag("POKEPORT_GC_BUDGET_MS"))
+  if not budgetMs then
+    local slackMs = math.max(0, (tonumber(slackSeconds) or 0) * 1000)
+    local fraction = (debt or opts.missedFrame)
+      and GC_DEBT_FRACTION or GC_SLACK_FRACTION
+    local capMs = (debt or opts.missedFrame) and GC_DEBT_MS or GC_MAX_MS
+    budgetMs = math.min(capMs, slackMs * fraction)
   end
-  if budgetMs <= 0 then return 0, false end
+  if budgetMs <= 0.01 then return 0, false end
 
   local deadline = clock() + budgetMs / 1000
   local start = clock()
