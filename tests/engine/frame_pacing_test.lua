@@ -1,0 +1,171 @@
+--   luajit tests/engine/frame_pacing_test.lua
+-- FramePacing planning math + bounded GC + DrawBatch coalescing, with
+-- injected clock/gc/graphics so no love runtime is needed.
+
+package.path = "./?.lua;./?/init.lua;" .. package.path
+
+local T = require("tests.harness")
+local check, eq = T.check, T.eq
+
+local FramePacing = require("src.core.FramePacing")
+
+local function approx(got, want, eps, msg)
+  check(type(got) == "number" and math.abs(got - want) <= eps,
+    ("%s (got %s, want ~%s)"):format(msg, tostring(got), tostring(want)))
+end
+
+-- Panel-paced: vsync on, gated, cap == panel Hz -> zero sleep.  This is
+-- the regression that mattered: the old loop slept 1 ms here.
+FramePacing.reset()
+FramePacing.noteWork(0.015)
+local sleep, mode = FramePacing.plan({
+  paced = true, visible = true, cap = 60, hz = 60, vsyncOn = true,
+  gated = true, now = 100, presentEnd = 100,
+})
+eq(mode, "panel", "gated cap==hz is panel-paced")
+eq(sleep, 0, "panel-paced sleep is zero, not 1 ms")
+
+-- Probe isolation for numeric caps: gated == nil still panel-paced, so
+-- calibration never grades the software limiter's own jitter.
+sleep, mode = FramePacing.plan({
+  paced = true, visible = true, cap = 60, hz = 60, vsyncOn = true,
+  gated = nil, now = 100, presentEnd = 100,
+})
+eq(mode, "panel", "probing numeric cap is panel-paced")
+eq(sleep, 0, "probing sleep is zero")
+
+-- DISPLAY follows the panel while gated or probing.
+sleep, mode = FramePacing.plan({
+  paced = true, visible = true, cap = 0, hz = 120, vsyncOn = true,
+  gated = nil, now = 100, presentEnd = 100,
+})
+eq(mode, "panel", "DISPLAY probing is panel-paced")
+
+-- Ungated probe verdict -> software pacing anchored to present return:
+-- start = presentEnd + budget - work - guard.
+FramePacing.reset()
+FramePacing.noteWork(0.015)
+sleep, mode = FramePacing.plan({
+  paced = true, visible = true, cap = 60, hz = 60, vsyncOn = true,
+  gated = false, now = 100, presentEnd = 100,
+})
+eq(mode, "software", "ungated verdict falls back to software pacing")
+approx(sleep, 1 / 60 - 0.015 - 0.0005, 1e-9,
+  "software sleep anchors to presentEnd, not a carried phase")
+
+-- Cap below panel Hz (60 on 120): sleep so work ends at the 2nd vblank.
+FramePacing.reset()
+FramePacing.noteWork(0.015)
+sleep, mode = FramePacing.plan({
+  paced = true, visible = true, cap = 60, hz = 120, vsyncOn = true,
+  gated = true, now = 100, presentEnd = 100,
+})
+eq(mode, "software", "cap below panel Hz is software-paced")
+approx(sleep, 1 / 60 - 0.015 - 0.0005, 1e-9,
+  "cap-below-panel sleep targets the due present")
+
+-- Work already over budget: never sleep, never burst to catch up.
+FramePacing.reset()
+FramePacing.noteWork(0.030)
+sleep = FramePacing.plan({
+  paced = true, visible = true, cap = 60, hz = 60, vsyncOn = false,
+  gated = false, now = 100.01, presentEnd = 100,
+})
+eq(sleep, 0, "over-budget work sleeps zero")
+
+-- Hidden window (cap forced to 10 by the loop) paces in software even
+-- with vsync on, and the sleep never exceeds the budget.
+FramePacing.reset()
+FramePacing.noteWork(0.001)
+sleep, mode = FramePacing.plan({
+  paced = true, visible = false, cap = 10, hz = 60, vsyncOn = true,
+  gated = true, now = 100, presentEnd = 100,
+})
+eq(mode, "software", "hidden window is software-paced")
+check(sleep > 0 and sleep <= 0.1, "hidden sleep within budget")
+
+-- Unknown panel rate never trusts hardware pacing for a numeric cap.
+sleep, mode = FramePacing.plan({
+  paced = true, visible = true, cap = 60, hz = nil, vsyncOn = true,
+  gated = true, now = 100, presentEnd = 100,
+})
+eq(mode, "software", "unknown Hz does not guess panel pacing")
+
+-- Slack: software sleep is the slack; panel slack is period - work.
+FramePacing.reset()
+FramePacing.noteWork(0.015)
+approx(FramePacing.slack({ sleep = 0.004, cap = 60, hz = 60 }),
+  0.004, 1e-9, "software slack is the sleep")
+approx(FramePacing.slack({ sleep = 0, cap = 60, hz = 60 }),
+  1 / 60 - 0.015, 1e-9, "panel slack is period minus work")
+
+-- Bounded GC: injected clock advances 0.2 ms per step slice; a 1 ms
+-- slack budget (60% -> 0.6 ms) must stop within one slice of budget.
+FramePacing.reset()
+local now = 0
+local steps = 0
+local fakeGc = function(what, arg)
+  if what == "count" then return 170 * 1024 end
+  if what == "step" then
+    steps = steps + 1
+    now = now + 0.0002
+    return false
+  end
+  return 200
+end
+local spent, done = FramePacing.gcStep(0.001, {
+  clock = function() return now end, gc = fakeGc,
+})
+eq(done, false, "gc slice does not claim a finished cycle")
+check(spent <= 0.85, "gc slice bounded by slack budget (spent "
+  .. tostring(spent) .. " ms)")
+check(steps >= 2, "gc slice does real steps")
+
+-- A finished cycle is reported and stops immediately.
+steps = 0
+local finishingGc = function(what)
+  if what == "count" then return 100 * 1024 end
+  if what == "step" then steps = steps + 1 return true end
+  return 200
+end
+spent, done = FramePacing.gcStep(0.01, {
+  clock = function() return now end, gc = finishingGc,
+})
+eq(done, true, "finished gc cycle reported")
+eq(steps, 1, "finished gc cycle stops at once")
+
+-- DrawBatch: many adds, one submission, state captured/restored,
+-- capacity overflow flushes and restarts.
+local draws, batches = 0, 0
+love = {
+  graphics = {
+    newSpriteBatch = function(_, capacity)
+      batches = batches + 1
+      return {
+        capacity = capacity, n = 0,
+        add = function(self) self.n = self.n + 1 end,
+        clear = function(self) self.n = 0 end,
+      }
+    end,
+    draw = function() draws = draws + 1 end,
+    getShader = function() return "shader" end,
+    setShader = function() end,
+    getBlendMode = function() return "alpha", "alphamultiply" end,
+    setBlendMode = function() end,
+    getCanvas = function() return nil end,
+    setCanvas = function() end,
+    getColor = function() return 1, 1, 1, 1 end,
+    setColor = function() end,
+  },
+}
+local DrawBatch = require("src.core.DrawBatch")
+local batch = DrawBatch.new({}, 4)
+batch:begin()
+for i = 1, 10 do batch:add(nil, i, i) end
+batch:flush()
+eq(batch.added, 10, "batch counted every add")
+eq(draws, 3, "10 adds at capacity 4 coalesce to 3 submissions")
+eq(batch.submissions, 3, "batch reports its submissions")
+check(batches >= 1, "batch allocated a SpriteBatch")
+
+T.finish("frame_pacing_test")

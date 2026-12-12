@@ -1855,11 +1855,8 @@ function love.run()
   local FixedStep = require("src.core.FixedStep")
   local VSync = require("src.core.VSync")
   local PresentSync = require("src.core.PresentSync")
+  local FramePacing = require("src.core.FramePacing")
   local paced = pacingEnabled()
-  -- The deadline the next present() should not beat.  Carried forward one
-  -- budget per frame so pacing stays even instead of drifting with the
-  -- per-frame sleep-granularity jitter.
-  local nextFrame = love.timer and love.timer.getTime() or 0
   local dt = 0
   local idleFor = 0
   local SLEEP_FLOOR = 0.001
@@ -1924,6 +1921,7 @@ function love.run()
     checkEmergencyQuit(dt)
 
     -- call update and draw
+    local workStart = love.timer and love.timer.getTime() or nil
     if love.update then love.update(dt) end
 
     local visible = not (love.window and love.window.isVisible)
@@ -1949,35 +1947,66 @@ function love.run()
       cap = FrameCap.DEFAULT
     end
 
+    local presentEnd = nil
     if visible and love.graphics and love.graphics.isActive() then
       love.graphics.origin()
       love.graphics.clear(love.graphics.getBackgroundColor())
       if love.draw then love.draw() end
+      if workStart and love.timer then
+        FramePacing.noteWork(love.timer.getTime() - workStart)
+      end
       PresentSync.waitBeforePresent()
       love.graphics.present()
       PresentSync.notePresent()
+      if love.timer then presentEnd = love.timer.getTime() end
     end
 
     PresentSync.applyFixedStepPeriod()
 
     if love.timer then
-      if paced and cap ~= FrameCap.DISPLAY and not PresentSync.hardwarePacesCap(cap) then
-        -- Sleep out the remainder of the frame budget, measured from the
-        -- carried deadline.  When vsync already gates at or above the cap,
-        -- hardwarePacesCap skips this entirely.  Otherwise one kernel sleep
-        -- covers the bulk; only the last couple ms re-check for overshoot.
-        local budget = 1 / cap
-        nextFrame = nextFrame + budget
-        local now = love.timer.getTime()
-        -- A stall (alt-tab, a GC pause, a blocked import) can leave the
-        -- deadline more than a full budget in the past; re-anchor to now so
-        -- we pace the next frame rather than burst uncapped to catch up.
-        if now - nextFrame > budget then
-          nextFrame = now
-        end
-        sleepUntilFrame(nextFrame)
-      else
+      if not paced then
         love.timer.sleep(0.001)
+      else
+        -- FramePacing owns the decision (src/core/FramePacing.lua):
+        -- panel-paced frames sleep zero -- present() is the pacer and
+        -- the old unconditional 1 ms here started every frame 1 ms
+        -- into its budget; software-paced frames sleep only until the
+        -- next present is due, anchored to this present's return, not
+        -- to a carried deadline phased against vblank.  The bounded
+        -- GC slice runs inside that slack (or the panel period's
+        -- unused part) before any remaining sleep.
+        local hz = RefreshRate.hz()
+        local sleep, mode = FramePacing.plan({
+          paced = paced,
+          visible = visible,
+          cap = cap,
+          hz = hz,
+          vsyncOn = VSync.isOn(),
+          gated = PresentSync.status().gated,
+          now = love.timer.getTime(),
+          presentEnd = presentEnd,
+        })
+        if mode == "legacy" then
+          -- POKEPORT_FRAME_PACING=0: pre-shell-4 behaviour, verbatim
+          -- enough to bisect pacing regressions in the field.
+          if cap ~= FrameCap.DISPLAY
+              and not PresentSync.hardwarePacesCap(cap) then
+            sleepUntilFrame(love.timer.getTime() + 1 / cap)
+          else
+            love.timer.sleep(0.001)
+          end
+        else
+          local wakeAt = sleep and sleep > 0
+            and (love.timer.getTime() + sleep) or nil
+          local slack = FramePacing.slack({
+            sleep = sleep, cap = cap, hz = hz,
+          })
+          local period = hz and hz > 0 and 1 / hz or nil
+          FramePacing.gcStep(slack, {
+            missedFrame = period ~= nil and dt >= period * 1.8,
+          })
+          if wakeAt then sleepUntilFrame(wakeAt) end
+        end
       end
     end
   end
