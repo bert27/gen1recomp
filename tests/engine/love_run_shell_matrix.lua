@@ -22,6 +22,9 @@ local SHELLS = {
   { file = "v0.2.51", last = "v0.3.57", shell = 2, legacy = true },
   { file = "v0.3.58", last = "v0.3.58", shell = 2, legacy = true },
   { file = "shell3", shell = 3, shipped = { { first = "v0.3.59", last = "v0.3.59", declared = 2 } } },
+  -- shell 4: FramePacing loop (no post-present 1 ms sleep, software
+  -- sleep anchored to present return, bounded GC slice in slack).
+  { file = "shell4", shell = 4 },
 }
 
 local function readFile(path)

@@ -53,13 +53,29 @@ function PresentSync.displaySyncConfirmed()
   return status.gated == true
 end
 
--- True when confirmed display sync already gates at or above the numeric
--- cap, so FrameCap sleep adds nothing.  Requires vsync on and a finished
--- gated probe; never skip the limiter during warmup or on a guessed rate.
+-- True while the probe has no gated/ungated verdict yet, whatever cap
+-- mode is selected.  The loop must not software-sleep in this window:
+-- calibration grades present cadence, and a limiter sleep phased
+-- against vblank manufactures the jitter that fails the probe closed
+-- (observed on desktop numeric caps, where only DISPLAY had isolation).
+function PresentSync.probing()
+  return probe().status().gated == nil
+end
+
+-- True when display sync already gates at or above the numeric cap, so
+-- FrameCap sleep adds nothing but phase error.  Requires vsync on and a
+-- known panel rate at or below the cap.  While probing (gated == nil)
+-- this is also true, for probe isolation: if the verdict comes back
+-- ungated, needsSoftwareCap flips and the limiter resumes next frame,
+-- so the unpaced window is bounded by the probe length.  Never true on
+-- a guessed rate.
 function PresentSync.hardwarePacesCap(cap)
   cap = tonumber(cap)
   if not cap or cap <= 0 then return false end
-  if not PresentSync.displaySyncConfirmed() then return false end
+  if not require("src.core.VSync").isOn() then return false end
+  if PresentSync.needsSoftwareCap() then return false end
+  local gated = probe().status().gated
+  if gated == false then return false end
   local hz = require("src.core.RefreshRate").hz()
   if not hz or hz <= 0 then return false end
   return cap >= hz
