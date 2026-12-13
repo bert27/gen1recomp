@@ -472,7 +472,16 @@ function Game:update(dt)
   -- frame (not every frame) so the stepping itself does not compete with
   -- the frame budget on weak single-core handhelds.
   self.gcStepFrame = (self.gcStepFrame or 0) + 1
-  if collectgarbage and self.gcStepFrame % 4 == 0 then
+  -- Con FramePacing activo el GC acotado ya corre en solape con la
+  -- espera de present (GcSolape) y tras present como respaldo: este
+  -- step(1) dentro de update era un tercer GC sin presupuesto en
+  -- mitad del trabajo (updateMotor), capaz de pagar la fase atómica
+  -- justo antes de dibujar. Solo queda como respaldo legacy
+  -- (POKEPORT_FRAME_PACING=0 o shell vieja sin FramePacing cargado).
+  local pacing = package.loaded["src.core.FramePacing"]
+  local pacingActivo = pacing and pacing.enabled and pacing.enabled()
+  if collectgarbage and not pacingActivo
+      and self.gcStepFrame % 4 == 0 then
     FrameProfiler.push("gc")
     collectgarbage("step", 1)
     FrameProfiler.pop("gc")
