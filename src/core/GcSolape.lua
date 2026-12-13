@@ -25,17 +25,33 @@
 -- present con holgura real.
 --
 -- Presupuesto (función pura, probada en gc_solape_test.lua):
---   restante = tiempo hasta el vencimiento de ESTE fotograma
---              (rejilla desde el retorno del present anterior).
---              Sin hueco real no hay presupuesto: fase ya pasada
---              del vencimiento, espera de present sin probar o
---              último present >8,3 ms (cola/vblank perdido) = 0.
---              Antes la fase tardía envolvía al vencimiento
---              siguiente e inventaba ventana en fotogramas ya de
---              dos periodos (log 20261213_054940: gcSolape con
---              gasto 3,0-4,1 ms en los pocos fotogramas que
---              entraban, fasePresent 14,7-15,4 y present 5,1-5,5
---              con cuadro ~20 ms: el solape no era gratis).
+--   restante = tiempo hasta el próximo vencimiento de la
+--              rejilla (desde el retorno del present anterior).
+--              Sin hueco real no hay presupuesto: espera de
+--              present sin probar o último present >8,3 ms
+--              (cola/vblank perdido) = 0 en un periodo.
+--              [resto-153] Régimen de dos periodos (Celeste zoom
+--              lejos PR #153: cuadro 38,9 ms, trabajo ~27,8 ms,
+--              resto/present ~11 ms): la fase al acabar de
+--              dibujar ya pasó el primer vencimiento y la regla
+--              anterior daba ventana cero SIEMPRE, así que la
+--              espera real de present (tiempo muerto de CPU)
+--              no pagaba ni GC ni bombeo y la deuda caía en el
+--              colector automático dentro del trabajo y en el
+--              bombeo en serie tras present. Ahora la rejilla
+--              se extiende al vencimiento siguiente SOLO con
+--              espera probada (EMA >= 4 ms) y restante acotado
+--              a medio periodo: fase 20 ms con restante 13,3
+--              sigue dando cero (el caso del log 20261213_
+--              054940, donde envolver inventaba ventana y el
+--              gasto de 3-4 ms empujaba la fase); fase ~27,8
+--              con restante ~5,5 y EMA ~11 da el techo de
+--              siempre (0,6/1,2 GC, bombeo acotado), que cabe
+--              en la espera sin mover el retorno de present.
+--              En multiperiodo el último present >8,3 ms ya no
+--              bloquea el GC: es la espera probada que se está
+--              gastando, no una cola sorpresa; mandan la EMA,
+--              el restante acotado y la guarda de paso atómico.
 --   techo    = 0,6 ms (1,2 ms con deuda o ventana ancha probada)
 --   budget   = min(techo, (restante - guarda 0,8 ms) * 0,7,
 --                  esperaPresentEMA * 0,6)
@@ -123,18 +139,36 @@ local function ventanaRealMs(opts, esPump)
   local ultimoFin = tonumber(opts.ultimoPresentFin)
   if not ahora or not ultimoFin then return 0 end
   local faseMs = (ahora - ultimoFin) * 1000
-  if faseMs < 0 or faseMs >= periodoMs then return 0 end
-  local restanteMs = periodoMs - faseMs
+  if faseMs < 0 then return 0 end
   local presentEmaMs = tonumber(opts.presentEmaMs)
   if not presentEmaMs or presentEmaMs <= 0 then return 0 end
+  -- [resto-153] Rejilla multiperiodo acotada (ver cabecera):
+  -- periodos enteros ya perdidos, restante al vencimiento
+  -- siguiente. Fuera de un periodo solo hay ventana con espera
+  -- probada y restante <= medio periodo; un tirón de más de
+  -- tres periodos no inventa ventana (la rejilla ya no describe
+  -- nada tras una pausa así).
+  local periodosPerdidos = math.floor(faseMs / periodoMs)
+  if periodosPerdidos > 3 then return 0 end
+  local restanteMs = (periodosPerdidos + 1) * periodoMs - faseMs
+  local multiperiodo = periodosPerdidos >= 1
+  if multiperiodo and (presentEmaMs < ANCHA_PRESENT_MS
+      or restanteMs > periodoMs * 0.5) then
+    return 0
+  end
   local techo
   if esPump then
     techo = math.huge -- lo acota presupuestoPump (techo/turnos)
   else
     -- GC cero tras un present largo (>8,3 ms: vblank perdido o
-    -- cola GPU): el vencimiento siguiente está cerca y gastar
-    -- aquí empuja la fase igual que tras present.
-    if (tonumber(opts.presentUltimoMs) or 0) > 8.3 then return 0 end
+    -- cola GPU) en un periodo: el vencimiento siguiente está
+    -- cerca y gastar aquí empuja la fase igual que tras
+    -- present. En multiperiodo acotado esa espera larga es
+    -- justo el hueco probado que se gasta (ver cabecera).
+    if not multiperiodo
+        and (tonumber(opts.presentUltimoMs) or 0) > 8.3 then
+      return 0
+    end
     -- Guarda por peor paso atómico observado: un paso del
     -- colector no se puede acotar (peor 11,6 ms en el log
     -- 054940). Si no cabe antes del vencimiento con guarda, no
