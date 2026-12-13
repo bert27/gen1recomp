@@ -287,7 +287,10 @@ local function wrapPresent()
     FramePacing.noteRestoPresent(restoInicio, restoClock())
     FrameProfiler.pop("present")
     FrameProfiler.endFrame()
-    if GpuUpload and GpuUpload.hasWork() then
+    -- Si el bombeo ya corrió en solape antes de present, no repetir
+    -- en serie tras present (empujaría la fase siguiente 1:1).
+    if GpuUpload and GpuUpload.hasWork()
+        and not FramePacing.pumpSolapeEsteFrame() then
       if not FrameCap then
         local okCap, cap = pcall(require, "src.core.FrameCap")
         local okHz, hz = pcall(require, "src.core.RefreshRate")
@@ -302,7 +305,8 @@ local function wrapPresent()
       -- holgura que queda para subir es la de siempre menos eso, y
       -- lo que el bombeo gaste en serie tras present entra en la
       -- EMA de trabajo (antes no se contaba en ningún sitio).
-      slack = math.max(0, slack - FramePacing.gcSolapeUltimoMs() / 1000)
+      slack = math.max(0, slack - (FramePacing.gcSolapeUltimoMs()
+        + FramePacing.pumpSolapeUltimoMs()) / 1000)
       local pumpMs = GpuUpload.pumpSlack(slack)
       if pumpMs and pumpMs > 0 then
         FramePacing.noteTrabajoExtra(pumpMs)
@@ -1888,7 +1892,7 @@ do
     FrameProfiler.pop("update")
     return a, b
   end
-  local solapeCap, solapeHz
+  local solapeCap, solapeHz, solapeGpuUpload
   function love.draw(...)
     FrameProfiler.push("draw")
     local restoInicio = restoClock()
@@ -1907,19 +1911,45 @@ do
     local enJuego = Game ~= nil and not (Importer or editorMode
       or Studio or TouchEditor or Prelaunch)
     if enJuego then
+      local flushInicio = restoClock()
       if love.graphics and love.graphics.flushBatch then
         love.graphics.flushBatch()
+      end
+      local flushFin = restoClock()
+      if flushInicio and flushFin then
+        FramePacing.noteRestoFlush((flushFin - flushInicio) * 1000)
       end
       if not solapeCap then
         local okCap, cap = pcall(require, "src.core.FrameCap")
         local okHz, hz = pcall(require, "src.core.RefreshRate")
+        local okGpu, gpu = pcall(require, "src.mods.GpuUpload")
         solapeCap = okCap and cap or false
         solapeHz = okHz and hz or false
+        solapeGpuUpload = okGpu and gpu or false
       end
-      FramePacing.gcSolape({
-        cap = solapeCap and solapeCap.current or 0,
-        hz = solapeHz and solapeHz.hz() or nil,
-      })
+      local capSolape = solapeCap and solapeCap.current or 0
+      local hzSolape = solapeHz and solapeHz.hz() or nil
+      -- Bombeo de subidas GPU en la misma ventana de solape, antes
+      -- del GC (que recalcula el restante): tras present corría en
+      -- serie empujando la fase y en Celeste pesado su holgura era
+      -- ~0 y la cola no avanzaba. Presupuesto acotado por la
+      -- ventana; POKEPORT_PUMP_SOLAPE=0 vuelve al bombeo tras
+      -- present. Un trozo puede pasarse del presupuesto (acotado a
+      -- un trozo adaptativo, como tras present).
+      if solapeGpuUpload and solapeGpuUpload.hasWork() then
+        local pumpMs = FramePacing.presupuestoPumpSolape({
+          cap = capSolape, hz = hzSolape, hayPump = true,
+        })
+        if pumpMs > 0 then
+          local gastadoMs = solapeGpuUpload.pump(pumpMs)
+          if gastadoMs and gastadoMs > 0 then
+            FramePacing.notePumpSolape(gastadoMs)
+          end
+        end
+      else
+        FramePacing.presupuestoPumpSolape({ hayPump = false })
+      end
+      FramePacing.gcSolape({ cap = capSolape, hz = hzSolape })
     end
     return a, b
   end

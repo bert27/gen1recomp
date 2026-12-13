@@ -428,6 +428,17 @@ local function discordPresenceUpdate(dt)
 end
 
 function Game:update(dt)
+  -- Descomposición de updateMotor para [resto] (FramePacing): lógica
+  -- / música / resto del update. Solo se mira el reloj si el log de
+  -- resto está activo; sin FramePacing cargado, coste cero.
+  local pacingTramos = package.loaded["src.core.FramePacing"]
+  local relojTramos = nil
+  if pacingTramos and pacingTramos.restoActivo
+      and pacingTramos.restoActivo() then
+    relojTramos = (love and love.timer and love.timer.getTime)
+      or os.clock
+  end
+  local tUpdateInicio = relojTramos and relojTramos() or nil
   -- Fast-forward scales only the logic clock (see src/core/GameSpeed.lua).
   -- Give the accumulator room for one full frame at the current speed,
   -- or the anti-spiral clamp quietly caps every level above ~15X.
@@ -440,6 +451,7 @@ function Game:update(dt)
   FrameProfiler.push("logic")
   FixedStep:update(dt, speed)
   FrameProfiler.pop("logic")
+  local tTrasLogica = relojTramos and relojTramos() or nil
   -- Audio runs off real time at a fixed 60Hz regardless of game speed or
   -- display refresh, so fades and chip synthesis keep their intended tempo
   -- whether we are at 1X, 10X, or running with vsync disabled.  One-shot
@@ -452,6 +464,7 @@ function Game:update(dt)
     require("src.core.Music").update(Data)
   end
   FrameProfiler.pop("music")
+  local tTrasMusica = relojTramos and relojTramos() or nil
   -- finished background RED++ atlas bakes move into the ready store
   local atlasPrefetch = package.loaded["src.render.AtlasPrefetch"]
   if atlasPrefetch then atlasPrefetch.update() end
@@ -485,6 +498,14 @@ function Game:update(dt)
     FrameProfiler.push("gc")
     collectgarbage("step", 1)
     FrameProfiler.pop("gc")
+  end
+  if relojTramos and tUpdateInicio and tTrasLogica and tTrasMusica then
+    local tFin = relojTramos()
+    local logicaMs = (tTrasLogica - tUpdateInicio) * 1000
+    local musicaMs = (tTrasMusica - tTrasLogica) * 1000
+    local restoMs = math.max(0,
+      (tFin - tUpdateInicio) * 1000 - logicaMs - musicaMs)
+    pacingTramos.noteUpdateTramos(logicaMs, musicaMs, restoMs)
   end
 end
 
