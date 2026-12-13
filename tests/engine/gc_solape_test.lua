@@ -32,11 +32,20 @@ approx(GcSolape.presupuesto({
   presentEmaMs = 5.35, deuda = true,
 }), (1000 / 60 - 14 - 0.8) * 0.7, 1e-6, "deuda: manda el restante")
 
--- Fotograma ligero (menú, fase 6 ms): techo, sin pasarse.
+-- Fotograma ligero (menú, fase 6 ms, present espera 10,5): ventana
+-- ancha, techo dinámico min(4, restante*0,45)=4,0; el envío sigue a
+-- ~6,7 ms del vencimiento. Antes el techo fijo 1,2 desperdiciaba
+-- la espera y la deuda la cobraba el automático en trabajo pesado.
 approx(GcSolape.presupuesto({
   ahora = 100.006, ultimoPresentFin = 100, periodoMs = 1000 / 60,
   presentEmaMs = 10.5,
-}), 1.2, 1e-9, "ligero: techo 1,2 ms")
+}), 4.0, 1e-9, "ligero: ventana ancha hasta 4,0 ms")
+-- Ligero pero present apenas espera: sin ventana ancha probada,
+-- manda la espera real como antes.
+approx(GcSolape.presupuesto({
+  ahora = 100.006, ultimoPresentFin = 100, periodoMs = 1000 / 60,
+  presentEmaMs = 3.0,
+}), 1.2, 1e-9, "ligero sin espera probada: techo 1,2 ms")
 
 -- Fotograma ya tarde (fase 20 ms, perdió el vblank): el vencimiento
 -- que manda es el siguiente (33,3), el GC cabe sin empeorar el
@@ -44,7 +53,7 @@ approx(GcSolape.presupuesto({
 approx(GcSolape.presupuesto({
   ahora = 100.020, ultimoPresentFin = 100, periodoMs = 1000 / 60,
   presentEmaMs = 5.35,
-}), 1.2, 1e-9, "tarde: cabe hasta el siguiente vencimiento")
+}), 5.35 * 0.6, 1e-9, "tarde: ventana ancha acotada por espera present")
 
 -- Pegado al vencimiento (fase 16,2 ms): restante 0,47 < guarda ->
 -- cero. Nunca empujar present tras el vblank a propósito.

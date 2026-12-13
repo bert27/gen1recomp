@@ -108,6 +108,11 @@ local state = {
   presentUltimoMs = nil, -- última espera de present (GC, ver gcStep)
   gcSolapeEsteFrame = false, -- ya hubo GC en solape: gcStep no repite
   ultimoPresentFin = nil, -- retorno del present anterior (rejilla)
+  workDevEmaMs = nil, -- desviación media del trabajo (varianza plan)
+  solapeSinDescontarMs = 0, -- GC+bombeo en solape dentro de noteWork
+  pumpSolapeUltimoMs = 0, -- bombeo GPU en solape del último frame
+  pumpSolapeEsteFrame = false,
+  contadorPump = 0, -- turnos GC/bombeo en ventana estrecha
 }
 
 -- El entorno no cambia dentro del proceso: cada variable se lee una
@@ -173,6 +178,9 @@ local function restoNuevo()
     sumaTrasPresent = 0, nTrasPresent = 0,
     sumaGc = 0, nGc = 0, gcConGasto = 0,
     sumaGcSolape = 0, nGcSolape = 0, sumaPumpTrasPresent = 0, nPump = 0,
+    sumaFlush = 0, sumaPumpSolape = 0, nPumpSolape = 0,
+    sumaUpdateLogica = 0, sumaUpdateMusica = 0, sumaUpdateResto = 0,
+    nUpdateTramos = 0,
     sumaSleepPrevisto = 0, nSleepPrevisto = 0,
     sumaSleepTrasGc = 0, nSleepTrasGc = 0,
     sumaEventosYExceso = 0, nEventosYExceso = 0,
@@ -209,6 +217,9 @@ function FramePacing.reset()
   state.presentEmaMs, state.presentSamples = nil, 0
   state.presentUltimoMs = nil
   state.gcSolapeEsteFrame, state.ultimoPresentFin = false, nil
+  state.workDevEmaMs, state.solapeSinDescontarMs = nil, 0
+  state.pumpSolapeUltimoMs, state.pumpSolapeEsteFrame = 0, false
+  state.contadorPump = 0
   GcSolape.reset()
   resto = restoNuevo()
   restoHabilitado = nil
@@ -222,13 +233,40 @@ function FramePacing.reset()
 end
 
 -- Feed one frame's update+draw duration (present wait excluded).
+-- El tramo medido en love.run incluye el solape tras dibujar (GC +
+-- bombeo GPU dentro de la espera de present): descontarlo, porque
+-- no es trabajo que empuje la fase y si entra en la EMA la holgura
+-- se subestima justo cuando el solape funciona (~1 ms en Celeste).
+-- También se sigue la desviación media: plan() en software apuntaba
+-- con la media y la varianza (sigma ~4 ms en sesión 23:09) empujaba
+-- media serie tras el vencimiento.
 function FramePacing.noteWork(seconds)
   if type(seconds) ~= "number" or seconds <= 0 or seconds > 1 then return end
+  if state.solapeSinDescontarMs > 0 then
+    seconds = math.max(0.0001,
+      seconds - state.solapeSinDescontarMs / 1000)
+    state.solapeSinDescontarMs = 0
+  end
   if state.workEma then
+    local devMs = math.abs(seconds - state.workEma) * 1000
+    if state.workDevEmaMs then
+      state.workDevEmaMs = state.workDevEmaMs
+        + (devMs - state.workDevEmaMs) * 0.1
+    else
+      state.workDevEmaMs = devMs
+    end
     state.workEma = state.workEma + (seconds - state.workEma) * 0.1
   else
     state.workEma = seconds
   end
+end
+
+function FramePacing.workDevEmaMs()
+  return state.workDevEmaMs
+end
+
+function FramePacing.restoActivo()
+  return restoActivo()
 end
 
 function FramePacing.workEma()
@@ -358,6 +396,11 @@ local function maybeLogStats()
     state.missed,
     ("%.1f"):format(state.gcMsTotal), ("%.2f"):format(state.gcMsWorst),
     state.gcCycles, state.sleeps, ("%.1f"):format(state.sleepMsTotal)))
+  -- [basura-0233] Gasto/peor paso del GC en solape, junto al
+  -- resumen [ritmo] (la guarda por peor paso vive en GcSolape).
+  if GcSolape.lineaLog then
+    logLine(GcSolape.lineaLog(state.frames))
+  end
 end
 
 -- [resto-1294] Medias de la ventana actual del resto, para el log y
@@ -390,6 +433,11 @@ local function restoMedias()
     gcMotorMs = media(resto.sumaGc, resto.nGc),
     gcSolapeMs = media(resto.sumaGcSolape, resto.nGcSolape),
     pumpTrasPresentMs = media(resto.sumaPumpTrasPresent, resto.nPump),
+    flushMs = resto.sumaFlush / n,
+    pumpSolapeMs = media(resto.sumaPumpSolape, resto.nPumpSolape),
+    updateLogicaMs = media(resto.sumaUpdateLogica, resto.nUpdateTramos),
+    updateMusicaMs = media(resto.sumaUpdateMusica, resto.nUpdateTramos),
+    updateRestoMs = media(resto.sumaUpdateResto, resto.nUpdateTramos),
     gcConGasto = resto.gcConGasto, nGc = resto.nGc,
     sleepPrevistoMs = media(resto.sumaSleepPrevisto, resto.nSleepPrevisto),
     sleepTrasGcMs = media(resto.sumaSleepTrasGc, resto.nSleepTrasGc),
@@ -410,6 +458,20 @@ local function restoMedias()
   medias.huecoMotorMs = medias.esperaAntesPresentMs + medias.presentMs
     + (medias.trasPresentMs or 0) + (medias.gcMotorMs or 0)
     + (medias.sleepTrasGcMs or 0) + (medias.eventosYExcesoMs or 0)
+  -- Descomposición completa del cuadro: antes el tramo entre fin de
+  -- dibujo y waitBeforePresent (flushBatch + solape GC/bombeo +
+  -- sampleGfx) no se contaba en ningún tramo y la suma no cerraba.
+  -- sinAtribuir = cuadro - tramos; cerca de 0 la descomposición es
+  -- de fiar, lejos hay un tramo sin medir (nombrarlo, no esconderlo).
+  local tramosMs = medias.updateMotorMs + medias.huecoUpdateDibujoMs
+    + medias.dibujoMotorMs + medias.flushMs
+    + (medias.gcSolapeMs or 0) + (medias.pumpSolapeMs or 0)
+    + medias.esperaAntesPresentMs + medias.presentMs
+    + (medias.trasPresentMs or 0) + (medias.gcMotorMs or 0)
+    + (medias.sleepTrasGcMs or 0) + (medias.eventosYExcesoMs or 0)
+  medias.tramosMs = tramosMs
+  medias.sinAtribuirMs = medias.cuadroMs
+    and (medias.cuadroMs - tramosMs) or nil
   return medias
 end
 
@@ -463,11 +525,13 @@ local function restoLinea()
     .. "dibujoMotor=%s esperaAntesPresent=%s present=%s (max %s, "
     .. ">4ms %d, >8.3ms %d, >16.7ms %d) fasePresent=%s "
     .. "intervaloPresent=%s trasPresent=%s gcMotor=%s (%d/%df con gasto) "
-    .. "gcSolape=%s pumpTrasPresent=%s "
+    .. "gcSolape=%s pumpSolape=%s flush=%s pumpTrasPresent=%s "
     .. "sleepPrevisto=%s sleepTrasGc=%s eventosYExceso=%s "
     .. "sleepYEventos=%s excesoTrasSleep=%s "
     .. "huecoMotorAprox=%sms (esperaAntesPresent+present+trasPresent"
-    .. "+gcMotor+sleepTrasGc+eventosYExceso) origenCap=%s "
+    .. "+gcMotor+sleepTrasGc+eventosYExceso) "
+    .. "updateTramos(logica=%s musica=%s restoUpdate=%s) "
+    .. "tramos=%s sinAtribuir=%s origenCap=%s "
     .. "vblanksPerdidos llegandoATiempo=%d llegandoTarde=%d "
     .. "descartados=%d | lectura: %s"):format(
     m.frames, tostring(m.modo), tostring(m.cap),
@@ -479,10 +543,13 @@ local function restoLinea()
     m.present4, m.present83, m.present167,
     f(m.fasePresentMs), f(m.intervaloPresentMs), f(m.trasPresentMs),
     f(m.gcMotorMs), m.gcConGasto, m.nGc,
-    f(m.gcSolapeMs), f(m.pumpTrasPresentMs),
+    f(m.gcSolapeMs), f(m.pumpSolapeMs), f(m.flushMs),
+    f(m.pumpTrasPresentMs),
     f(m.sleepPrevistoMs), f(m.sleepTrasGcMs), f(m.eventosYExcesoMs),
     f(m.sleepYEventosMs), f(m.excesoTrasSleepMs),
-    f(m.huecoMotorMs), tostring(m.capOrigen or "sin-dato"),
+    f(m.huecoMotorMs), f(m.updateLogicaMs), f(m.updateMusicaMs),
+    f(m.updateRestoMs), f(m.tramosMs), f(m.sinAtribuirMs),
+    tostring(m.capOrigen or "sin-dato"),
     m.perdidosATiempo, m.perdidosTarde, m.descartados, lectura)
 end
 
@@ -503,6 +570,10 @@ function FramePacing.noteRestoUpdate(inicio, fin, activo)
     return
   end
   resto.activo = true
+  -- Fotograma nuevo: el bombeo en solape del anterior ya no manda
+  -- sobre el bombeo tras present de este.
+  state.pumpSolapeEsteFrame = false
+  state.pumpSolapeUltimoMs = 0
   if resto.ultimoUpdateInicio then
     local cuadro = restoSuma("sumaCuadro", resto.ultimoUpdateInicio, inicio)
     if cuadro then
@@ -545,6 +616,30 @@ function FramePacing.noteRestoDraw(inicio, fin)
     restoSuma("sumaHuecoUpdateDibujo", resto.updateFin, inicio)
   end
   restoSuma("sumaDibujo", inicio, fin)
+end
+
+-- Tramo tras dibujar: flushBatch (puede bloquear si la cola GPU va
+-- llena: antes invisible) medido en main.lua; el solape GC/bombeo
+-- se suma en gcSolape/notePumpSolape.
+function FramePacing.noteRestoFlush(ms)
+  if not restoActivo() or not resto.activo then return end
+  if type(ms) == "number" and ms >= 0 and ms <= 250 then
+    resto.sumaFlush = resto.sumaFlush + ms
+  end
+end
+
+-- Descomposición de updateMotor desde Game:update: lógica (pasos
+-- fijos, incluye stack/mods), música y resto (DeferredWrite, audio,
+-- tilt/pipelines, sync, discord). Sin esto updateMotor era una caja
+-- negra de 1,77 ms y no se sabía qué parte era del motor.
+function FramePacing.noteUpdateTramos(logicaMs, musicaMs, restoMs)
+  if not restoActivo() or not resto.activo then return end
+  local function ok(v) return type(v) == "number" and v >= 0 and v <= 250 end
+  if not (ok(logicaMs) and ok(musicaMs) and ok(restoMs)) then return end
+  resto.sumaUpdateLogica = resto.sumaUpdateLogica + logicaMs
+  resto.sumaUpdateMusica = resto.sumaUpdateMusica + musicaMs
+  resto.sumaUpdateResto = resto.sumaUpdateResto + restoMs
+  resto.nUpdateTramos = resto.nUpdateTramos + 1
 end
 
 function FramePacing.noteRestoWaitBeforePresent(inicio, fin)
@@ -780,11 +875,31 @@ function FramePacing.plan(opts)
   -- la varianza; con trabajo ligero el sleep mantiene el cap.
   local target
   local panelPeriod = hz and hz > 0 and (1 / hz) or nil
-  if opts.vsyncOn and opts.gated == true and panelPeriod
+  -- Freno probado por la espera real de present aunque la sonda diga
+  -- gated=false: con cap por debajo del panel (30 en 60 Hz) el sleep
+  -- clásico apuntaba a acabar 0,5 ms antes del vencimiento con la
+  -- media del trabajo y la varianza empujaba tras el vblank debido
+  -- (+16,7 ms) en media serie. Si present espera de verdad, alinear
+  -- a la rejilla como con gated=true: acabar tras el vblank anterior
+  -- al debido y que present absorba la varianza. El cap se respeta
+  -- igual (present no voltea antes del vencimiento debido).
+  local frenoProbado = opts.gated == true
+    or (state.presentSamples >= PRESENT_MUESTRAS_MIN
+      and state.presentEmaMs ~= nil
+      and state.presentEmaMs >= PRESENT_ESPERA_MIN_MS)
+  -- Margen por varianza solo con freno probado: empezar antes hace
+  -- que present espere más, no que el cuadro crezca; sin freno
+  -- (vsync sin efecto) empezar antes subiría la tasa sobre el cap.
+  local workPlan = work
+  if frenoProbado and state.workDevEmaMs then
+    workPlan = work + math.min(0.002, state.workDevEmaMs / 1000)
+    if workPlan > budget then workPlan = budget end
+  end
+  if opts.vsyncOn and frenoProbado and panelPeriod
       and budget > panelPeriod * 1.05 then
-    target = presentEnd + budget - panelPeriod - work
+    target = presentEnd + budget - panelPeriod - workPlan
   else
-    target = presentEnd + budget - work - GUARD
+    target = presentEnd + budget - workPlan - GUARD
   end
   local sleep = target - now
   if sleep < 0 then sleep = 0 end
@@ -858,9 +973,17 @@ function FramePacing.gcStep(slackSeconds, opts)
   -- present() volvería a empujar la fase siguiente, que es justo lo
   -- que el solape evita. La deuda se sigue pagando en solape.
   if state.gcSolapeEsteFrame then
+    -- Excepción ventana de sleep ancha (cap bajo / escena ligera):
+    -- una holgura >= 8 ms aquí es sleep software por delante (la
+    -- hora de despertar no se mueve) o panel muy ligero; no usarla
+    -- desperdiciaba el único slack real de esos regímenes. El
+    -- presupuesto sigue acotado por la fracción de holgura de abajo.
+    if (tonumber(slackSeconds) or 0) < 0.008 then
+      state.gcSolapeEsteFrame = false
+      restoNoteGc(0, (opts.clock or os.clock)())
+      return 0, false
+    end
     state.gcSolapeEsteFrame = false
-    restoNoteGc(0, (opts.clock or os.clock)())
-    return 0, false
   end
   local gc = opts.gc or collectgarbage
   if type(gc) ~= "function" then return 0, false end
@@ -1001,12 +1124,82 @@ function FramePacing.gcSolape(opts)
       resto.sumaGcSolape = resto.sumaGcSolape + gastadoMs
       resto.nGcSolape = resto.nGcSolape + 1
     end
+    state.solapeSinDescontarMs = state.solapeSinDescontarMs + gastadoMs
   end
   return gastadoMs
 end
 
 function FramePacing.gcSolapeUltimoMs()
   return GcSolape.ultimoMs()
+end
+
+-- Bombeo GPU en la ventana de solape (ver GcSolape.presupuestoPump):
+-- main.lua pregunta el presupuesto tras dibujar/flush, bombea, anota
+-- el gasto y después llama a gcSolape, que recalcula el restante.
+-- Turnos en ventana estrecha: con deuda de montón el bombeo entra
+-- 1 de cada 3 fotogramas, sin deuda 1 de cada 2; con ventana ancha
+-- entra siempre. POKEPORT_PUMP_SOLAPE=0 = bombeo tras present de
+-- siempre (fallback de bisect).
+function FramePacing.presupuestoPumpSolape(opts)
+  opts = opts or {}
+  state.pumpSolapeEsteFrame = false
+  state.pumpSolapeUltimoMs = 0
+  if not FramePacing.enabled() then return 0 end
+  if envFlag("POKEPORT_PUMP_SOLAPE") == "0" then return 0 end
+  if envFlag("POKEPORT_GC_SOLAPE") == "0" then return 0 end
+  if not opts.hayPump then return 0 end
+  local clock = opts.clock
+  if not clock then
+    if love and love.timer and love.timer.getTime then
+      clock = love.timer.getTime
+    else
+      clock = os.clock
+    end
+  end
+  local cap = tonumber(opts.cap) or 0
+  local hz = tonumber(opts.hz)
+  local periodoMs = 1000 / 60
+  if cap > 0 then
+    periodoMs = 1000 / cap
+  elseif hz and hz > 0 then
+    periodoMs = 1000 / hz
+  end
+  local deuda = false
+  local gc = opts.gc or collectgarbage
+  if type(gc) == "function" and state.heapAtCycleEndKB then
+    local ok, count = pcall(gc, "count")
+    if ok and type(count) == "number" then
+      deuda = (count - state.heapAtCycleEndKB) / 1024 >= GC_DEBT_MB
+    end
+  end
+  state.contadorPump = state.contadorPump + 1
+  local turno = deuda and (state.contadorPump % 3 == 0)
+    or (state.contadorPump % 2 == 0)
+  return GcSolape.presupuestoPump({
+    ahora = clock(), ultimoPresentFin = state.ultimoPresentFin,
+    periodoMs = periodoMs, presentEmaMs = state.presentEmaMs,
+    deuda = deuda, hayPump = true, turnoPump = turno,
+    forzadoMs = tonumber(envFlag("POKEPORT_GC_BUDGET_MS")),
+  })
+end
+
+function FramePacing.notePumpSolape(ms)
+  if type(ms) ~= "number" or ms <= 0 or ms > 250 then return end
+  state.pumpSolapeUltimoMs = ms
+  state.pumpSolapeEsteFrame = true
+  state.solapeSinDescontarMs = state.solapeSinDescontarMs + ms
+  if restoActivo() and resto.activo then
+    resto.sumaPumpSolape = resto.sumaPumpSolape + ms
+    resto.nPumpSolape = resto.nPumpSolape + 1
+  end
+end
+
+function FramePacing.pumpSolapeEsteFrame()
+  return state.pumpSolapeEsteFrame
+end
+
+function FramePacing.pumpSolapeUltimoMs()
+  return state.pumpSolapeUltimoMs
 end
 
 -- Trabajo en serie tras present() que noteWork no ve (bombeo de
@@ -1037,6 +1230,7 @@ function FramePacing.stats()
     missed = state.missed,
     presentEmaMs = state.presentEmaMs,
     presentSamples = state.presentSamples,
+    workDevEmaMs = state.workDevEmaMs,
     gcSolape = GcSolape.stats(),
     resto = restoMedias(),
     restoLinea = restoLinea(),
