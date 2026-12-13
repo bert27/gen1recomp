@@ -139,4 +139,38 @@ eq(FramePacing.gcSolape({
   gc = gcFalso,
 }), 0, "present >8,3 ms: GC en solape cero")
 
+-- [reparacion-142] Atribución alineada fork+mod: id de
+-- ventana/fotograma compartidos, tardíos clasificados,
+-- peor fotograma >33,4 con desglose y coste de telemetría.
+FramePacing.reset()
+FramePacing.setContextoResto(function()
+  return "overworld map=CELESTE" end)
+local t4 = 2000
+for i = 1, 3 do
+  local paso = (i == 2) and 0.050 or PERIODO / 1000
+  FramePacing.noteRestoUpdate(t4, t4 + 0.005, true)
+  FramePacing.noteRestoDraw(t4 + 0.005, t4 + 0.029)
+  FramePacing.notePumpSolape(0, false)
+  FramePacing.noteRestoPresent(t4 + paso - 0.001, t4 + paso)
+  t4 = t4 + paso
+end
+local idV, framesV, fotogramaV = FramePacing.ventanaActual()
+eq(idV, 1, "ventanaActual: id compartido con el mod")
+eq(framesV, 3, "ventanaActual: fotogramas de ventana")
+eq(fotogramaV, 3, "ventanaActual: fotograma total")
+local medias = FramePacing.mediasResto()
+check(medias ~= nil and medias.peorMs > 33.4,
+  "peor fotograma >33,4 registrado")
+eq(medias.peorFotograma, 2, "peor fotograma nombrado")
+aprox(medias.peorDibujoMs, 24, "peor: dibujo del fotograma")
+local lineaAtr = FramePacing.stats().restoLinea
+check(lineaAtr:find("fotograma=3", 1, true) ~= nil,
+  "línea resto con fotograma total")
+check(lineaAtr:find("trabajo=", 1, true) ~= nil
+  and lineaAtr:find("tardios%(aTiempo=") ~= nil
+  and lineaAtr:find("peorFotograma%(fotograma=2") ~= nil,
+  "trabajo, tardíos clasificados y peor en la línea")
+check(medias.sinAtribuirMs ~= nil,
+  "sinAtribuir presente para cerrar la atribución")
+
 T.finish("resto_ventana_test")
