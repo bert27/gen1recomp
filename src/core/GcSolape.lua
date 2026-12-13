@@ -19,17 +19,26 @@
 -- GPU, 5,35 ms de media en el log). Ese tiempo de espera es tiempo
 -- muerto de CPU: gastarlo en GC no retrasa el retorno de present()
 -- mientras el presupuesto quepa en lo que falta hasta el
--- vencimiento con guarda. Si el fotograma ya llegó tarde (fase >
--- periodo), el vencimiento que manda es el siguiente: el cuadro ya
--- es de dos periodos y el GC cabe igual sin empeorarlo.
+-- del vencimiento con guarda. Si el fotograma ya llegó tarde (fase
+-- >= periodo) no hay hueco real que gastar: presupuesto cero y la
+-- deuda espera a un fotograma temprano, a menús o al GC tras
+-- present con holgura real.
 --
 -- Presupuesto (función pura, probada en gc_solape_test.lua):
---   restante = tiempo hasta el próximo vencimiento (rejilla desde
---              el retorno del present anterior; si ya pasó, el
---              siguiente, nunca negativo)
---   techo    = 1,2 ms (2,0 ms con deuda de montón)
+--   restante = tiempo hasta el vencimiento de ESTE fotograma
+--              (rejilla desde el retorno del present anterior).
+--              Sin hueco real no hay presupuesto: fase ya pasada
+--              del vencimiento, espera de present sin probar o
+--              último present >8,3 ms (cola/vblank perdido) = 0.
+--              Antes la fase tardía envolvía al vencimiento
+--              siguiente e inventaba ventana en fotogramas ya de
+--              dos periodos (log 20261213_054940: gcSolape con
+--              gasto 3,0-4,1 ms en los pocos fotogramas que
+--              entraban, fasePresent 14,7-15,4 y present 5,1-5,5
+--              con cuadro ~20 ms: el solape no era gratis).
+--   techo    = 0,6 ms (1,2 ms con deuda o ventana ancha probada)
 --   budget   = min(techo, (restante - guarda 0,8 ms) * 0,7,
---                  max(esperaPresentEMA * 0,6, 0,6 ms))
+--                  esperaPresentEMA * 0,6)
 --   si budget < 0,15 ms -> 0 (un paso atómico suelto no merece el
 --   riesgo de empujar present tras el vblank)
 -- La guarda + el factor 0,7 absorben que present() vuelva algo
@@ -48,18 +57,20 @@
 -- Celeste pesado su holgura era ~0: la cola ni avanzaba). Orden en
 -- main.lua: flush, bombeo con presupuestoPump(), y el GC después
 -- recalculando el restante con el reloj ya avanzado, así el total
--- sigue acotado por la ventana sin repartos a ciegas. Y el techo
--- deja de ser fijo: con fase temprana y present esperando de
--- verdad (restante >= 4,5 ms y EMA >= 4 ms) la ventana ancha
--- permite hasta 4 ms de GC sin acercarse al vencimiento (envío a
--- >= ~2,8 ms del vblank); en el régimen pesado de Celeste
--- (restante ~2,2 ms) manda el restante como antes y nada cambia.
+-- sigue acotado por la ventana sin repartos a ciegas. Techos
+-- 2026-12-13 (log 054940, dev bea2cbb1): GC 0,6 ms normal y 1,2 ms
+-- con deuda o ventana ancha probada (restante >= 4,5 ms y EMA de
+-- present >= 4 ms); la ventana ancha de 4 ms y el techo de deuda
+-- de 2 ms gastaban 3-4 ms en los fotogramas que entraban tras la
+-- guarda por peor paso atómico (11,6 ms) y empujaban la fase. El
+-- bombeo NO hereda las guardas propias del GC (peor paso atómico,
+-- present >8,3): comparte solo el hueco real (restante/espera).
 -- POKEPORT_PUMP_SOLAPE=0 devuelve el bombeo tras present.
 
 local GcSolape = {}
 
-local TECHO_MS = 1.2
-local TECHO_DEUDA_MS = 2.0
+local TECHO_MS = 0.6
+local TECHO_DEUDA_MS = 1.2
 local GUARDA_MS = 0.8
 local FRACCION_RESTANTE = 0.7
 local FRACCION_PRESENT = 0.6
@@ -68,7 +79,7 @@ local TROZO_KB = 2 -- paso del colector; se mira el reloj entre pasos
 -- Ventana ancha: solo con restante y espera de present probados.
 local ANCHA_RESTANTE_MS = 4.5
 local ANCHA_PRESENT_MS = 4.0
-local TECHO_ANCHO_MS = 4.0
+local TECHO_ANCHO_MS = 1.2
 local PUMP_TECHO_MS = 2.0 -- bombeo GPU por fotograma en solape
 local PUMP_MINIMO_MS = 0.8 -- por debajo un trozo no merece el riesgo
 
@@ -96,67 +107,76 @@ function GcSolape.stats()
   }
 end
 
--- Presupuesto en ms. opts: ahora, ultimoPresentFin (segundos),
--- periodoMs, presentEmaMs (nil si aún no hay muestras), deuda
--- (bool), forzadoMs (nil o número). Pura: sin reloj ni GC.
-function GcSolape.presupuesto(opts)
-  opts = opts or {}
-  local forzado = tonumber(opts.forzadoMs)
-  if forzado then return math.max(0, forzado) end
+-- Ventana real compartida GC/bombeo en ms. opts: ahora,
+-- ultimoPresentFin (segundos), periodoMs, presentEmaMs (nil si aún
+-- no hay muestras), deuda (bool), presentUltimoMs, pasoPeorMs.
+-- esPump: el bombeo no hereda las guardas del GC (peor paso
+-- atómico ni present>8,3) ni su techo; comparte el hueco real.
+-- Sin hueco real devuelve 0: sin rejilla, fase >= periodo (tarde:
+-- no se envuelve al vencimiento siguiente), restante bajo la
+-- guarda o espera de present sin probar (EMA ausente o ~0: el
+-- suelo max(EMA*0,6, 0,6) anterior inventaba 0,6 ms).
+local function ventanaRealMs(opts, esPump)
   local periodoMs = tonumber(opts.periodoMs)
   if not periodoMs or periodoMs <= 0 then periodoMs = 1000 / 60 end
   local ahora = tonumber(opts.ahora)
   local ultimoFin = tonumber(opts.ultimoPresentFin)
   if not ahora or not ultimoFin then return 0 end
   local faseMs = (ahora - ultimoFin) * 1000
-  if faseMs < 0 or faseMs > 250 then return 0 end -- pausa/carga
-  -- Tiempo hasta el próximo vencimiento de la rejilla. Si la fase ya
-  -- pasó uno (o varios), manda el siguiente: ese fotograma ya paga
-  -- dos periodos y el GC no lo empeora si acaba antes del próximo.
-  local restanteMs = periodoMs - (faseMs % periodoMs)
-  local techo = opts.deuda and TECHO_DEUDA_MS or TECHO_MS
-  -- [basura-0233] Guarda por peor paso atómico observado: un paso
-  -- del colector no se puede acotar (fase atómica; peor 5,14 ms en
-  -- el log 015658). Si el peor paso conocido no cabe antes del
-  -- vencimiento con guarda, no se empieza: la deuda espera a un
-  -- fotograma con más restante o a menús, nunca empuja present
-  -- tras el vblank ni congela el cuadro en curso. Manda sobre la
-  -- ventana ancha de present: sin hueco para el peor paso, cero.
-  local pasoPeor = tonumber(opts.pasoPeorMs) or 0
-  if pasoPeor > 0 and restanteMs < pasoPeor + GUARDA_MS then
-    return 0
-  end
-  local presentEmaPrevia = tonumber(opts.presentEmaMs)
-  if restanteMs >= ANCHA_RESTANTE_MS and presentEmaPrevia
-      and presentEmaPrevia >= ANCHA_PRESENT_MS then
-    -- Fase temprana + present esperando: gastar más aquí es gratis
-    -- (el envío sigue lejos del vencimiento) y paga deuda que si no
-    -- cobra el colector automático dentro del trabajo pesado.
-    techo = math.min(TECHO_ANCHO_MS,
-      math.max(techo, restanteMs * 0.45))
-  end
-  local porRestante = (restanteMs - GUARDA_MS) * FRACCION_RESTANTE
+  if faseMs < 0 or faseMs >= periodoMs then return 0 end
+  local restanteMs = periodoMs - faseMs
   local presentEmaMs = tonumber(opts.presentEmaMs)
-  local porPresent = presentEmaMs
-    and math.max(presentEmaMs * FRACCION_PRESENT, 0.6) or techo
-  local budget = math.min(techo, porRestante, porPresent)
+  if not presentEmaMs or presentEmaMs <= 0 then return 0 end
+  local techo
+  if esPump then
+    techo = math.huge -- lo acota presupuestoPump (techo/turnos)
+  else
+    -- GC cero tras un present largo (>8,3 ms: vblank perdido o
+    -- cola GPU): el vencimiento siguiente está cerca y gastar
+    -- aquí empuja la fase igual que tras present.
+    if (tonumber(opts.presentUltimoMs) or 0) > 8.3 then return 0 end
+    -- Guarda por peor paso atómico observado: un paso del
+    -- colector no se puede acotar (peor 11,6 ms en el log
+    -- 054940). Si no cabe antes del vencimiento con guarda, no
+    -- se empieza; la deuda espera a más restante o a menús.
+    local pasoPeor = tonumber(opts.pasoPeorMs) or 0
+    if pasoPeor > 0 and restanteMs < pasoPeor + GUARDA_MS then
+      return 0
+    end
+    techo = TECHO_MS
+    if opts.deuda or (restanteMs >= ANCHA_RESTANTE_MS
+        and presentEmaMs >= ANCHA_PRESENT_MS) then
+      techo = math.max(TECHO_DEUDA_MS, TECHO_ANCHO_MS)
+    end
+  end
+  local budget = math.min(techo,
+    (restanteMs - GUARDA_MS) * FRACCION_RESTANTE,
+    presentEmaMs * FRACCION_PRESENT)
   if budget < MINIMO_MS then return 0 end
   return budget
+end
+
+-- Presupuesto GC en ms. Pura: sin reloj ni GC. forzadoMs (bisect
+-- POKEPORT_GC_BUDGET_MS) manda sobre todo, como siempre.
+function GcSolape.presupuesto(opts)
+  opts = opts or {}
+  local forzado = tonumber(opts.forzadoMs)
+  if forzado then return math.max(0, forzado) end
+  return ventanaRealMs(opts, false)
 end
 
 -- Presupuesto del bombeo GPU en la misma ventana, ANTES del GC
 -- (que recalcula el restante después). opts: los de presupuesto()
 -- más hayPump (cola con trabajo) y turnoPump (este fotograma le
--- toca al bombeo cuando la ventana es estrecha: en Celeste pesado
--- la ventana es ~1 ms y GC y bombeo se la turnan en vez de que el
--- bombeo no avance nunca o el GC no pague deuda nunca). Con
--- ventana >= 1,33 ms el bombeo entra siempre con el 60 % y el GC
--- se queda el resto recalculado. Devuelve ms (0 = no bombear).
+-- toca al bombeo cuando la ventana es estrecha: GC y bombeo se la
+-- turnan en vez de que el bombeo no avance nunca). Con ventana
+-- >= 1,33 ms el bombeo entra siempre con el 60 % y el GC se queda
+-- el resto recalculado. Devuelve ms (0 = no bombear).
 function GcSolape.presupuestoPump(opts)
   opts = opts or {}
   if not opts.hayPump then return 0 end
   if tonumber(opts.forzadoMs) then return 0 end -- bisect GC manda
-  local ventanaMs = GcSolape.presupuesto(opts)
+  local ventanaMs = ventanaRealMs(opts, true)
   if ventanaMs < PUMP_MINIMO_MS then return 0 end
   if ventanaMs >= PUMP_MINIMO_MS / 0.6 then
     return math.min(PUMP_TECHO_MS, ventanaMs * 0.6)
