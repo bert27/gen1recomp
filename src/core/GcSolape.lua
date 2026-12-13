@@ -40,6 +40,21 @@
 -- y en tests. POKEPORT_GC_SOLAPE=0 lo apaga (vuelve el GC tras
 -- present de siempre); POKEPORT_GC_BUDGET_MS sigue forzando
 -- presupuesto explícito para bisect en campo, también aquí.
+--
+-- Ventana compartida (frente present/slack, bases mod 295c5e10 /
+-- fork 1446d3f2): la misma espera de present paga también el bombeo
+-- de subidas GPU (GpuUpload), que antes corría EN SERIE tras
+-- present empujando la fase siguiente 1:1 en modo panel (y en
+-- Celeste pesado su holgura era ~0: la cola ni avanzaba). Orden en
+-- main.lua: flush, bombeo con presupuestoPump(), y el GC después
+-- recalculando el restante con el reloj ya avanzado, así el total
+-- sigue acotado por la ventana sin repartos a ciegas. Y el techo
+-- deja de ser fijo: con fase temprana y present esperando de
+-- verdad (restante >= 4,5 ms y EMA >= 4 ms) la ventana ancha
+-- permite hasta 4 ms de GC sin acercarse al vencimiento (envío a
+-- >= ~2,8 ms del vblank); en el régimen pesado de Celeste
+-- (restante ~2,2 ms) manda el restante como antes y nada cambia.
+-- POKEPORT_PUMP_SOLAPE=0 devuelve el bombeo tras present.
 
 local GcSolape = {}
 
@@ -50,6 +65,12 @@ local FRACCION_RESTANTE = 0.7
 local FRACCION_PRESENT = 0.6
 local MINIMO_MS = 0.15
 local TROZO_KB = 2 -- paso del colector; se mira el reloj entre pasos
+-- Ventana ancha: solo con restante y espera de present probados.
+local ANCHA_RESTANTE_MS = 4.5
+local ANCHA_PRESENT_MS = 4.0
+local TECHO_ANCHO_MS = 4.0
+local PUMP_TECHO_MS = 2.0 -- bombeo GPU por fotograma en solape
+local PUMP_MINIMO_MS = 0.8 -- por debajo un trozo no merece el riesgo
 
 local estado = {
   frames = 0,      -- fotogramas con gasto en solape
@@ -94,6 +115,26 @@ function GcSolape.presupuesto(opts)
   -- dos periodos y el GC no lo empeora si acaba antes del próximo.
   local restanteMs = periodoMs - (faseMs % periodoMs)
   local techo = opts.deuda and TECHO_DEUDA_MS or TECHO_MS
+  -- [basura-0233] Guarda por peor paso atómico observado: un paso
+  -- del colector no se puede acotar (fase atómica; peor 5,14 ms en
+  -- el log 015658). Si el peor paso conocido no cabe antes del
+  -- vencimiento con guarda, no se empieza: la deuda espera a un
+  -- fotograma con más restante o a menús, nunca empuja present
+  -- tras el vblank ni congela el cuadro en curso. Manda sobre la
+  -- ventana ancha de present: sin hueco para el peor paso, cero.
+  local pasoPeor = tonumber(opts.pasoPeorMs) or 0
+  if pasoPeor > 0 and restanteMs < pasoPeor + GUARDA_MS then
+    return 0
+  end
+  local presentEmaPrevia = tonumber(opts.presentEmaMs)
+  if restanteMs >= ANCHA_RESTANTE_MS and presentEmaPrevia
+      and presentEmaPrevia >= ANCHA_PRESENT_MS then
+    -- Fase temprana + present esperando: gastar más aquí es gratis
+    -- (el envío sigue lejos del vencimiento) y paga deuda que si no
+    -- cobra el colector automático dentro del trabajo pesado.
+    techo = math.min(TECHO_ANCHO_MS,
+      math.max(techo, restanteMs * 0.45))
+  end
   local porRestante = (restanteMs - GUARDA_MS) * FRACCION_RESTANTE
   local presentEmaMs = tonumber(opts.presentEmaMs)
   local porPresent = presentEmaMs
@@ -101,6 +142,29 @@ function GcSolape.presupuesto(opts)
   local budget = math.min(techo, porRestante, porPresent)
   if budget < MINIMO_MS then return 0 end
   return budget
+end
+
+-- Presupuesto del bombeo GPU en la misma ventana, ANTES del GC
+-- (que recalcula el restante después). opts: los de presupuesto()
+-- más hayPump (cola con trabajo) y turnoPump (este fotograma le
+-- toca al bombeo cuando la ventana es estrecha: en Celeste pesado
+-- la ventana es ~1 ms y GC y bombeo se la turnan en vez de que el
+-- bombeo no avance nunca o el GC no pague deuda nunca). Con
+-- ventana >= 1,33 ms el bombeo entra siempre con el 60 % y el GC
+-- se queda el resto recalculado. Devuelve ms (0 = no bombear).
+function GcSolape.presupuestoPump(opts)
+  opts = opts or {}
+  if not opts.hayPump then return 0 end
+  if tonumber(opts.forzadoMs) then return 0 end -- bisect GC manda
+  local ventanaMs = GcSolape.presupuesto(opts)
+  if ventanaMs < PUMP_MINIMO_MS then return 0 end
+  if ventanaMs >= PUMP_MINIMO_MS / 0.6 then
+    return math.min(PUMP_TECHO_MS, ventanaMs * 0.6)
+  end
+  if opts.turnoPump then
+    return math.min(PUMP_TECHO_MS, ventanaMs * 0.8)
+  end
+  return 0
 end
 
 -- Ejecuta el GC acotado en solape. opts: los de presupuesto() más
@@ -120,14 +184,18 @@ function GcSolape.ejecutar(opts)
       clock = os.clock
     end
   end
+  if opts.pasoPeorMs == nil then
+    opts.pasoPeorMs = estado.pasoPeorMs
+  end
   local budgetMs = GcSolape.presupuesto(opts)
   if budgetMs <= 0 then return 0, false end
   local inicio = clock()
   local limite = inicio + budgetMs / 1000
   local terminado = false
+  local trozo = (estado.pasoPeorMs > 1) and 1 or TROZO_KB
   while true do
     local pasoInicio = clock()
-    local ok, fin = pcall(gc, "step", TROZO_KB)
+    local ok, fin = pcall(gc, "step", trozo)
     local pasoMs = (clock() - pasoInicio) * 1000
     if pasoMs > estado.pasoPeorMs then estado.pasoPeorMs = pasoMs end
     if not ok then break end
@@ -144,6 +212,16 @@ function GcSolape.ejecutar(opts)
   estado.ultimoMs = gastadoMs
   if gastadoMs > estado.msPeor then estado.msPeor = gastadoMs end
   return gastadoMs, terminado
+end
+
+--- Línea de log en español (ritmo.log): gasto medio y peor paso.
+function GcSolape.lineaLog(fotogramas)
+  local f = math.max(1, tonumber(fotogramas) or 1)
+  return string.format(
+    "[gc-solape] gasto=%.3f ms/f fotogramasConGasto=%d"
+    .. " peorFotograma=%.2f ms peorPaso=%.2f ms ciclos=%d",
+    estado.msTotal / f, estado.frames, estado.msPeor,
+    estado.pasoPeorMs, estado.ciclos)
 end
 
 return GcSolape
