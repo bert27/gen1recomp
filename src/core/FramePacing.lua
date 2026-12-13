@@ -207,8 +207,23 @@ local function restoNuevo()
     sumaExcesoTrasSleep = 0, nExceso = 0,
     perdidosATiempo = 0, perdidosTarde = 0,
     descartados = 0,
+    -- [reparacion-142] Peor fotograma de la ventana y
+    -- escalares del fotograma en curso (sin asignar tablas
+    -- por fotograma; se copian solo si supera 33,4 ms).
+    fUpdate = 0, fDibujo = 0, fGcSolape = 0, fPump = 0,
+    fGc = 0, peorMs = 0, peorUpdate = 0, peorDibujo = 0,
+    peorPresent = 0, peorFase = 0, peorGc = 0, peorPump = 0,
+    peorFotograma = 0,
   }
 end
+local fotogramaTotal = 0 -- presentados en la sesión
+local function reloj()
+  if love and love.timer and love.timer.getTime then
+    return love.timer.getTime()
+  end
+  return os.clock()
+end
+local telemetriaMsUltima = nil -- coste de la ventana previa
 local resto = restoNuevo()
 
 -- Suma un tramo en ms si es plausible; un tramo negativo o de más de
@@ -241,6 +256,8 @@ function FramePacing.reset()
   state.contadorPump = 0
   GcSolape.reset()
   ventanaSeq = 0
+  fotogramaTotal = 0
+  telemetriaMsUltima = nil
   contextoRestoFn = nil
   resto = restoNuevo()
   restoHabilitado = nil
@@ -484,6 +501,15 @@ local function restoMedias()
     perdidosATiempo = resto.perdidosATiempo,
     perdidosTarde = resto.perdidosTarde,
     descartados = resto.descartados,
+    gcPeorMs = state.gcMsWorst,
+    fotogramaTotal = fotogramaTotal,
+    costeTelemetriaMs = telemetriaMsUltima,
+    peorMs = resto.peorMs, peorUpdateMs = resto.peorUpdate,
+    peorDibujoMs = resto.peorDibujo,
+    peorPresentMs = resto.peorPresent,
+    peorFaseMs = resto.peorFase, peorGcMs = resto.peorGc,
+    peorPumpMs = resto.peorPump,
+    peorFotograma = resto.peorFotograma,
   }
   -- [cap-1718] Hueco motor interior aproximado: lo que el mod ve como
   -- un solo hueco (12,51 ms en la sesión 17:18) partido en espera
@@ -582,7 +608,10 @@ local function restoLinea()
     .. "updateTramos(logica=%s musica=%s restoUpdate=%s) "
     .. "tramos=%s sinAtribuir=%s origenCap=%s "
     .. "vblanksPerdidos llegandoATiempo=%d llegandoTarde=%d "
-    .. "descartados=%d | lectura: %s"):format(
+    .. "descartados=%d fotograma=%d trabajo=%.2f "
+    .. "gcPeor=%s tardios(aTiempo=%d tarde=%d "
+    .. "aTiempoPerdido=%d) costeTelemetria=%s "
+    .. "peorFotograma(%s) | lectura: %s"):format(
     m.ventanaId or 0, m.frames, hora, contexto,
     tostring(m.modo), tostring(m.cap),
     m.hz and (tostring(m.hz) .. "Hz") or "sin-dato",
@@ -602,7 +631,21 @@ local function restoLinea()
     f(m.huecoMotorMs), f(m.updateLogicaMs), f(m.updateMusicaMs),
     f(m.updateRestoMs), f(m.tramosMs), f(m.sinAtribuirMs),
     tostring(m.capOrigen or "sin-dato"),
-    m.perdidosATiempo, m.perdidosTarde, m.descartados, lectura)
+    m.perdidosATiempo, m.perdidosTarde, m.descartados,
+    m.fotogramaTotal or 0,
+    m.updateMotorMs + m.dibujoMotorMs, f(m.gcPeorMs),
+    math.max(0, m.frames - m.perdidosTarde
+      - m.perdidosATiempo),
+    m.perdidosTarde, m.perdidosATiempo,
+    f(m.costeTelemetriaMs),
+    (m.peorMs or 0) > 33.4 and string.format(
+      "fotograma=%d cuadro=%.1f update=%.1f dibujo=%.1f "
+        .. "present=%.1f fase=%.1f gc=%.1f pump=%.1f",
+      m.peorFotograma or 0, m.peorMs, m.peorUpdateMs or 0,
+      m.peorDibujoMs or 0, m.peorPresentMs or 0,
+      m.peorFaseMs or 0, m.peorGcMs or 0,
+      m.peorPumpMs or 0) or "ninguno>33.4",
+    lectura)
 end
 
 -- [resto-1294] Marcas que main.lua llama desde los wrappers que ya
@@ -658,7 +701,9 @@ function FramePacing.noteRestoUpdate(inicio, fin, activo)
   resto.ultimoUpdateInicio = inicio
   resto.baseTrasPresent, resto.sleepPrevisto = nil, nil
   resto.planAhora, resto.sleepTrasGc = nil, nil
-  restoSuma("sumaUpdate", inicio, fin)
+  resto.fUpdate = restoSuma("sumaUpdate", inicio, fin) or 0
+  resto.fDibujo, resto.fGcSolape = 0, 0
+  resto.fPump, resto.fGc = 0, 0
   resto.updateFin = fin
 end
 
@@ -667,7 +712,7 @@ function FramePacing.noteRestoDraw(inicio, fin)
   if resto.updateFin then
     restoSuma("sumaHuecoUpdateDibujo", resto.updateFin, inicio)
   end
-  restoSuma("sumaDibujo", inicio, fin)
+  resto.fDibujo = restoSuma("sumaDibujo", inicio, fin) or 0
 end
 
 -- Tramo tras dibujar: flushBatch (puede bloquear si la cola GPU va
@@ -725,6 +770,7 @@ function FramePacing.noteRestoPresent(inicio, fin)
   local presentMs = restoSuma("sumaPresent", inicio, fin)
   if not presentMs then return end
   resto.frames = resto.frames + 1
+  fotogramaTotal = fotogramaTotal + 1
   if presentMs > resto.maxPresent then resto.maxPresent = presentMs end
   if presentMs > 4 then resto.present4 = resto.present4 + 1 end
   if presentMs > 8.3 then resto.present83 = resto.present83 + 1 end
@@ -750,11 +796,30 @@ function FramePacing.noteRestoPresent(inicio, fin)
       end
     end
   end
+  -- Peor fotograma >33,4: intervalo entre presents con su
+  -- desglose (escalares ya capturados, cero asignaciones).
+  if resto.ultimoPresentFin then
+    local intervaloMs = (fin - resto.ultimoPresentFin) * 1000
+    if intervaloMs > 33.4 and intervaloMs <= 250
+        and intervaloMs > resto.peorMs then
+      resto.peorMs = intervaloMs
+      resto.peorUpdate = resto.fUpdate
+      resto.peorDibujo = resto.fDibujo
+      resto.peorPresent = presentMs
+      resto.peorFase = (inicio - resto.ultimoPresentFin)
+        * 1000
+      resto.peorGc = resto.fGc + resto.fGcSolape
+      resto.peorPump = resto.fPump
+      resto.peorFotograma = fotogramaTotal
+    end
+  end
   resto.ultimoPresentFin = fin
   resto.baseTrasPresent = fin
   if resto.frames >= LOG_EVERY_FRAMES then
+    local t0 = reloj()
     local linea = restoLinea()
     if linea then logLine(linea) end
+    telemetriaMsUltima = (reloj() - t0) * 1000
     -- Ventana nueva sin cortar la cadena del fotograma en curso.
     local cadena = {
       activo = resto.activo,
@@ -815,6 +880,7 @@ end
 local function restoNoteGc(spentMs, fin)
   if not restoActivo() or not resto.activo then return end
   if type(spentMs) == "number" and spentMs >= 0 and spentMs <= 250 then
+    resto.fGc = spentMs
     resto.sumaGc = resto.sumaGc + spentMs
     resto.nGc = resto.nGc + 1
     if spentMs > 0.01 then resto.gcConGasto = resto.gcConGasto + 1 end
@@ -1177,6 +1243,7 @@ function FramePacing.gcSolape(opts)
     state.solapeSinDescontarMs = state.solapeSinDescontarMs + gastadoMs
   end
   if restoActivo() and resto.activo then
+    resto.fGcSolape = gastadoMs
     resto.sumaGcSolape = resto.sumaGcSolape + gastadoMs
     resto.nGcSolape = resto.nGcSolape + 1
     if gastadoMs > 0 then
@@ -1253,6 +1320,7 @@ function FramePacing.notePumpSolape(ms, habiaCola)
     state.solapeSinDescontarMs = state.solapeSinDescontarMs + ms
   end
   if restoActivo() and resto.activo then
+    resto.fPump = ms
     resto.sumaPumpSolape = resto.sumaPumpSolape + ms
     resto.nPumpSolape = resto.nPumpSolape + 1
     if ms > 0 then
@@ -1290,6 +1358,20 @@ function FramePacing.noteTrabajoExtra(ms)
   if ms > 0 and state.workEma then
     state.workEma = state.workEma + (ms / 1000) * 0.1
   end
+end
+
+--- [reparacion-142] Id de ventana/fotograma para alinear
+--- la línea [atribucion] del mod con [resto] del fork:
+--- mismo id, hora (os.date al formar), mapa (contexto) y
+--- fotograma total presentado.
+function FramePacing.ventanaActual()
+  return resto.ventanaId, resto.frames, fotogramaTotal
+end
+
+--- Medias de la ventana en curso (una vez por ventana del
+--- mod; asigna la tabla de medias, nunca por fotograma).
+function FramePacing.mediasResto()
+  return restoMedias()
 end
 
 function FramePacing.stats()
