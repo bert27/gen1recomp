@@ -56,6 +56,47 @@ eq(GcSolape.presupuestoPump({
   ahora = 100.020, ultimoPresentFin = 100, periodoMs = 1000 / 60,
   presentEmaMs = 5.35, hayPump = true, turnoPump = true,
 }), 0, "tarde: sin hueco real, cero bombeo")
+-- [resto-153] Dos periodos con espera probada (Celeste zoom
+-- lejos PR #153: fase 27,8 ms, restante 5,53 al vencimiento de
+-- 33,33, EMA de present ~11): la espera muerta paga el techo de
+-- siempre sin mover el retorno de present. Antes: cero siempre
+-- en este régimen y la deuda caía dentro del trabajo.
+approx(GcSolape.presupuesto({
+  ahora = 100.0278, ultimoPresentFin = 100, periodoMs = 1000 / 60,
+  presentEmaMs = 11, presentUltimoMs = 11,
+}), 1.2, 1e-9, "dos periodos: GC ventana ancha techo 1,2")
+approx(GcSolape.presupuesto({
+  ahora = 100.0278, ultimoPresentFin = 100, periodoMs = 1000 / 60,
+  presentEmaMs = 11, presentUltimoMs = 11, deuda = true,
+}), 1.2, 1e-9, "dos periodos con deuda: GC techo 1,2")
+approx(GcSolape.presupuestoPump({
+  ahora = 100.0278, ultimoPresentFin = 100, periodoMs = 1000 / 60,
+  presentEmaMs = 11, presentUltimoMs = 11,
+  hayPump = true, turnoPump = true,
+}), 1.988, 0.01, "dos periodos: bombeo acotado en la espera")
+-- Dos periodos sin espera probada (EMA corta): cero, la rejilla
+-- no inventa ventana.
+eq(GcSolape.presupuesto({
+  ahora = 100.0278, ultimoPresentFin = 100, periodoMs = 1000 / 60,
+  presentEmaMs = 2.0, presentUltimoMs = 11,
+}), 0, "dos periodos sin espera probada: cero GC")
+eq(GcSolape.presupuestoPump({
+  ahora = 100.0278, ultimoPresentFin = 100, periodoMs = 1000 / 60,
+  presentEmaMs = 2.0, presentUltimoMs = 11,
+  hayPump = true, turnoPump = true,
+}), 0, "dos periodos sin espera probada: cero bombeo")
+-- Restante pegado al vencimiento (fase 32,8, restante 0,53 bajo
+-- la guarda): cero aunque la espera sea probada.
+eq(GcSolape.presupuesto({
+  ahora = 100.0328, ultimoPresentFin = 100, periodoMs = 1000 / 60,
+  presentEmaMs = 11, presentUltimoMs = 11,
+}), 0, "dos periodos sin restante: cero GC")
+-- Tirón de más de tres periodos: la rejilla ya no describe
+-- nada, cero.
+eq(GcSolape.presupuesto({
+  ahora = 100.070, ultimoPresentFin = 100, periodoMs = 1000 / 60,
+  presentEmaMs = 11, presentUltimoMs = 11,
+}), 0, "tirón >3 periodos: cero GC")
 -- Último present largo (>8,3 ms): GC cero aunque la fase sea
 -- temprana; el bombeo no hereda esa guarda del GC.
 eq(GcSolape.presupuesto({
