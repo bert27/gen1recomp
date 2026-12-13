@@ -298,7 +298,15 @@ local function wrapPresent()
         cap = FrameCap and FrameCap.current or 0,
         hz = RefreshRate and RefreshRate.hz() or nil,
       })
-      GpuUpload.pumpSlack(slack)
+      -- El GC en solape ya gastó parte de la espera de present: la
+      -- holgura que queda para subir es la de siempre menos eso, y
+      -- lo que el bombeo gaste en serie tras present entra en la
+      -- EMA de trabajo (antes no se contaba en ningún sitio).
+      slack = math.max(0, slack - FramePacing.gcSolapeUltimoMs() / 1000)
+      local pumpMs = GpuUpload.pumpSlack(slack)
+      if pumpMs and pumpMs > 0 then
+        FramePacing.noteTrabajoExtra(pumpMs)
+      end
     end
   end
   local PresentSync = require("src.core.PresentSync")
@@ -1880,6 +1888,7 @@ do
     FrameProfiler.pop("update")
     return a, b
   end
+  local solapeCap, solapeHz
   function love.draw(...)
     FrameProfiler.push("draw")
     local restoInicio = restoClock()
@@ -1887,6 +1896,31 @@ do
     FramePacing.noteRestoDraw(restoInicio, restoClock())
     FrameProfiler.pop("draw")
     FrameProfiler.sampleGfx()
+    -- GC en solape con la espera de present (GcSolape.lua): dibujos
+    -- enviados a la GPU (flushBatch) y present() a punto de esperar
+    -- vblank/cola; ese hueco de CPU paga deuda de GC sin empujar la
+    -- fase del fotograma siguiente, que es lo que hacía el GC tras
+    -- present. Presupuesto acotado por lo que falta al vencimiento
+    -- con guarda: nunca empuja present tras el vblank a propósito.
+    -- love.run no se toca (shell 4); si ya hubo solape, su gcStep
+    -- tras present no repite este fotograma.
+    local enJuego = Game ~= nil and not (Importer or editorMode
+      or Studio or TouchEditor or Prelaunch)
+    if enJuego then
+      if love.graphics and love.graphics.flushBatch then
+        love.graphics.flushBatch()
+      end
+      if not solapeCap then
+        local okCap, cap = pcall(require, "src.core.FrameCap")
+        local okHz, hz = pcall(require, "src.core.RefreshRate")
+        solapeCap = okCap and cap or false
+        solapeHz = okHz and hz or false
+      end
+      FramePacing.gcSolape({
+        cap = solapeCap and solapeCap.current or 0,
+        hz = solapeHz and solapeHz.hz() or nil,
+      })
+    end
     return a, b
   end
 end
