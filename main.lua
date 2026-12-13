@@ -259,6 +259,9 @@ FrameProfiler.context = function()
   if ok2 and mapId then parts[#parts + 1] = "map=" .. tostring(mapId) end
   return table.concat(parts, " ")
 end
+-- [resto] nombra pantalla/mapa en su línea de ventana: se pide una
+-- vez cada 300 fotogramas al formar la línea, coste cero por cuadro.
+FramePacing.setContextoResto(FrameProfiler.context)
 
 -- Wraps love.graphics.present so the profiler can time it and close the frame
 -- (hooks in main.lua's "Frame profiler hooks" block; love.run is untouched).
@@ -288,7 +291,11 @@ local function wrapPresent()
     FrameProfiler.pop("present")
     FrameProfiler.endFrame()
     -- Si el bombeo ya corrió en solape antes de present, no repetir
-    -- en serie tras present (empujaría la fase siguiente 1:1).
+    -- en serie tras present (empujaría la fase siguiente 1:1). Se
+    -- anota también el 0: pumpTrasPresent=0,00 medido frente a
+    -- sin-dato (antes todo el log salía sin-dato y no discriminaba
+    -- sin cola / ya en solape / sin holgura).
+    local pumpTrasMs = 0
     if GpuUpload and GpuUpload.hasWork()
         and not FramePacing.pumpSolapeEsteFrame() then
       if not FrameCap then
@@ -307,11 +314,9 @@ local function wrapPresent()
       -- EMA de trabajo (antes no se contaba en ningún sitio).
       slack = math.max(0, slack - (FramePacing.gcSolapeUltimoMs()
         + FramePacing.pumpSolapeUltimoMs()) / 1000)
-      local pumpMs = GpuUpload.pumpSlack(slack)
-      if pumpMs and pumpMs > 0 then
-        FramePacing.noteTrabajoExtra(pumpMs)
-      end
+      pumpTrasMs = GpuUpload.pumpSlack(slack) or 0
     end
+    if GpuUpload then FramePacing.noteTrabajoExtra(pumpTrasMs) end
   end
   local PresentSync = require("src.core.PresentSync")
   local waitBeforePresent = PresentSync.waitBeforePresent
@@ -1936,19 +1941,23 @@ do
       -- ventana; POKEPORT_PUMP_SOLAPE=0 vuelve al bombeo tras
       -- present. Un trozo puede pasarse del presupuesto (acotado a
       -- un trozo adaptativo, como tras present).
-      if solapeGpuUpload and solapeGpuUpload.hasWork() then
+      local habiaCola = solapeGpuUpload
+        and solapeGpuUpload.hasWork() or false
+      local gastadoPumpMs = 0
+      if habiaCola then
         local pumpMs = FramePacing.presupuestoPumpSolape({
           cap = capSolape, hz = hzSolape, hayPump = true,
         })
         if pumpMs > 0 then
-          local gastadoMs = solapeGpuUpload.pump(pumpMs)
-          if gastadoMs and gastadoMs > 0 then
-            FramePacing.notePumpSolape(gastadoMs)
-          end
+          gastadoPumpMs = solapeGpuUpload.pump(pumpMs) or 0
         end
       else
         FramePacing.presupuestoPumpSolape({ hayPump = false })
       end
+      -- Muestra siempre, también 0 sin cola/sin ventana/sin turno:
+      -- pumpSolape deja de ser sin-dato y el conteo de cola dice
+      -- si la cola GPU ni existía o la ventana no la dejaba entrar.
+      FramePacing.notePumpSolape(gastadoPumpMs, habiaCola)
       FramePacing.gcSolape({ cap = capSolape, hz = hzSolape })
     end
     return a, b
