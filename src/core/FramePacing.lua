@@ -44,6 +44,12 @@
 
 local FramePacing = {}
 
+-- GC en solape con la espera de present (ver GcSolape.lua): el GC
+-- acotado corre tras dibujar y antes de present(), dentro de la
+-- espera que present() va a hacer de todos modos, en vez de tras
+-- present() empujando la fase del fotograma siguiente.
+local GcSolape = require("src.core.GcSolape")
+
 local GUARD = 0.0005 -- submit present slightly before it is due
 local GC_CHUNK_KB = 4 -- one collectgarbage step slice; clock-checked
 local GC_MAX_MS = 1.2
@@ -100,6 +106,8 @@ local state = {
   presentEmaMs = nil, -- espera media de present() medida en el bucle
   presentSamples = 0,
   presentUltimoMs = nil, -- última espera de present (GC, ver gcStep)
+  gcSolapeEsteFrame = false, -- ya hubo GC en solape: gcStep no repite
+  ultimoPresentFin = nil, -- retorno del present anterior (rejilla)
 }
 
 -- El entorno no cambia dentro del proceso: cada variable se lee una
@@ -164,6 +172,7 @@ local function restoNuevo()
     sumaFasePresent = 0, sumaIntervaloPresent = 0, nIntervalo = 0,
     sumaTrasPresent = 0, nTrasPresent = 0,
     sumaGc = 0, nGc = 0, gcConGasto = 0,
+    sumaGcSolape = 0, nGcSolape = 0, sumaPumpTrasPresent = 0, nPump = 0,
     sumaSleepPrevisto = 0, nSleepPrevisto = 0,
     sumaSleepTrasGc = 0, nSleepTrasGc = 0,
     sumaEventosYExceso = 0, nEventosYExceso = 0,
@@ -199,6 +208,8 @@ function FramePacing.reset()
   state.lastPresentEnd, state.intervalEma, state.missed = nil, nil, 0
   state.presentEmaMs, state.presentSamples = nil, 0
   state.presentUltimoMs = nil
+  state.gcSolapeEsteFrame, state.ultimoPresentFin = false, nil
+  GcSolape.reset()
   resto = restoNuevo()
   restoHabilitado = nil
   envCache = {}
@@ -377,6 +388,8 @@ local function restoMedias()
     intervaloPresentMs = media(resto.sumaIntervaloPresent, resto.nIntervalo),
     trasPresentMs = media(resto.sumaTrasPresent, resto.nTrasPresent),
     gcMotorMs = media(resto.sumaGc, resto.nGc),
+    gcSolapeMs = media(resto.sumaGcSolape, resto.nGcSolape),
+    pumpTrasPresentMs = media(resto.sumaPumpTrasPresent, resto.nPump),
     gcConGasto = resto.gcConGasto, nGc = resto.nGc,
     sleepPrevistoMs = media(resto.sumaSleepPrevisto, resto.nSleepPrevisto),
     sleepTrasGcMs = media(resto.sumaSleepTrasGc, resto.nSleepTrasGc),
@@ -450,6 +463,7 @@ local function restoLinea()
     .. "dibujoMotor=%s esperaAntesPresent=%s present=%s (max %s, "
     .. ">4ms %d, >8.3ms %d, >16.7ms %d) fasePresent=%s "
     .. "intervaloPresent=%s trasPresent=%s gcMotor=%s (%d/%df con gasto) "
+    .. "gcSolape=%s pumpTrasPresent=%s "
     .. "sleepPrevisto=%s sleepTrasGc=%s eventosYExceso=%s "
     .. "sleepYEventos=%s excesoTrasSleep=%s "
     .. "huecoMotorAprox=%sms (esperaAntesPresent+present+trasPresent"
@@ -465,6 +479,7 @@ local function restoLinea()
     m.present4, m.present83, m.present167,
     f(m.fasePresentMs), f(m.intervaloPresentMs), f(m.trasPresentMs),
     f(m.gcMotorMs), m.gcConGasto, m.nGc,
+    f(m.gcSolapeMs), f(m.pumpTrasPresentMs),
     f(m.sleepPrevistoMs), f(m.sleepTrasGcMs), f(m.eventosYExcesoMs),
     f(m.sleepYEventosMs), f(m.excesoTrasSleepMs),
     f(m.huecoMotorMs), tostring(m.capOrigen or "sin-dato"),
@@ -554,6 +569,7 @@ function FramePacing.noteRestoPresent(inicio, fin)
       end
       state.presentSamples = state.presentSamples + 1
       state.presentUltimoMs = esperaMs
+      state.ultimoPresentFin = fin
     end
   end
   if not restoActivo() or not resto.activo then return end
@@ -820,8 +836,16 @@ local function tuneGc(gc)
   -- automatic collector and the bounded slices below share the work
   -- instead of the debt landing in one pause.  ImportGc may still
   -- override on low-memory hosts; it runs after this in import paths.
-  pcall(gc, "setpause", 130)
-  pcall(gc, "setstepmul", 300)
+  -- Sesión 2026-12-13: basura 1,06-1,30 MB/f con montón ~190 MB y
+  -- recogidas mayores de 30-51 MB; con pause 130 el ciclo arranca
+  -- tarde y la fase atómica cae dentro del trabajo (GC visible
+  -- 25-47 ms). Pause 115 + stepmul 350 arranca antes y hace más
+  -- por asignación: ciclos más frecuentes y deuda menor por ciclo.
+  -- Bisect en campo sin recompilar: POKEPORT_GC_PAUSE/STEPMUL.
+  local pausa = tonumber(envFlag("POKEPORT_GC_PAUSE")) or 115
+  local paso = tonumber(envFlag("POKEPORT_GC_STEPMUL")) or 350
+  pcall(gc, "setpause", pausa)
+  pcall(gc, "setstepmul", paso)
 end
 
 -- Bounded incremental GC slice.  slackSeconds sizes the budget; opts may
@@ -830,6 +854,14 @@ end
 function FramePacing.gcStep(slackSeconds, opts)
   opts = opts or {}
   if not FramePacing.enabled() then return 0, false end
+  -- Ya hubo GC en solape este fotograma (tras dibujar): repetir tras
+  -- present() volvería a empujar la fase siguiente, que es justo lo
+  -- que el solape evita. La deuda se sigue pagando en solape.
+  if state.gcSolapeEsteFrame then
+    state.gcSolapeEsteFrame = false
+    restoNoteGc(0, (opts.clock or os.clock)())
+    return 0, false
+  end
   local gc = opts.gc or collectgarbage
   if type(gc) ~= "function" then return 0, false end
   local clock = opts.clock
@@ -910,6 +942,87 @@ function FramePacing.gcStep(slackSeconds, opts)
   return spentMs, done
 end
 
+-- GC en solape: lo llama main.lua tras dibujar (con flushBatch
+-- hecho) y antes de present(). opts: cap, hz, clock/gc inyectables.
+-- Devuelve ms gastados. Sin muestras de present o sin rejilla
+-- (primer fotograma, pausa) no hace nada y gcStep tras present
+-- sigue siendo el camino de siempre.
+function FramePacing.gcSolape(opts)
+  opts = opts or {}
+  if not FramePacing.enabled() then return 0 end
+  if envFlag("POKEPORT_GC_SOLAPE") == "0" then return 0 end
+  local clock = opts.clock
+  if not clock then
+    if love and love.timer and love.timer.getTime then
+      clock = love.timer.getTime
+    else
+      clock = os.clock
+    end
+  end
+  local gc = opts.gc or collectgarbage
+  if type(gc) == "function" then tuneGc(gc) end
+  local cap = tonumber(opts.cap) or 0
+  local hz = tonumber(opts.hz)
+  local periodoMs = 1000 / 60
+  if cap > 0 then
+    periodoMs = 1000 / cap
+  elseif hz and hz > 0 then
+    periodoMs = 1000 / hz
+  end
+  local deuda = false
+  if type(gc) == "function" and state.heapAtCycleEndKB then
+    local ok, count = pcall(gc, "count")
+    if ok and type(count) == "number" then
+      deuda = (count - state.heapAtCycleEndKB) / 1024 >= GC_DEBT_MB
+    end
+  end
+  local gastadoMs, terminado = GcSolape.ejecutar({
+    ahora = clock(), ultimoPresentFin = state.ultimoPresentFin,
+    periodoMs = periodoMs, presentEmaMs = state.presentEmaMs,
+    deuda = deuda, gc = gc, clock = clock,
+    forzadoMs = tonumber(envFlag("POKEPORT_GC_BUDGET_MS")),
+  })
+  if gastadoMs > 0 then
+    state.gcSolapeEsteFrame = true
+    state.gcMsTotal = state.gcMsTotal + gastadoMs
+    if gastadoMs > state.gcMsWorst then
+      state.gcMsWorst = gastadoMs
+    end
+    if terminado then
+      state.gcCycles = state.gcCycles + 1
+      if type(gc) == "function" then
+        local ok, count = pcall(gc, "count")
+        if ok and type(count) == "number" then
+          state.heapAtCycleEndKB = count
+        end
+      end
+    end
+    if restoActivo() and resto.activo then
+      resto.sumaGcSolape = resto.sumaGcSolape + gastadoMs
+      resto.nGcSolape = resto.nGcSolape + 1
+    end
+  end
+  return gastadoMs
+end
+
+function FramePacing.gcSolapeUltimoMs()
+  return GcSolape.ultimoMs()
+end
+
+-- Trabajo en serie tras present() que noteWork no ve (bombeo de
+-- subida GPU en el wrapper de present): si no entra en la EMA, la
+-- holgura se sobreestima y pump+GC gastan de un hueco que no hay.
+function FramePacing.noteTrabajoExtra(ms)
+  if type(ms) ~= "number" or ms <= 0 or ms > 250 then return end
+  if restoActivo() and resto.activo then
+    resto.sumaPumpTrasPresent = resto.sumaPumpTrasPresent + ms
+    resto.nPump = resto.nPump + 1
+  end
+  if state.workEma then
+    state.workEma = state.workEma + (ms / 1000) * 0.1
+  end
+end
+
 function FramePacing.stats()
   return {
     frames = state.frames,
@@ -924,6 +1037,7 @@ function FramePacing.stats()
     missed = state.missed,
     presentEmaMs = state.presentEmaMs,
     presentSamples = state.presentSamples,
+    gcSolape = GcSolape.stats(),
     resto = restoMedias(),
     restoLinea = restoLinea(),
   }
