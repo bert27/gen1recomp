@@ -20,17 +20,18 @@ local function approx(got, want, eps, msg)
 end
 local PERIODO = 1000 / 60
 
--- Ventana estrecha Celeste (fase 14,5, restante 2,17): ventana
--- ~1,0 ms. Sin turno, el bombeo no entra y el GC se la queda; con
--- turno, bombeo 0,8*ventana y el GC recalcula después.
+-- Ventana estrecha Celeste (fase 14,5, restante 2,17): hueco real
+-- ~0,96 ms para el bombeo; el GC tiene techo 0,6. Sin turno, el
+-- bombeo no entra; con turno, bombeo 0,8*hueco y el GC recalcula.
 local base = { ahora = 100.0145, ultimoPresentFin = 100,
   periodoMs = PERIODO, presentEmaMs = 5.35, hayPump = true }
-approx(GcSolape.presupuesto(base), (PERIODO - 14.5 - 0.8) * 0.7, 1e-6,
-  "ventana Celeste ~1,0 ms")
+approx(GcSolape.presupuesto(base), 0.6, 1e-9,
+  "GC Celeste: techo 0,6 ms")
 eq(GcSolape.presupuestoPump(base), 0, "sin turno: bombeo espera")
 base.turnoPump = true
 approx(GcSolape.presupuestoPump(base),
-  GcSolape.presupuesto(base) * 0.8, 1e-6, "con turno: bombeo 80 % ventana")
+  (PERIODO - 14.5 - 0.8) * 0.7 * 0.8, 1e-6,
+  "con turno: bombeo 80 % del hueco real")
 eq(GcSolape.presupuestoPump({ hayPump = false }), 0, "sin cola: cero")
 -- Pegado al vencimiento: ni GC ni bombeo empujan present.
 eq(GcSolape.presupuestoPump({ ahora = 100.0162, ultimoPresentFin = 100,

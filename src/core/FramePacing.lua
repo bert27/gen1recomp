@@ -52,8 +52,12 @@ local GcSolape = require("src.core.GcSolape")
 
 local GUARD = 0.0005 -- submit present slightly before it is due
 local GC_CHUNK_KB = 4 -- one collectgarbage step slice; clock-checked
-local GC_MAX_MS = 1.2
-local GC_DEBT_MS = 2.5 -- techo con deuda, siempre dentro del hueco real
+-- Techos 2026-12-13 (log 054940): 0,6 normal / 1,2 con deuda o
+-- ventana ancha, igual en solape y tras present. Antes 1,2/2,5
+-- (y 4,0 ancha en solape) gastaban 3-4 ms en los fotogramas que
+-- entraban y empujaban la fase (fasePresent 14,7-15,4).
+local GC_MAX_MS = 0.6
+local GC_DEBT_MS = 1.2 -- techo con deuda, siempre dentro del hueco real
 local GC_DEBT_MB = 24 -- crecimiento del montón desde el último ciclo = deuda
 -- El GC tras present() NO corre en tiempo muerto: en modo panel el
 -- periodo siguiente ya empezó y en modo software descuenta del sleep.
@@ -146,6 +150,8 @@ end
 -- existente logs/ritmo.log. Fallback: POKEPORT_RESTO_LOG=0 lo apaga
 -- entero (las marcas vuelven sin hacer nada).
 local restoHabilitado = nil -- nil = aún no leído del entorno
+local ventanaSeq = 0 -- id de ventana [resto], crece por ventana
+local contextoRestoFn = nil -- main.lua: pantalla/mapa, 1 vez/ventana
 local function restoActivo()
   if restoHabilitado == nil then
     restoHabilitado = envFlag("POKEPORT_RESTO_LOG") ~= "0"
@@ -154,7 +160,9 @@ local function restoActivo()
 end
 
 local function restoNuevo()
+  ventanaSeq = ventanaSeq + 1
   return {
+    ventanaId = ventanaSeq,
     -- Cadena del fotograma en curso / anterior (segundos de reloj).
     activo = false,
     ultimoUpdateInicio = nil,
@@ -177,8 +185,19 @@ local function restoNuevo()
     sumaFasePresent = 0, sumaIntervaloPresent = 0, nIntervalo = 0,
     sumaTrasPresent = 0, nTrasPresent = 0,
     sumaGc = 0, nGc = 0, gcConGasto = 0,
-    sumaGcSolape = 0, nGcSolape = 0, sumaPumpTrasPresent = 0, nPump = 0,
-    sumaFlush = 0, sumaPumpSolape = 0, nPumpSolape = 0,
+    -- Muestras por tramo (también con gasto 0): sin muestra es
+    -- sin-dato (apagado/no llamado); con muestra y 0,00 es cero
+    -- medido. Antes pumpSolape/pumpTrasPresent salían sin-dato en
+    -- todo el log 054940 porque solo se anotaba gasto > 0, y
+    -- gcSolape era media solo de fotogramas con gasto (3,1 ms)
+    -- sumada en tramos como si fuera por fotograma: sinAtribuir
+    -- salía -2,8..-4,3. Ahora todo es media por fotograma de la
+    -- ventana y el conteo con gasto/cola va entre paréntesis.
+    sumaGcSolape = 0, nGcSolape = 0, gcSolapeConGasto = 0,
+    sumaPumpTrasPresent = 0, nPump = 0, pumpTrasConGasto = 0,
+    sumaFlush = 0, nFlush = 0,
+    sumaPumpSolape = 0, nPumpSolape = 0, pumpSolapeConGasto = 0,
+    pumpSolapeCola = 0, -- fotogramas con cola GPU al decidir
     sumaUpdateLogica = 0, sumaUpdateMusica = 0, sumaUpdateResto = 0,
     nUpdateTramos = 0,
     sumaSleepPrevisto = 0, nSleepPrevisto = 0,
@@ -221,6 +240,8 @@ function FramePacing.reset()
   state.pumpSolapeUltimoMs, state.pumpSolapeEsteFrame = 0, false
   state.contadorPump = 0
   GcSolape.reset()
+  ventanaSeq = 0
+  contextoRestoFn = nil
   resto = restoNuevo()
   restoHabilitado = nil
   envCache = {}
@@ -267,6 +288,13 @@ end
 
 function FramePacing.restoActivo()
   return restoActivo()
+end
+
+-- main.lua registra cómo nombrar pantalla/mapa (FrameProfiler.
+-- context). Se llama una vez por ventana [resto] al formar la
+-- línea, nunca por fotograma: coste cero en el cuadro.
+function FramePacing.setContextoResto(fn)
+  contextoRestoFn = type(fn) == "function" and fn or nil
 end
 
 function FramePacing.workEma()
@@ -431,10 +459,18 @@ local function restoMedias()
     intervaloPresentMs = media(resto.sumaIntervaloPresent, resto.nIntervalo),
     trasPresentMs = media(resto.sumaTrasPresent, resto.nTrasPresent),
     gcMotorMs = media(resto.sumaGc, resto.nGc),
-    gcSolapeMs = media(resto.sumaGcSolape, resto.nGcSolape),
-    pumpTrasPresentMs = media(resto.sumaPumpTrasPresent, resto.nPump),
-    flushMs = resto.sumaFlush / n,
-    pumpSolapeMs = media(resto.sumaPumpSolape, resto.nPumpSolape),
+    ventanaId = resto.ventanaId,
+    gcSolapeMs = resto.nGcSolape > 0 and resto.sumaGcSolape / n or nil,
+    gcSolapeConGasto = resto.gcSolapeConGasto, nGcSolape = resto.nGcSolape,
+    pumpTrasPresentMs = resto.nPump > 0
+      and resto.sumaPumpTrasPresent / n or nil,
+    pumpTrasConGasto = resto.pumpTrasConGasto, nPump = resto.nPump,
+    flushMs = resto.nFlush > 0 and resto.sumaFlush / n or nil,
+    nFlush = resto.nFlush,
+    pumpSolapeMs = resto.nPumpSolape > 0
+      and resto.sumaPumpSolape / n or nil,
+    pumpSolapeConGasto = resto.pumpSolapeConGasto,
+    nPumpSolape = resto.nPumpSolape, pumpSolapeCola = resto.pumpSolapeCola,
     updateLogicaMs = media(resto.sumaUpdateLogica, resto.nUpdateTramos),
     updateMusicaMs = media(resto.sumaUpdateMusica, resto.nUpdateTramos),
     updateRestoMs = media(resto.sumaUpdateResto, resto.nUpdateTramos),
@@ -464,7 +500,7 @@ local function restoMedias()
   -- sinAtribuir = cuadro - tramos; cerca de 0 la descomposición es
   -- de fiar, lejos hay un tramo sin medir (nombrarlo, no esconderlo).
   local tramosMs = medias.updateMotorMs + medias.huecoUpdateDibujoMs
-    + medias.dibujoMotorMs + medias.flushMs
+    + medias.dibujoMotorMs + (medias.flushMs or 0)
     + (medias.gcSolapeMs or 0) + (medias.pumpSolapeMs or 0)
     + medias.esperaAntesPresentMs + medias.presentMs
     + (medias.trasPresentMs or 0) + (medias.gcMotorMs or 0)
@@ -520,12 +556,25 @@ local function restoLinea()
   else
     lectura = "ningún tramo del resto manda: está repartido o en update/dibujo del motor"
   end
-  return ("[resto] ventana=%df modo=%s cap=%s panel=%s vsync=%s gated=%s "
+  local hora = "sin-dato"
+  if os and os.date then
+    local ok, h = pcall(os.date, "%H:%M:%S")
+    if ok and type(h) == "string" then hora = h end
+  end
+  local contexto = "sin-dato"
+  if contextoRestoFn then
+    local ok, c = pcall(contextoRestoFn)
+    if ok and type(c) == "string" and c ~= "" then contexto = c end
+  end
+  return ("[resto] ventana=#%d %df hora=%s contexto=[%s] modo=%s "
+    .. "cap=%s panel=%s vsync=%s gated=%s "
     .. "cuadro=%sms (max %s) updateMotor=%s huecoUpdateDibujo=%s "
     .. "dibujoMotor=%s esperaAntesPresent=%s present=%s (max %s, "
     .. ">4ms %d, >8.3ms %d, >16.7ms %d) fasePresent=%s "
     .. "intervaloPresent=%s trasPresent=%s gcMotor=%s (%d/%df con gasto) "
-    .. "gcSolape=%s pumpSolape=%s flush=%s pumpTrasPresent=%s "
+    .. "gcSolape=%s (%d/%df con gasto) pumpSolape=%s "
+    .. "(%d/%df con gasto, cola %df) flush=%s (%df) "
+    .. "pumpTrasPresent=%s (%d/%df con gasto) "
     .. "sleepPrevisto=%s sleepTrasGc=%s eventosYExceso=%s "
     .. "sleepYEventos=%s excesoTrasSleep=%s "
     .. "huecoMotorAprox=%sms (esperaAntesPresent+present+trasPresent"
@@ -534,7 +583,8 @@ local function restoLinea()
     .. "tramos=%s sinAtribuir=%s origenCap=%s "
     .. "vblanksPerdidos llegandoATiempo=%d llegandoTarde=%d "
     .. "descartados=%d | lectura: %s"):format(
-    m.frames, tostring(m.modo), tostring(m.cap),
+    m.ventanaId or 0, m.frames, hora, contexto,
+    tostring(m.modo), tostring(m.cap),
     m.hz and (tostring(m.hz) .. "Hz") or "sin-dato",
     tostring(m.vsync), tostring(m.gated),
     f(m.cuadroMs), f(m.maxCuadroMs), f(m.updateMotorMs),
@@ -543,8 +593,10 @@ local function restoLinea()
     m.present4, m.present83, m.present167,
     f(m.fasePresentMs), f(m.intervaloPresentMs), f(m.trasPresentMs),
     f(m.gcMotorMs), m.gcConGasto, m.nGc,
-    f(m.gcSolapeMs), f(m.pumpSolapeMs), f(m.flushMs),
-    f(m.pumpTrasPresentMs),
+    f(m.gcSolapeMs), m.gcSolapeConGasto, m.nGcSolape,
+    f(m.pumpSolapeMs), m.pumpSolapeConGasto, m.nPumpSolape,
+    m.pumpSolapeCola, f(m.flushMs), m.nFlush,
+    f(m.pumpTrasPresentMs), m.pumpTrasConGasto, m.nPump,
     f(m.sleepPrevistoMs), f(m.sleepTrasGcMs), f(m.eventosYExcesoMs),
     f(m.sleepYEventosMs), f(m.excesoTrasSleepMs),
     f(m.huecoMotorMs), f(m.updateLogicaMs), f(m.updateMusicaMs),
@@ -625,6 +677,7 @@ function FramePacing.noteRestoFlush(ms)
   if not restoActivo() or not resto.activo then return end
   if type(ms) == "number" and ms >= 0 and ms <= 250 then
     resto.sumaFlush = resto.sumaFlush + ms
+    resto.nFlush = resto.nFlush + 1
   end
 end
 
@@ -1102,6 +1155,7 @@ function FramePacing.gcSolape(opts)
   local gastadoMs, terminado = GcSolape.ejecutar({
     ahora = clock(), ultimoPresentFin = state.ultimoPresentFin,
     periodoMs = periodoMs, presentEmaMs = state.presentEmaMs,
+    presentUltimoMs = state.presentUltimoMs,
     deuda = deuda, gc = gc, clock = clock,
     forzadoMs = tonumber(envFlag("POKEPORT_GC_BUDGET_MS")),
   })
@@ -1120,11 +1174,14 @@ function FramePacing.gcSolape(opts)
         end
       end
     end
-    if restoActivo() and resto.activo then
-      resto.sumaGcSolape = resto.sumaGcSolape + gastadoMs
-      resto.nGcSolape = resto.nGcSolape + 1
-    end
     state.solapeSinDescontarMs = state.solapeSinDescontarMs + gastadoMs
+  end
+  if restoActivo() and resto.activo then
+    resto.sumaGcSolape = resto.sumaGcSolape + gastadoMs
+    resto.nGcSolape = resto.nGcSolape + 1
+    if gastadoMs > 0 then
+      resto.gcSolapeConGasto = resto.gcSolapeConGasto + 1
+    end
   end
   return gastadoMs
 end
@@ -1178,19 +1235,32 @@ function FramePacing.presupuestoPumpSolape(opts)
   return GcSolape.presupuestoPump({
     ahora = clock(), ultimoPresentFin = state.ultimoPresentFin,
     periodoMs = periodoMs, presentEmaMs = state.presentEmaMs,
+    presentUltimoMs = state.presentUltimoMs,
     deuda = deuda, hayPump = true, turnoPump = turno,
     forzadoMs = tonumber(envFlag("POKEPORT_GC_BUDGET_MS")),
   })
 end
 
-function FramePacing.notePumpSolape(ms)
-  if type(ms) ~= "number" or ms <= 0 or ms > 250 then return end
-  state.pumpSolapeUltimoMs = ms
-  state.pumpSolapeEsteFrame = true
-  state.solapeSinDescontarMs = state.solapeSinDescontarMs + ms
+-- Anota el bombeo en solape del fotograma, también con gasto 0
+-- (sin cola, sin ventana o sin turno): así pumpSolape=0,00 con
+-- conteos discrimina "no había cola" de "no se midió". habiaCola
+-- es el hasWork() al decidir, en main.lua.
+function FramePacing.notePumpSolape(ms, habiaCola)
+  if type(ms) ~= "number" or ms < 0 or ms > 250 then return end
+  if ms > 0 then
+    state.pumpSolapeUltimoMs = ms
+    state.pumpSolapeEsteFrame = true
+    state.solapeSinDescontarMs = state.solapeSinDescontarMs + ms
+  end
   if restoActivo() and resto.activo then
     resto.sumaPumpSolape = resto.sumaPumpSolape + ms
     resto.nPumpSolape = resto.nPumpSolape + 1
+    if ms > 0 then
+      resto.pumpSolapeConGasto = resto.pumpSolapeConGasto + 1
+    end
+    if habiaCola then
+      resto.pumpSolapeCola = resto.pumpSolapeCola + 1
+    end
   end
 end
 
@@ -1205,13 +1275,19 @@ end
 -- Trabajo en serie tras present() que noteWork no ve (bombeo de
 -- subida GPU en el wrapper de present): si no entra en la EMA, la
 -- holgura se sobreestima y pump+GC gastan de un hueco que no hay.
+-- También con ms=0 (main.lua anota cada present): pumpTrasPresent
+-- deja de ser sin-dato cuando el bombeo no entra (ya corrió en
+-- solape, sin cola o sin holgura) y pasa a 0,00 medido.
 function FramePacing.noteTrabajoExtra(ms)
-  if type(ms) ~= "number" or ms <= 0 or ms > 250 then return end
+  if type(ms) ~= "number" or ms < 0 or ms > 250 then return end
   if restoActivo() and resto.activo then
     resto.sumaPumpTrasPresent = resto.sumaPumpTrasPresent + ms
     resto.nPump = resto.nPump + 1
+    if ms > 0 then
+      resto.pumpTrasConGasto = resto.pumpTrasConGasto + 1
+    end
   end
-  if state.workEma then
+  if ms > 0 and state.workEma then
     state.workEma = state.workEma + (ms / 1000) * 0.1
   end
 end
