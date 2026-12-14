@@ -2032,7 +2032,7 @@ local function romModel(imp, version, info, ready, locked)
       label = Strings("Re-import ROM"), enabled = true }
   end
   return { state = Strings("No ROM imported"),
-    detail = Strings("The ROM is verified before any files are created. ")
+    detail = Strings("Use the English (USA) ROM. The ROM is verified before any files are created. ")
       .. dropHint,
     label = importLabel, enabled = true }
 end
@@ -2092,6 +2092,88 @@ local function buildRomCard(imp, x, y, w, m, version, mdl, maxH)
       action = romAction(imp, version, mdl),
     })
   end
+  return h
+end
+
+-- Tarjeta en la pestaña GAMES para mostrar archivos requeridos por mods activos
+-- (p. ej. Pokémon Stadium 2 (USA) en inglés para los modelos 3D) sin obligar
+-- al jugador a entrar en la pestaña MODS para descubrirlos.
+local function buildModImportsCard(imp, x, y, w, m, version, maxH)
+  if not imp.mods and imp._ensureMods then
+    imp:_ensureMods()
+  end
+  local missingRows = {}
+  for _, modRow in ipairs(imp.mods or {}) do
+    local enabled = (modRow.enabledByVersion and modRow.enabledByVersion[version] == true)
+      or (modRow.enabledByVersion == nil and modRow.enabled == true)
+    if enabled and modRow.targetsHere ~= false
+        and (tonumber(modRow.missingRequiredImports) or 0) > 0 then
+      for _, r in ipairs(modRow.imports or modRow.requiredImports or {}) do
+        if r.required and not r.present then
+          missingRows[#missingRows + 1] = { mod = modRow, row = r }
+        end
+      end
+    end
+  end
+  if #missingRows == 0 then return 0 end
+
+  local first = missingRows[1]
+  local isStadium2 = first.mod.id == "STADIUM2_IMPORTER"
+  local headline = isStadium2
+    and Strings("3D Models ROM required")
+    or Strings("%s - File required", first.mod.name or first.mod.id)
+  local detail = isStadium2
+    and Strings("Import the English (USA) ROM of Pokemon Stadium 2 (.z64, .n64, or .v64) to play with 3D Pokemon models. Stadium 1 is not required.")
+    or Strings("Import %s (%s) so this mod can load.",
+      first.row.name or first.row.id or "", first.row.file or "")
+  local label = (#missingRows == 1 and isStadium2)
+    and Strings("Import Stadium 2 ROM (English)")
+    or (#missingRows == 1
+      and Strings("Import %s", first.row.name or first.row.file or "file")
+      or Strings("Import required files (%d)", #missingRows))
+
+  local notice = imp.requiredImportNotice
+  if not notice or notice.modId ~= first.mod.id then notice = nil end
+  local noticeText = notice and Strings("%s rejected: %s",
+    first.row.name or first.row.id or "", notice.text or "") or nil
+
+  local pad = math.floor(14 * m.s)
+  local iw = w - 2 * pad
+  local lineH = Kit.textHeight("small")
+  local noticeH = noticeText and (Kit.wrapHeight("small", noticeText, iw, 2) + math.floor(6 * m.s)) or 0
+  local fixedH = pad + Kit.textHeight("button") + math.floor(4 * m.s)
+    + math.floor(10 * m.s) + m.btnH + math.floor(2 * m.s) + noticeH + pad
+  if maxH and maxH < fixedH - math.floor(4 * m.s) then return 0 end
+  local detailLines = 3
+  if maxH then
+    detailLines = math.max(0, math.min(detailLines, math.floor((maxH - fixedH) / lineH)))
+  end
+  local detailH = Kit.wrapHeight("small", detail, iw, detailLines)
+  local h = fixedH + detailH
+
+  Kit.card(x, y, w, h)
+  Theme.strokeRounded(x, y, w, h, PAL.yellow, 0.7, 1, Theme.cardRadius())
+  local cy = y + pad
+  Kit.textBold("button", Kit.ellipsize("button", headline, iw), x + pad, cy, PAL.heading)
+  cy = cy + Kit.textHeight("button") + math.floor(4 * m.s)
+  if detailLines > 0 then
+    cy = cy + Kit.textWrapped("small", detail, x + pad, cy, iw, PAL.detail, detailLines)
+  end
+  if noticeText then
+    cy = cy + math.floor(6 * m.s)
+    cy = cy + Kit.textWrapped("small", noticeText, x + pad, cy, iw, PAL.red, 2)
+  end
+  cy = cy + math.floor(10 * m.s)
+  btn(imp, x + pad, cy, iw, m.btnH, "modimp-" .. first.mod.id, label, {
+    kind = "accent", enabled = true,
+    action = function()
+      if #missingRows == 1 and imp.chooseRequiredImport then
+        imp:chooseRequiredImport(first.mod.id, first.row.id)
+      else
+        imp._modImports = first.mod.id
+      end
+    end,
+  })
   return h
 end
 
@@ -2511,6 +2593,13 @@ local function buildGamePanel(imp, x, y, w, availH, m, version, budgetH)
   local romH = buildRomCard(imp, lx, ly, lw, m, version, mdl,
     m.twoCol and remaining or math.floor(remaining * 0.5))
   if romH > 0 then ly = ly + romH + gap end
+
+  -- Mostrar directamente las ROMs requeridas por mods activos (Stadium 2 3D)
+  -- sin obligar a entrar en MODS para descubrirlas.
+  local modImpAvail = math.max(0, cy + budgetLeft - ly)
+  local modImpH = buildModImportsCard(imp, lx, ly, lw, m, version,
+    m.twoCol and modImpAvail or math.floor(remaining * 0.45))
+  if modImpH > 0 then ly = ly + modImpH + gap end
 
   -- Save slots.  Two columns put them beside the left stack; ONE column
   -- stacks them underneath.  Either way the card is clipped to the room it
