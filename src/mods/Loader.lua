@@ -1665,6 +1665,9 @@ function Loader:_api(mod)
           numThreads = function() return api.numThreads() end,
           resolveChunk = function(_, ...) return api.resolveChunk(...) end,
           resolveFlat = function(_, ...) return api.resolveFlat(...) end,
+          meshTrees = function(_, ...) return api.meshTrees(...) end,
+          scanChunkBounds = function(_, ...) return api.scanChunkBounds(...) end,
+          evalPoseBind = function(_, ...) return api.evalPoseBind(...) end,
           buildAvailable = function()
             local MW = engineRequire("src.mods.MeshWorker")
             return MW ~= nil and MW.buildAvailable() and api.available()

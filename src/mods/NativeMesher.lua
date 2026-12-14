@@ -290,6 +290,93 @@ int32_t tm_mesh_quads_into(const float *corners,
                            size_t verts_cap_floats,
                            uint32_t *idx_out,
                            size_t idx_cap);
+typedef struct TmTreeTemplate {
+  uint32_t v_off;
+  uint32_t v_len;
+  uint32_t i_off;
+  uint32_t i_len;
+} TmTreeTemplate;
+
+typedef struct TmTreePlacement {
+  uint32_t tpl_idx;
+  uint32_t _pad;
+  float    px;
+  float    pz;
+  float    yaw;
+  float    scale;
+  float    yscale;
+  float    u0;
+  float    v0;
+  float    su;
+  float    sv;
+} TmTreePlacement;
+
+int32_t tm_mesh_trees_into(const TmTreeTemplate  *templates,
+                           uint32_t               n_templates,
+                           const float           *tpl_verts,
+                           size_t                 tpl_verts_floats,
+                           const uint32_t        *tpl_indices,
+                           size_t                 n_tpl_indices,
+                           const TmTreePlacement *placements,
+                           uint32_t               n_placements,
+                           float                 *verts_out,
+                           size_t                 verts_cap_floats,
+                           uint8_t               *idx_out,
+                           size_t                 idx_cap_bytes,
+                           uint32_t              *n_verts_out,
+                           uint32_t              *n_idx_out);
+int32_t tm_scan_chunk_bounds(const uint8_t *verts_bytes,
+                             size_t         len_bytes,
+                             uint32_t       n_quads,
+                             float          pad,
+                             float         *out_bounds);
+typedef struct TmBoneTrack {
+  int32_t  parent;
+  int32_t  _pad;
+  double   default_trs[9];
+  uint32_t comp_off[9];
+  uint32_t comp_len[9];
+} TmBoneTrack;
+
+int32_t tm_eval_pose_bind(const TmBoneTrack *bones,
+                          uint32_t           n_bones,
+                          const double      *track_values,
+                          size_t             n_track_values,
+                          int32_t            frame_a,
+                          int32_t            frame_b,
+                          double             alpha,
+                          double             move_break,
+                          double             rot_break,
+                          double            *draw_out,
+                          double            *pivot_out,
+                          size_t             out_cap_doubles,
+                          uint32_t          *static_count_out,
+                          uint32_t          *interp_count_out);
+int32_t tm_skin_part_verts(uint32_t       n_verts,
+                           const double  *pos,
+                           const double  *nrm,
+                           const int32_t *skin,
+                           const double  *draw_mats,
+                           const double  *pivot_mats,
+                           uint32_t       n_bones,
+                           const uint8_t *hidden,
+                           double         root,
+                           uint8_t        skip_norm,
+                           float         *vdata_out,
+                           uint8_t       *vis_out);
+int32_t tm_frustum_cull_aabbs(uint32_t       n_chunks,
+                              const double  *aabbs,
+                              const double  *planes,
+                              const double  *box_bounds,
+                              double         ox,
+                              double         oy,
+                              double         oz,
+                              double         margin,
+                              double         y_min,
+                              uint8_t       *flags_out);
+int32_t tm_pack_instance_matrices(uint32_t       n,
+                                  const double  *mats_row_major,
+                                  float         *verts_out);
 void tm_free_f32(float *ptr, size_t len, size_t cap);
 void tm_free_u32(uint32_t *ptr, size_t len, size_t cap);
 void tm_free_output(TmOutput *out);
@@ -821,6 +908,533 @@ local function fillQuadIndices(nQuads, idxOut)
     return nil, ("tm_fill_quad_indices returned %d"):format(rc)
   end
   return iObj or idxOut
+end
+
+-- Caché débil de plantillas de árboles aplanadas (se construye una sola vez por variante).
+local _tplCache = setmetatable({}, { __mode = "k" })
+local _boundsOut = nil
+
+-- Convierte una plantilla Lua (verts/indices/weights) a cdata plano reutilizable.
+local function packTemplateFlat(ffi, tpl, useShadow, shadowProxy)
+  local tplV = useShadow and (shadowProxy and tpl.shadowVerts or tpl.verts) or tpl.verts
+  local tplI = useShadow and (shadowProxy and tpl.shadowIndices or tpl.solidIndices) or tpl.indices
+  local tplW = useShadow and (shadowProxy and tpl.shadowWeights or tpl.weights) or tpl.weights
+  if type(tplV) ~= "table" or type(tplI) ~= "table" then return nil end
+  local slot = useShadow and (shadowProxy and "sp" or "so") or "m"
+  local bySlot = _tplCache[tpl]
+  if not bySlot then
+    bySlot = {}
+    _tplCache[tpl] = bySlot
+  end
+  local entry = bySlot[slot]
+  if entry and entry.tplV == tplV and entry.tplI == tplI and entry.tplW == tplW then
+    return entry
+  end
+  local nV = #tplV
+  local nI = #tplI
+  local tv = ffi.new("float[?]", math.max(1, nV * 7))
+  for i = 1, nV do
+    local v = tplV[i]
+    local o = (i - 1) * 7
+    tv[o]     = v[1]
+    tv[o + 1] = v[2]
+    tv[o + 2] = v[3]
+    tv[o + 3] = v[4]
+    tv[o + 4] = v[5]
+    tv[o + 5] = v[6] or 0.8
+    tv[o + 6] = (tplW and tplW[i]) or 0
+  end
+  local ti = ffi.new("uint32_t[?]", math.max(1, nI))
+  for i = 1, nI do
+    ti[i - 1] = tplI[i] - 1
+  end
+  entry = { nV = nV, nI = nI, tv = tv, ti = ti, tplV = tplV, tplI = tplI, tplW = tplW }
+  bySlot[slot] = entry
+  return entry
+end
+
+-- Transforma y empaqueta un bucket de árboles/suelo en Rust.
+-- Con `asStrings == true` devuelve `(vStr, iStr, nV, nI)`; si no, `(vByteData, iByteData, wide, nV, nI)`.
+local function meshTrees(placements, useShadow, shadowProxy, asStrings)
+  local okLib, err = checkLib()
+  if not okLib then return nil, err end
+  if type(placements) ~= "table" then return nil, "placements debe ser tabla" end
+  local nP = #placements
+  if nP == 0 then
+    if asStrings then return "", "", 0, 0 end
+    return nil, nil, false, 0, 0
+  end
+  local ffi = ffiOf()
+
+  local uniqList, uniqMap = {}, {}
+  local plBuf = ffi.new("TmTreePlacement[?]", nP)
+  local usedP = 0
+  local totalV, totalI, totalTplV, totalTplI = 0, 0, 0, 0
+
+  for idx = 1, nP do
+    local p = placements[idx]
+    local flat = p and p.tpl and packTemplateFlat(ffi, p.tpl, useShadow, shadowProxy)
+    if flat and flat.nV > 0 and flat.nI > 0 then
+      local tIdx = uniqMap[flat]
+      if not tIdx then
+        tIdx = #uniqList
+        uniqMap[flat] = tIdx
+        uniqList[tIdx + 1] = { flat = flat, vOff = totalTplV, iOff = totalTplI }
+        totalTplV = totalTplV + flat.nV
+        totalTplI = totalTplI + flat.nI
+      end
+      local slot = plBuf[usedP]
+      usedP = usedP + 1
+      slot.tpl_idx = tIdx
+      slot._pad = 0
+      slot.px = p.px
+      slot.pz = p.pz
+      slot.yaw = p.yaw
+      slot.scale = p.scale
+      slot.yscale = p.yscale
+      local uv = p.uv
+      if uv then
+        slot.u0, slot.v0, slot.su, slot.sv = uv[1], uv[2], uv[3], uv[4]
+      else
+        slot.u0, slot.v0, slot.su, slot.sv = 0, 0, 1, 1
+      end
+      totalV = totalV + flat.nV
+      totalI = totalI + flat.nI
+    end
+  end
+
+  if usedP == 0 or totalV <= 0 or totalI <= 0 then
+    if asStrings then return "", "", 0, 0 end
+    return nil, nil, false, 0, 0
+  end
+
+  local nTpls = #uniqList
+  local tplsBuf = ffi.new("TmTreeTemplate[?]", nTpls)
+  local tplVertsBuf = ffi.new("float[?]", totalTplV * 7)
+  local tplIdxBuf = ffi.new("uint32_t[?]", totalTplI)
+  for k = 1, nTpls do
+    local u = uniqList[k]
+    local f = u.flat
+    tplsBuf[k - 1].v_off = u.vOff
+    tplsBuf[k - 1].v_len = f.nV
+    tplsBuf[k - 1].i_off = u.iOff
+    tplsBuf[k - 1].i_len = f.nI
+    ffi.copy(tplVertsBuf + u.vOff * 7, f.tv, f.nV * 7 * 4)
+    ffi.copy(tplIdxBuf + u.iOff, f.ti, f.nI * 4)
+  end
+
+  local wide = totalV > 65535
+  local elemBytes = wide and 4 or 2
+  local vPtr, vCap, vObj, e1
+  local iPtr, iCap, iObj, e2
+  if asStrings then
+    vObj = ffi.new("float[?]", totalV * 6)
+    iObj = ffi.new("uint8_t[?]", totalI * elemBytes)
+    vPtr, vCap = vObj, totalV * 6
+    iPtr, iCap = iObj, totalI * elemBytes
+  else
+    vPtr, vCap, vObj, e1 = outBuf(nil, totalV * 6, 4, "float")
+    if not vPtr then return nil, e1 end
+    iPtr, iCap, iObj, e2 = outBuf(nil, totalI * elemBytes, 1, "uint8_t")
+    if not iPtr then
+      if vObj and vObj.release then vObj:release() end
+      return nil, e2
+    end
+  end
+
+  local outNV = ffi.new("uint32_t[1]")
+  local outNI = ffi.new("uint32_t[1]")
+  local rc = okLib.tm_mesh_trees_into(
+    tplsBuf, nTpls, tplVertsBuf, totalTplV * 7, tplIdxBuf, totalTplI,
+    plBuf, usedP, vPtr, vCap, iPtr, iCap, outNV, outNI)
+  if rc < 0 then
+    if not asStrings then
+      if vObj and vObj.release then vObj:release() end
+      if iObj and iObj.release then iObj:release() end
+    end
+    return nil, ("tm_mesh_trees_into devolvió %d"):format(rc)
+  end
+
+  if asStrings then
+    return ffi.string(vObj, outNV[0] * 24), ffi.string(iObj, outNI[0] * elemBytes), outNV[0], outNI[0]
+  end
+  return vObj, iObj, wide, outNV[0], outNI[0]
+end
+
+-- Escanea [x0, z0, x1, z1] sobre bytes de un chunk (96 B/quad) directamente en C.
+local function scanChunkBounds(bytes, nQuads, pad, offsetBytes)
+  local okLib, err = checkLib()
+  if not okLib then return nil, err end
+  if type(nQuads) ~= "number" or nQuads <= 0 then return nil, "nQuads inválido" end
+  local off = tonumber(offsetBytes) or 0
+  if off < 0 then return nil, "offset negativo" end
+  local ffi = ffiOf()
+  local ptr, avail
+  if isByteData(bytes) then
+    local sz = dataSize(bytes)
+    if not sz or off >= sz then return nil, "fuera de rango" end
+    local raw = dataPtr(bytes, "const uint8_t")
+    if not raw then return nil, "sin puntero FFI" end
+    ptr = raw + off
+    avail = sz - off
+  elseif type(bytes) == "string" then
+    local sz = #bytes
+    if off >= sz then return nil, "fuera de rango" end
+    ptr = ffi.cast("const uint8_t *", bytes) + off
+    avail = sz - off
+  else
+    return nil, "entrada debe ser ByteData o string"
+  end
+  if not _boundsOut then _boundsOut = ffi.new("float[4]") end
+  local rc = okLib.tm_scan_chunk_bounds(ptr, avail, nQuads, pad or 0, _boundsOut)
+  if rc ~= 0 then
+    return nil, ("tm_scan_chunk_bounds devolvió %d"):format(rc)
+  end
+  return _boundsOut[0], _boundsOut[1], _boundsOut[2], _boundsOut[3]
+end
+
+-- Caché débil de esqueletos y pistas aplanadas por (model, animIndex).
+local _skelCache = setmetatable({}, { __mode = "k" })
+local _poseDrawBuf, _posePivotBuf, _poseOutCap = nil, nil, 0
+local _poseNsOut, _poseNiOut = nil, nil
+
+local function buildSkeletonEntry(ffi, model, animIndex)
+  local bones = type(model) == "table" and model.bones
+  if type(bones) ~= "table" or #bones == 0 then return { invalid = true } end
+  local nB = #bones
+  for i = 1, nB do
+    local p = bones[i] and bones[i].parent or -1
+    if p < -1 or p >= i - 1 then
+      return { invalid = true }
+    end
+  end
+
+  local anim = animIndex and model.anims and model.anims[animIndex] or nil
+  local tracks = anim and anim.tracks or nil
+
+  -- Primera pasada: contar valores totales para dimensionar track_values exacto.
+  local totalVals = 0
+  for i = 1, nB do
+    local tr = tracks and tracks[i]
+    if type(tr) == "table" then
+      for _, grp in ipairs({ tr.t, tr.r, tr.s }) do
+        if type(grp) == "table" then
+          for ax = 1, 3 do
+            local c = grp[ax]
+            if type(c) == "number" then
+              totalVals = totalVals + 1
+            elseif type(c) == "table" and #c > 0 then
+              totalVals = totalVals + #c
+            end
+          end
+        end
+      end
+    end
+  end
+
+  local bonesBuf = ffi.new("TmBoneTrack[?]", nB)
+  local valsBuf = ffi.new("double[?]", math.max(1, totalVals))
+  local cursor = 0
+  local nan = 0 / 0
+
+  for i = 1, nB do
+    local b = bones[i]
+    local slot = bonesBuf[i - 1]
+    slot.parent = b.parent or -1
+    slot._pad = 0
+    local bt, br, bs = b.t, b.r, b.s
+    slot.default_trs[0] = (bt and tonumber(bt[1])) or 0
+    slot.default_trs[1] = (bt and tonumber(bt[2])) or 0
+    slot.default_trs[2] = (bt and tonumber(bt[3])) or 0
+    slot.default_trs[3] = (br and tonumber(br[1])) or 0
+    slot.default_trs[4] = (br and tonumber(br[2])) or 0
+    slot.default_trs[5] = (br and tonumber(br[3])) or 0
+    slot.default_trs[6] = (bs and tonumber(bs[1])) or 1
+    slot.default_trs[7] = (bs and tonumber(bs[2])) or 1
+    slot.default_trs[8] = (bs and tonumber(bs[3])) or 1
+
+    local tr = tracks and tracks[i]
+    local grps = tr and { tr.t, tr.r, tr.s } or nil
+    for gIdx = 1, 3 do
+      local grp = grps and grps[gIdx] or nil
+      for ax = 1, 3 do
+        local compIdx = (gIdx - 1) * 3 + (ax - 1)
+        local c = type(grp) == "table" and grp[ax] or nil
+        if type(c) == "number" then
+          slot.comp_off[compIdx] = cursor
+          slot.comp_len[compIdx] = 1
+          valsBuf[cursor] = c
+          cursor = cursor + 1
+        elseif type(c) == "table" and #c > 0 then
+          local clen = #c
+          slot.comp_off[compIdx] = cursor
+          slot.comp_len[compIdx] = clen
+          for f = 1, clen do
+            valsBuf[cursor + f - 1] = tonumber(c[f]) or nan
+          end
+          cursor = cursor + clen
+        else
+          slot.comp_off[compIdx] = 0
+          slot.comp_len[compIdx] = 0
+        end
+      end
+    end
+  end
+
+  return {
+    invalid = false,
+    nB = nB,
+    bonesBuf = bonesBuf,
+    valsBuf = valsBuf,
+    totalVals = totalVals,
+    bonesRef = bones,
+    animRef = anim,
+  }
+end
+
+-- Evalúa pose interpolada + jerarquía de matrices draw/pivot en Rust.
+-- Escribe directamente en las tablas planas reutilizables `outDrawFlat` y `outPivotFlat`.
+local function evalPoseBind(model, animIndex, frameA, frameB, alpha, moveBreak, rotBreak, outDrawFlat, outPivotFlat)
+  local okLib, err = checkLib()
+  if not okLib then return false, err end
+  if type(model) ~= "table" or type(outDrawFlat) ~= "table" or type(outPivotFlat) ~= "table" then
+    return false, "argumentos inválidos"
+  end
+  local ffi = ffiOf()
+  local key = animIndex or false
+  local byAnim = _skelCache[model]
+  if not byAnim then
+    byAnim = {}
+    _skelCache[model] = byAnim
+  end
+  local entry = byAnim[key]
+  local curAnim = animIndex and model.anims and model.anims[animIndex] or nil
+  if not entry or entry.bonesRef ~= model.bones or entry.animRef ~= curAnim then
+    entry = buildSkeletonEntry(ffi, model, animIndex)
+    byAnim[key] = entry
+  end
+  if entry.invalid then return false, "esqueleto no elegible" end
+
+  local need = entry.nB * 12
+  if _poseOutCap < need then
+    _poseOutCap = need
+    _poseDrawBuf = ffi.new("double[?]", _poseOutCap)
+    _posePivotBuf = ffi.new("double[?]", _poseOutCap)
+  end
+  if not _poseNsOut then
+    _poseNsOut = ffi.new("uint32_t[1]")
+    _poseNiOut = ffi.new("uint32_t[1]")
+  end
+
+  local rc = okLib.tm_eval_pose_bind(
+    entry.bonesBuf, entry.nB, entry.valsBuf, entry.totalVals,
+    frameA or 0, frameB or 0, alpha or 0, moveBreak or -1, rotBreak or 16384,
+    _poseDrawBuf, _posePivotBuf, _poseOutCap, _poseNsOut, _poseNiOut)
+  if rc ~= 0 then
+    return false, ("tm_eval_pose_bind devolvió %d"):format(rc)
+  end
+
+  for k = 0, need - 1 do
+    outDrawFlat[k + 1] = _poseDrawBuf[k]
+    outPivotFlat[k + 1] = _posePivotBuf[k]
+  end
+  for k = need + 1, #outDrawFlat do
+    outDrawFlat[k] = nil
+    outPivotFlat[k] = nil
+  end
+  return true, tonumber(_poseNsOut[0]), tonumber(_poseNiOut[0])
+end
+
+-- Cachés débiles y scratch reutilizables para skinning CPU de partes (Fase 3).
+local _skinPrimCache = setmetatable({}, { __mode = "k" })
+local _skinDrawBuf, _skinPivotBuf, _skinMatCap = nil, nil, 0
+local _skinHiddenBuf, _skinHiddenCap = nil, 0
+local _skinVisBuf, _skinVisCap = nil, 0
+
+local function skinPrimEntry(ffi, prim)
+  local entry = _skinPrimCache[prim]
+  local nv = tonumber(prim.nverts) or 0
+  if entry and entry.nverts == nv and entry.posRef == prim.pos
+      and entry.nrmRef == prim.nrm and entry.skinRef == prim.skin then
+    return entry
+  end
+  if nv <= 0 or type(prim.pos) ~= "table" or type(prim.nrm) ~= "table"
+      or type(prim.skin) ~= "table" then
+    entry = { invalid = true, nverts = nv, posRef = prim.pos,
+              nrmRef = prim.nrm, skinRef = prim.skin }
+    _skinPrimCache[prim] = entry
+    return entry
+  end
+  local posBuf = ffi.new("double[?]", nv * 3)
+  local nrmBuf = ffi.new("double[?]", nv * 3)
+  local skinBuf = ffi.new("int32_t[?]", nv)
+  local pPos, pNrm, pSkin = prim.pos, prim.nrm, prim.skin
+  for i = 0, nv * 3 - 1 do
+    posBuf[i] = pPos[i + 1] or 0
+    nrmBuf[i] = pNrm[i + 1] or 0
+  end
+  for i = 0, nv - 1 do
+    skinBuf[i] = pSkin[i + 1] or 0
+  end
+  entry = {
+    invalid = false,
+    nverts = nv,
+    posBuf = posBuf,
+    nrmBuf = nrmBuf,
+    skinBuf = skinBuf,
+    posRef = pPos,
+    nrmRef = pNrm,
+    skinRef = pSkin,
+  }
+  _skinPrimCache[prim] = entry
+  return entry
+end
+
+-- Skinning CPU directo sobre `vptr` (float* de LÖVE ByteData, 12 floats/vértice).
+-- Mantiene 0 asignaciones en régimen y rellena optionalmente `outVisible`.
+local function skinPartVerts(prim, matsFlat, pivotsFlat, hidden, root, skipNorm, vptr, outVisible)
+  local okLib, err = checkLib()
+  if not okLib then return false, err end
+  if type(prim) ~= "table" or type(matsFlat) ~= "table"
+      or type(pivotsFlat) ~= "table" or vptr == nil then
+    return false, "argumentos inválidos"
+  end
+  local nFlat = #matsFlat
+  if nFlat < 12 or nFlat % 12 ~= 0 then
+    return false, "matsFlat inválido"
+  end
+  local nBones = nFlat / 12
+  local ffi = ffiOf()
+  local entry = skinPrimEntry(ffi, prim)
+  if entry.invalid then return false, "prim no elegible" end
+  local nv = entry.nverts
+
+  if _skinMatCap < nFlat then
+    _skinMatCap = nFlat
+    _skinDrawBuf = ffi.new("double[?]", _skinMatCap)
+    _skinPivotBuf = ffi.new("double[?]", _skinMatCap)
+  end
+  for i = 0, nFlat - 1 do
+    _skinDrawBuf[i] = matsFlat[i + 1] or 0
+    _skinPivotBuf[i] = pivotsFlat[i + 1] or _skinDrawBuf[i]
+  end
+
+  local hiddenPtr = nil
+  if type(hidden) == "table" then
+    if _skinHiddenCap < nBones then
+      _skinHiddenCap = nBones
+      _skinHiddenBuf = ffi.new("uint8_t[?]", _skinHiddenCap)
+    end
+    for sb = 0, nBones - 1 do
+      _skinHiddenBuf[sb] = (hidden[sb] == false) and 0 or 1
+    end
+    hiddenPtr = _skinHiddenBuf
+  end
+
+  local visPtr = nil
+  if type(outVisible) == "table" then
+    if _skinVisCap < nv then
+      _skinVisCap = nv
+      _skinVisBuf = ffi.new("uint8_t[?]", _skinVisCap)
+    end
+    visPtr = _skinVisBuf
+  end
+
+  local vPtrF = ffi.cast("float*", vptr)
+  local rc = okLib.tm_skin_part_verts(
+    nv, entry.posBuf, entry.nrmBuf, entry.skinBuf,
+    _skinDrawBuf, _skinPivotBuf, nBones, hiddenPtr,
+    root or 1, skipNorm and 1 or 0, vPtrF, visPtr)
+  if rc ~= 0 then
+    return false, ("tm_skin_part_verts devolvió %d"):format(rc)
+  end
+  if visPtr ~= nil then
+    for i = 1, nv do
+      outVisible[i] = (visPtr[i - 1] ~= 0)
+    end
+  end
+  return true
+end
+
+-- Culling AABB + frustum en lote (Fase 3) sobre tabla/FFI de chunks.
+local _cullAabbBuf, _cullFlagsBuf, _cullCap = nil, nil, 0
+local _cullPlanesBuf = nil
+local _cullBoxBuf = nil
+
+local function frustumCullAabbs(chunks, planes, box, ox, oy, oz, margin, yMin, outFlags)
+  local okLib, err = checkLib()
+  if not okLib then return false, err end
+  local nc = type(chunks) == "table" and #chunks or 0
+  if nc == 0 then return true end
+  local ffi = ffiOf()
+  if _cullCap < nc then
+    _cullCap = nc
+    _cullAabbBuf = ffi.new("double[?]", _cullCap * 5)
+    _cullFlagsBuf = ffi.new("uint8_t[?]", _cullCap)
+  end
+  for i = 1, nc do
+    local ch = chunks[i]
+    local b = (i - 1) * 5
+    _cullAabbBuf[b] = ch.x0 or 0
+    _cullAabbBuf[b + 1] = ch.z0 or 0
+    _cullAabbBuf[b + 2] = ch.x1 or 0
+    _cullAabbBuf[b + 3] = ch.z1 or 0
+    _cullAabbBuf[b + 4] = ch.ymax or 0
+  end
+  local pPtr = nil
+  if type(planes) == "table" and #planes >= 6 then
+    if not _cullPlanesBuf then _cullPlanesBuf = ffi.new("double[24]") end
+    for pi = 1, 6 do
+      local pl = planes[pi]
+      local pb = (pi - 1) * 4
+      _cullPlanesBuf[pb] = pl[1] or 0
+      _cullPlanesBuf[pb + 1] = pl[2] or 0
+      _cullPlanesBuf[pb + 2] = pl[3] or 0
+      _cullPlanesBuf[pb + 3] = pl[4] or 0
+    end
+    pPtr = _cullPlanesBuf
+  end
+  local bPtr = nil
+  if type(box) == "table" then
+    if not _cullBoxBuf then _cullBoxBuf = ffi.new("double[4]") end
+    _cullBoxBuf[0] = box[1] or 0
+    _cullBoxBuf[1] = box[2] or 0
+    _cullBoxBuf[2] = box[3] or 0
+    _cullBoxBuf[3] = box[4] or 0
+    bPtr = _cullBoxBuf
+  end
+  local rc = okLib.tm_frustum_cull_aabbs(
+    nc, _cullAabbBuf, pPtr, bPtr, ox or 0, oy or 0, oz or 0,
+    margin or 32, yMin or -128, _cullFlagsBuf)
+  if rc ~= 0 then return false, ("tm_frustum_cull_aabbs devolvió %d"):format(rc) end
+  if type(outFlags) == "table" then
+    for i = 1, nc do outFlags[i] = _cullFlagsBuf[i - 1] end
+  end
+  return true
+end
+
+local _packMatBuf, _packMatCap = nil, 0
+local function packInstanceMatrices(matrices, vertsPtr, n)
+  local okLib, err = checkLib()
+  if not okLib then return false, err end
+  local count = n or (type(matrices) == "table" and #matrices or 0)
+  if count == 0 or vertsPtr == nil then return false, "argumentos inválidos" end
+  local ffi = ffiOf()
+  local need = count * 16
+  if _packMatCap < need then
+    _packMatCap = need
+    _packMatBuf = ffi.new("double[?]", _packMatCap)
+  end
+  for i = 1, count do
+    local m = matrices[i]
+    local b = (i - 1) * 16
+    for j = 1, 16 do
+      _packMatBuf[b + j - 1] = m[j] or 0
+    end
+  end
+  local rc = okLib.tm_pack_instance_matrices(count, _packMatBuf, ffi.cast("float*", vertsPtr))
+  if rc ~= 0 then return false, ("tm_pack_instance_matrices devolvió %d"):format(rc) end
+  return true
 end
 
 local function maxQuads(w, h)
@@ -1882,6 +2496,12 @@ NativeMesher.api = {
   numThreads = numThreads,
   resolveChunk = resolveChunk,
   resolveFlat = resolveFlat,
+  meshTrees = meshTrees,
+  scanChunkBounds = scanChunkBounds,
+  evalPoseBind = evalPoseBind,
+  skinPartVerts = skinPartVerts,
+  frustumCullAabbs = frustumCullAabbs,
+  packInstanceMatrices = packInstanceMatrices,
 }
 
 return NativeMesher
