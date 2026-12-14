@@ -6720,90 +6720,95 @@ function OverworldState:drawWorld()
 
   if pipelineId then
     -- === PIPELINE PATH: a mod owns the world pass. ======================
-    -- It renders terrain and characters however it likes and hands back one
-    -- window-resolution image; the field FX stay ordinary 2D draws
-    -- composited on top by ctx.drawFx, each anchored to where its ground
-    -- point projects under the pipeline's own camera.  That is the direct
-    -- analogue of what :billboard does for tilt, and it keeps exactly one
-    -- copy of every effect: the closures above are the ones that run.
+    -- Se reutiliza el paquete de contexto/clausuras en self._pipeState para
+    -- no asignar ~12 clausuras ni tablas nuevas por cada fotograma.
     local _, _, pw, ph = Game.renderer:playfieldRect()
     local pscale = Zoom.scale(Game.renderer:fitScale())
-    -- the mod-facing ctx.fx draw bodies take no arguments
-    local fxHealFn = function() return fxHeal(self, cam) end
-    local fxDustFn = function() return fxDust(self, cam) end
-    local fxCutTreeFn = function() return fxCutTree(self, cam) end
-    local fxEmoteFn = function() return fxEmote(self, cam) end
-    local fxBirdFn = function() return fxBird(self, cam) end
-    local fxRodFn = function() return fxRod(self, cam) end
-    local ctx = {
-      state = self, cam = cam, vw = vw, vh = vh, bgY = bgY,
-      width = pw, height = ph, scale = pscale,
-      level = Pipelines.level(pipelineId),
-      -- the SGB world palette a map draws under; nil in the true-colour
-      -- modes, whose art is already baked (and must not be re-mapped)
-      paletteFor = function(map)
+    local ps = self._pipeState
+    if not ps then
+      local pipeState = { self = self, cam = cam }
+      local fx = {
+        heal = function() return fxHeal(self, pipeState.cam) end,
+        dust = function() return fxDust(self, pipeState.cam) end,
+        cutTree = function() return fxCutTree(self, pipeState.cam) end,
+        emote = function() return fxEmote(self, pipeState.cam) end,
+        bird = function() return fxBird(self, pipeState.cam) end,
+        rod = function() return fxRod(self, pipeState.cam) end,
+      }
+      local function paletteForFn(map)
         return PaletteFX.pal(Game.data, self:paletteNameFor(map or self.map))
-      end,
-      spriteColors = function(map)
+      end
+      local function spriteColorsFn(map)
         if PaletteFX.usesGbcPack() then return nil end
         return PaletteFX.pal(Game.data, self:paletteNameFor(map or self.map))
-      end,
-      fx = { heal = fxHealFn, dust = fxDustFn, cutTree = fxCutTreeFn,
-             emote = fxEmoteFn, bird = fxBirdFn, rod = fxRodFn },
-    }
-    -- Draw every active field FX into the finished scene.  `project(wx, wy)`
-    -- maps a world point to canvas pixels (nil when it is behind the
-    -- camera) and `scale` is canvas pixels per world pixel; the pipeline
-    -- owns the camera, this owns where each effect belongs and how the
-    -- closures' flat coordinates are slid onto the projected anchor.
-    -- Deliberately unscaled by depth, like :billboard: an effect keeps its
-    -- crisp authored size and only its anchor moves.
-    ctx.drawFx = function(project, scale)
-      scale = scale or pscale
-      local colors = ctx.spriteColors()
-      local function at(drawFn, wx, wy)
+      end
+      local ctx = {
+        state = self, cam = cam, vw = vw, vh = vh, bgY = bgY,
+        width = pw, height = ph, scale = pscale,
+        level = Pipelines.level(pipelineId),
+        paletteFor = paletteForFn,
+        spriteColors = spriteColorsFn,
+        fx = fx,
+      }
+      local function atFx(drawFn, wx, wy)
         if not drawFn then return end
-        local sx, sy = project(wx, wy)
-        if not sx then return end          -- behind the camera
+        local sx, sy = pipeState.fxProject(wx, wy)
+        if not sx then return end
+        local colors = pipeState.fxColors
         local shader = colors and PaletteFX.shader() or nil
         if shader then
           PaletteFX.sendColors(shader, colors)
           love.graphics.setShader(shader)
         end
-        -- the closures draw relative to the flat foot; slide that onto the
-        -- projected anchor, in world-pixel units inside the scaled transform
-        local fx, fy = wx - cam.x, wy - cam.y
+        local c = pipeState.cam
+        local sc = pipeState.fxScale
+        local fxOff, fyOff = wx - c.x, wy - c.y
         love.graphics.push()
-        love.graphics.scale(scale, scale)
-        love.graphics.translate(sx / scale - fx, sy / scale - fy)
+        love.graphics.scale(sc, sc)
+        love.graphics.translate(sx / sc - fxOff, sy / sc - fyOff)
         drawFn()
         love.graphics.pop()
         if shader then love.graphics.setShader() end
       end
-      withOverrideMirror(function()
-        -- ground-hugging effects sit on the cell they belong to
+      local function drawFxMirrorFn()
         if self.dustAnim then
           local da = self.dustAnim
-          at(fxDustFn, da.x * 16 + 8 + (da.ox or 0), da.y * 16 + 8 + (da.oy or 0))
+          atFx(fx.dust, da.x * 16 + 8 + (da.ox or 0), da.y * 16 + 8 + (da.oy or 0))
         end
         if self.cutAnim then
-          at(fxCutTreeFn, self.cutAnim.x * 16 + 8, self.cutAnim.y * 16 + 16)
+          atFx(fx.cutTree, self.cutAnim.x * 16 + 8, self.cutAnim.y * 16 + 16)
         end
         if self.healAnim then
-          at(fxHealFn, self.healAnim.px + 8, self.healAnim.py + 16)
+          atFx(fx.heal, self.healAnim.px + 8, self.healAnim.py + 16)
         end
-        -- standing effects anchor at the foot of whoever they belong to
         if self.emote and self.emote.npc then
-          at(fxEmoteFn, self.emote.npc.px + 8, self.emote.npc.py + 16)
+          atFx(fx.emote, self.emote.npc.px + 8, self.emote.npc.py + 16)
         end
         if self.flyAnim then
-          at(fxBirdFn, self.player.px + 8, self.player.py + 16)
+          atFx(fx.bird, self.player.px + 8, self.player.py + 16)
         end
         if self.fishing then
-          at(fxRodFn, self.player.px + 8, self.player.py + 16)
+          atFx(fx.rod, self.player.px + 8, self.player.py + 16)
         end
-      end)
+      end
+      ctx.drawFx = function(project, scale)
+        pipeState.fxProject = project
+        pipeState.fxScale = scale or pipeState.pscale
+        pipeState.fxColors = ctx.spriteColors()
+        withOverrideMirror(drawFxMirrorFn)
+      end
+      pipeState.spriteColorsFn = spriteColorsFn
+      pipeState.ctx = ctx
+      self._pipeState = pipeState
+      ps = pipeState
     end
+    ps.cam = cam
+    ps.pscale = pscale
+    local ctx = ps.ctx
+    ctx.cam, ctx.vw, ctx.vh, ctx.bgY = cam, vw, vh, bgY
+    ctx.width, ctx.height, ctx.scale = pw, ph, pscale
+    ctx.level = Pipelines.level(pipelineId)
+    ctx.spriteColors = ps.spriteColorsFn
     override = Pipelines.drawWorld(pipelineId, ctx)
     -- world post-processes (a miniature-diorama blur, a colour grade) fold
     -- over the finished scene here, so they never touch the UI drawn on top
