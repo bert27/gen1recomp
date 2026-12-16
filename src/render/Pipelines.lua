@@ -115,13 +115,42 @@ end
 -- frame must not take the frame with it: the pipeline is marked broken,
 -- attributed once, and treated as absent from then on -- which degrades to
 -- the vanilla 2D path rather than a black screen.
+-- Reintento acotado: un error de una sola vez (p. ej. un log defectuoso
+-- cuyo testigo ya quedo marcado antes de lanzar) no debe dejar el juego
+-- en 2D toda la sesion. Se reintenta a los 5 s, como mucho 3 veces; si el
+-- error persiste, se desactiva como antes. Cada reintento fallido cuesta
+-- un fotograma degradado cada 5 s, no un bucle por fotograma.
+local brokenAt = {}
+local brokenTries = {}
 local function guard(id, fn, ...)
-  if broken[id] then return nil end
+  if broken[id] then
+    local ahora = (love and love.timer and love.timer.getTime
+                   and love.timer.getTime()) or os.clock()
+    if (brokenTries[id] or 0) >= 3 or ahora - (brokenAt[id] or 0) < 5 then
+      return nil
+    end
+    broken[id] = nil
+    Logger.warn("render pipeline %s retrying after failure (try %d/3)",
+                id, (brokenTries[id] or 0) + 1)
+  end
   local ok, result = pcall(fn, ...)
-  if ok then return result end
+  if ok then
+    if brokenTries[id] then
+      Logger.warn("render pipeline %s recovered after %d failed tr%s",
+                  id, brokenTries[id], brokenTries[id] == 1 and "y" or "ies")
+      brokenTries[id] = nil
+      brokenAt[id] = nil
+    end
+    return result
+  end
   broken[id] = true
-  Logger.error("render pipeline %s failed: %s -- disabled for this session",
-               id, tostring(result))
+  brokenTries[id] = (brokenTries[id] or 0) + 1
+  brokenAt[id] = (love and love.timer and love.timer.getTime
+                  and love.timer.getTime()) or os.clock()
+  Logger.error("render pipeline %s failed: %s -- %s",
+               id, tostring(result),
+               brokenTries[id] >= 3 and "disabled for this session"
+                 or "will retry in 5s")
   Runtime.reportError(ownerOf(id), "render pipeline failed: " .. tostring(result))
   return nil
 end

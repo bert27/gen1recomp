@@ -1935,10 +1935,33 @@ function Loader:_api(mod)
       list[#list + 1] = { since = since, apply = fn }
       return fn
     end },
+    -- Un log nunca debe tumbar un render pipeline: fmt nil (o la llamada
+    -- con punto mod.log.info("...") sin self, que desplaza los argumentos)
+    -- concatenaba nil y el guard de Pipelines desactivaba el 3D toda la
+    -- sesion (2026-12-16 08:51:21, terrarium_voxel). Se normaliza aqui,
+    -- en la fuente canonica, para todos los mods.
     log = {
-      info = function(_, fmt, ...) Logger.info("[%s] " .. fmt, modId, ...) end,
-      warn = function(_, fmt, ...) Logger.warn("[%s] " .. fmt, modId, ...) end,
-      error = function(_, fmt, ...) Logger.error("[%s] " .. fmt, modId, ...) end,
+      info = function(self, fmt, ...)
+        if type(self) == "string" then
+          Logger.info("[%s] " .. self, modId, fmt, ...)
+          return
+        end
+        Logger.info("[%s] " .. tostring(fmt), modId, ...)
+      end,
+      warn = function(self, fmt, ...)
+        if type(self) == "string" then
+          Logger.warn("[%s] " .. self, modId, fmt, ...)
+          return
+        end
+        Logger.warn("[%s] " .. tostring(fmt), modId, ...)
+      end,
+      error = function(self, fmt, ...)
+        if type(self) == "string" then
+          Logger.error("[%s] " .. self, modId, fmt, ...)
+          return
+        end
+        Logger.error("[%s] " .. tostring(fmt), modId, ...)
+      end,
     },
   }
   self.exports[modId] = api.exports
