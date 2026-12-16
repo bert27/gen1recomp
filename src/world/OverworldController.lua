@@ -951,6 +951,24 @@ end
 
 -- the deferred half of the seam re-seed armed in setMap (#1755): the cart's
 -- connected map has no sprites to be seen snapping -- home/overworld.asm:2133
+--
+-- «Fuera de cámara» tiene que probarlo la vista que de verdad se dibuja.
+-- Con un pipeline de mundo 3D activo y zoom alejado se ve mucho más mapa
+-- que el rectángulo 2D de worldViewSize (+16 px): decidir solo con ese
+-- rectángulo teletransportaba a su ancla NPC que el jugador estaba viendo
+-- (causa B, sesión 2026-12-16). Contrato genérico con los mods:
+--   hook "world.visible_bounds"(ctx) ->
+--     { x0, y0, x1, y1 }  caja visible real en px de mundo del mapa
+--                         actual (mismas coordenadas que cam.x / npc.px
+--                         + offset de vecino); el motor la copia al momento
+--     "vanilla"           llamando a next(ctx): la vista 2D manda
+--     false, motivo       hay vista ampliada pero no se puede probar
+--                         dónde acaba: fail-closed, no se reinicia a nadie
+-- Sin hook pero con pipeline de mundo activo también es fail-closed (ese
+-- pipeline ve más que el rectángulo 2D y no expone su caja). Sin pipeline
+-- ni hook, el rectángulo 2D sí es la pantalla y manda como siempre.
+-- Además del origen se comprueba el destino: si el ancla está en pantalla
+-- tampoco se reinicia, o el NPC aparecería de golpe en su puesto.
 function OverworldState:applyPendingSpawnResets()
   -- setMap is the only place that arms a re-seed; nothing armed since the
   -- last scan came up empty -> no pool walk this frame
@@ -968,25 +986,141 @@ function OverworldState:applyPendingSpawnResets()
     self.spawnResetsArmed = nil
     return
   end
+  for _, mv in ipairs(self.scriptMoves or {}) do due[mv.entity] = nil end
+  for entity in pairs(self.marchers or {}) do due[entity] = nil end
+  if not next(due) then return end
+
+  -- Posición dibujada de cada NPC debido, en px de mundo del mapa actual.
+  -- Un debido que no está ni en npcs ni en ghosts no se está dibujando
+  -- (oculto por toggle o su mapa ya no es vecino): reiniciarlo no se ve.
+  local drawn = {}
+  for _, npc in ipairs(self.npcs or {}) do
+    if due[npc] then drawn[npc] = { ox = 0, oy = 0 } end
+  end
+  for _, g in ipairs(self.ghosts or {}) do
+    if due[g.npc] and not drawn[g.npc] then
+      drawn[g.npc] = { ox = g.ox or 0, oy = g.oy or 0 }
+    end
+  end
+
   local cam = self.camera
   local vw, vh = Game.renderer:worldViewSize()
-  local function onCamera(px, py)
+  local function onVanillaCamera(px, py)
     return px + 16 > cam.x - 16 and px < cam.x + vw + 16
        and py + 16 > cam.y - 16 and py < cam.y + vh + 16
   end
-  for _, mv in ipairs(self.scriptMoves or {}) do due[mv.entity] = nil end
-  for entity in pairs(self.marchers or {}) do due[entity] = nil end
-  for _, npc in ipairs(self.npcs or {}) do
-    if due[npc] and onCamera(npc.px, npc.py) then due[npc] = nil end
-  end
-  for _, g in ipairs(self.ghosts or {}) do
-    if due[g.npc] and onCamera(g.npc.px + g.ox, g.npc.py + g.oy) then
-      due[g.npc] = nil
+
+  -- Qué testigo prueba «fuera de vista» este fotograma: "vanilla",
+  -- "caja" (con box copiada) o "sin_prueba" (fail-closed).
+  local testigo, box, motivoSinPrueba = "vanilla", nil, nil
+  local anyDrawn = next(drawn) ~= nil
+  if anyDrawn and Runtime.wantsHook("world.visible_bounds") then
+    local ctx = {
+      mapId = self.map and self.map.id,
+      camX = cam.x, camY = cam.y, viewW = vw, viewH = vh,
+      playerCellX = self.player and self.player.cellX,
+      playerCellY = self.player and self.player.cellY,
+    }
+    local res, motivo = Runtime.call("world.visible_bounds",
+      function() return "vanilla" end, ctx)
+    if res == "vanilla" then
+      testigo = "vanilla"
+    elseif type(res) == "table"
+        and type(res[1]) == "number" and type(res[2]) == "number"
+        and type(res[3]) == "number" and type(res[4]) == "number"
+        and res[1] == res[1] and res[2] == res[2]
+        and res[3] == res[3] and res[4] == res[4]
+        and res[3] > res[1] and res[4] > res[2] then
+      testigo = "caja"
+      box = { res[1], res[2], res[3], res[4] }
+    else
+      testigo = "sin_prueba"
+      motivoSinPrueba = tostring(motivo or "caja_ausente_o_invalida")
     end
+  elseif Pipelines.worldPipeline() then
+    testigo = "sin_prueba"
+    motivoSinPrueba = "pipeline_mundo_sin_caja_expuesta"
   end
+
+  -- Margen sobre la caja real: cuerpo del NPC + avance de cámara entre
+  -- fotogramas (el mismo criterio de 48 px de la agenda de wilds).
+  local MARGEN_CAJA_PX = 48
+  local function onCamera(px, py)
+    if testigo == "caja" then
+      return px + 16 > box[1] - MARGEN_CAJA_PX and px < box[3] + MARGEN_CAJA_PX
+         and py + 16 > box[2] - MARGEN_CAJA_PX and py < box[4] + MARGEN_CAJA_PX
+    end
+    return onVanillaCamera(px, py)
+  end
+
+  local function ahora()
+    if love and love.timer and love.timer.getTime then
+      local ok, t = pcall(love.timer.getTime)
+      if ok and type(t) == "number" then return t end
+    end
+    return os.clock()
+  end
+  -- Log discriminante [npc-ancla]: una línea por reinicio y una por
+  -- aplazamiento que el criterio viejo habría ejecutado (o sin prueba),
+  -- con freno de 10 s por NPC y motivo para no inundar el log a 60 fps.
+  local function logAncla(npc, motivo, detalle, forzar, ox, oy)
+    local t = ahora()
+    if not forzar and npc._anclaLogMotivo == motivo
+        and t - (npc._anclaLogAt or -1e9) < 10 then return end
+    npc._anclaLogMotivo, npc._anclaLogAt = motivo, t
+    local pcx = self.player and self.player.cellX or 0
+    local pcy = self.player and self.player.cellY or 0
+    local dist = math.max(
+      math.abs((npc.cellX or 0) + (ox or 0) / 16 - pcx),
+      math.abs((npc.cellY or 0) + (oy or 0) / 16 - pcy))
+    Logger.info("[npc-ancla] %s mapa=%s celda=(%s,%s) ancla=(%s,%s) "
+      .. "dist_jugador=%d testigo=%s motivo=%s %s",
+      tostring(npc.id), tostring(self.map and self.map.id),
+      tostring(npc.cellX), tostring(npc.cellY),
+      tostring(npc.def and npc.def.x), tostring(npc.def and npc.def.y),
+      dist, testigo, motivo, detalle or "")
+  end
+
   for npc in pairs(due) do
-    npc.pendingSpawnReset = nil
-    npc:resetToSpawn()
+    local pos = drawn[npc]
+    if not pos then
+      npc.pendingSpawnReset = nil
+      logAncla(npc, "reinicia_no_dibujado",
+        "no esta en npcs ni en ghosts, no se ve el salto", true)
+      npc:resetToSpawn()
+    elseif testigo == "sin_prueba" then
+      -- Fail-closed: sin prueba de fuera de vista no se toca; el pending
+      -- queda armado y se reintenta cuando vuelva la caja.
+      logAncla(npc, "aplaza_sin_prueba",
+        "sin prueba de fuera de vista (" .. motivoSinPrueba
+        .. "), no se reinicia a ciegas", false, pos.ox, pos.oy)
+    else
+      local ox, oy = pos.ox, pos.oy
+      local spawnPx = (npc.def and npc.def.x or npc.cellX) * 16 + ox
+      local spawnPy = (npc.def and npc.def.y or npc.cellY) * 16 + oy
+      local origenVisible = onCamera(npc.px + ox, npc.py + oy)
+      local destinoVisible = onCamera(spawnPx, spawnPy)
+      if origenVisible or destinoVisible then
+        -- Solo se loguea el caso discriminante: el rectángulo 2D viejo
+        -- lo habría reiniciado ya (origen y destino fuera de él).
+        if not onVanillaCamera(npc.px + ox, npc.py + oy)
+            and not onVanillaCamera(spawnPx, spawnPy) then
+          logAncla(npc, origenVisible
+              and "aplaza_visible_en_caja_3d" or "aplaza_ancla_visible_en_caja_3d",
+            string.format("fuera del rectangulo 2D pero dentro de la caja "
+              .. "real (%.0f,%.0f)-(%.0f,%.0f); el criterio viejo lo "
+              .. "habria teletransportado a su puesto",
+              box and box[1] or 0, box and box[2] or 0,
+              box and box[3] or 0, box and box[4] or 0), false, ox, oy)
+        end
+      else
+        npc.pendingSpawnReset = nil
+        logAncla(npc, testigo == "caja"
+            and "reinicia_fuera_caja_3d" or "reinicia_fuera_rectangulo_2d",
+          "origen y ancla fuera de la vista probada", true, ox, oy)
+        npc:resetToSpawn()
+      end
+    end
   end
 end
 
