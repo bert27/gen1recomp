@@ -15,8 +15,17 @@
 local GpuTimers = {}
 local GL_TIMESTAMP, GL_QUERY_RESULT = 0x8E28, 0x8866
 local GL_QUERY_RESULT_AVAILABLE, GL_GPU_DISJOINT = 0x8867, 0x8FBB
-local POOL_QUERIES = 192 -- 96 fases en vuelo; a 4/f, 24 fotogramas
+local POOL_QUERIES = 192 -- 96 pares en vuelo
 local MAX_FASES, MAX_POLL, REINTENTOS_MAX = 16, 64, 12
+-- Muestreo 1/10 + descarte de cabeza atascada: a ~10
+-- fases/fotograma el pool de 96 pares se agotaba en ~10
+-- fotogramas y poll() se detenía en la primera query no
+-- disponible (sesión 17:02: pendientes=96, descartadas=
+-- 1296, cero leídas en 300 fotogramas). Muestreando 1/10
+-- no se agota; una cabeza >30 fotogramas sin disponible
+-- se descarta contándola (descartadasCabeza).
+local MUESTREO_CADA = 10
+local CABEZA_MAX_FOTOGRAMAS = 30
 local deps, estado = nil, nil -- deps: costura de tests
 local function nuevoEstado()
   return {
@@ -26,6 +35,8 @@ local function nuevoEstado()
     abiertas = {}, -- nombre -> id de marca inicial
     fases = {}, orden = {}, -- nombre -> ventana {suma,n,max}
     descartadas = 0, disjuntas = 0, leidas = 0,
+    fotograma = 0, polls = 0, descartadasCabeza = 0,
+    ultimoDisponible = -1, -- crudo de la última cabeza (-1: sin leer)
   }
 end
 estado = nuevoEstado()
@@ -150,6 +161,9 @@ end
 function GpuTimers.beginPhase(nombre)
   if not nombreValido(nombre) then return end
   if not estado.listo and not inicializar() then return end
+  -- Solo el fotograma muestreado abre fases; en los demás
+  -- endPhase no encuentra marca abierta y no hace nada.
+  if estado.fotograma % MUESTREO_CADA ~= 0 then return end
   if not faseDe(nombre) then
     estado.descartadas = estado.descartadas + 1
     return
@@ -177,7 +191,8 @@ function GpuTimers.endPhase(nombre)
     return
   end
   estado.pendientes[#estado.pendientes + 1] =
-    { nombre = nombre, ini = idIni, fin = idFin }
+    { nombre = nombre, ini = idIni, fin = idFin,
+      fotograma = estado.fotograma }
 end
 -- En tests el gl inyectado devuelve el valor; con FFI se lee
 -- del buffer reutilizado. Solo se llama si ya está disponible.
@@ -193,6 +208,8 @@ end
 --- acumula la ventana. Llamar una vez por fotograma tras
 --- present: lo leído es de fotogramas anteriores, por diseño.
 function GpuTimers.poll()
+  estado.fotograma = estado.fotograma + 1
+  estado.polls = estado.polls + 1
   if not estado.listo then
     -- Reintento espaciado si el contexto GL aún no existía.
     estado.pollDesdeIntento = estado.pollDesdeIntento + 1
@@ -225,7 +242,19 @@ function GpuTimers.poll()
     local p = estado.pendientes[estado.cabeza]
     local okDisp, disp = pcall(leerInt, gl.getIv, p.fin,
       GL_QUERY_RESULT_AVAILABLE, gl.bufInt)
-    if not okDisp or not disp or disp == 0 then break end
+    estado.ultimoDisponible =
+      (okDisp and disp) and disp or -1
+    if not okDisp or not disp or disp == 0 then
+      -- Cabeza vieja sin disponible: fuera contándola y
+      -- a por la siguiente; reciente: esperar al poll.
+      local edad = estado.fotograma - (p.fotograma or 0)
+      if edad <= CABEZA_MAX_FOTOGRAMAS then break end
+      estado.pool[#estado.pool + 1] = p.ini
+      estado.pool[#estado.pool + 1] = p.fin
+      estado.cabeza = estado.cabeza + 1
+      estado.descartadasCabeza =
+        estado.descartadasCabeza + 1
+    else
     local okIni, ini = pcall(leerU64, gl, p.ini)
     local okFin, fin = pcall(leerU64, gl, p.fin)
     estado.pool[#estado.pool + 1] = p.ini
@@ -245,6 +274,7 @@ function GpuTimers.poll()
     else
       estado.descartadas = estado.descartadas + 1
     end
+    end -- cabeza disponible
   end
   if estado.cabeza > 64 and estado.cabeza > #estado.pendientes / 2 then
     local resto = {}
@@ -266,7 +296,13 @@ function GpuTimers.stats()
   return { disponible = estado.listo, motivo = estado.motivo,
     fases = fases, pendientes = #estado.pendientes - estado.cabeza + 1,
     descartadas = estado.descartadas, disjuntas = estado.disjuntas,
-    leidas = estado.leidas }
+    leidas = estado.leidas, polls = estado.polls,
+    descartadasCabeza = estado.descartadasCabeza,
+    ultimoDisponible = estado.ultimoDisponible,
+    edadCabeza = estado.pendientes[estado.cabeza]
+      and (estado.fotograma
+        - (estado.pendientes[estado.cabeza].fotograma or 0))
+      or 0 }
 end
 --- Línea [gpu] para ritmo.log y reinicia la ventana. Sin
 --- muestras de una fase sale sin-dato, nunca 0 inventado.
@@ -289,10 +325,18 @@ function GpuTimers.lineaLog()
     end
     f.suma, f.n, f.max = 0, 0, 0
   end
-  partes[#partes + 1] = ("pendientes=%d descartadas=%d "
-    .. "disjuntas=%d (span GPU entre marcas, lectura diferida)")
-    :format(math.max(0, #estado.pendientes - estado.cabeza + 1),
-      estado.descartadas, estado.disjuntas)
+  local cabeza = estado.pendientes[estado.cabeza]
+  partes[#partes + 1] = ("leidas=%d polls=%d pendientes=%d "
+    .. "descartadas=%d descartadasCabeza=%d disjuntas=%d "
+    .. "edadCabeza=%d ultimoDisponible=%d muestreo=1/%d "
+    .. "(span GPU entre marcas, lectura diferida)")
+    :format(estado.leidas, estado.polls,
+      math.max(0, #estado.pendientes - estado.cabeza + 1),
+      estado.descartadas, estado.descartadasCabeza,
+      estado.disjuntas,
+      cabeza and (estado.fotograma
+        - (cabeza.fotograma or 0)) or 0,
+      estado.ultimoDisponible, MUESTREO_CADA)
   return table.concat(partes, " ")
 end
 -- Costura de tests: gl falso devolviendo números en Lua.

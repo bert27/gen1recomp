@@ -1,0 +1,134 @@
+-- Harness puro: pool de GpuTimers (muestreo 1/10, cabeza
+-- atascada descartada contándola, [gpu] con leidas/edad) y
+-- rotación de ritmo.log (un proceso cap 30 no pisa la
+-- sesión jugada). Ejecutar desde la raíz del fork:
+-- lua tests/gpu_timers_pool_test.lua
+local root = arg[0]:match("^(.*)/tests/[^/]+$") or "."
+
+local failures, total = 0, 0
+local function check(name, cond)
+  total = total + 1
+  if cond then
+    print("ok " .. total .. " - " .. name)
+  else
+    failures = failures + 1
+    print("FAIL " .. total .. " - " .. name)
+  end
+end
+
+local GpuTimers = assert(loadfile(
+  root .. "/src/core/GpuTimers.lua"))()
+
+-- gl falso: counter deja marca creciente; getIv/getUi64
+-- devuelven número (costura de tests del módulo).
+local function glFalso(disponible)
+  local reloj = 0
+  local marcas = {}
+  return {
+    ext = false,
+    counter = function(id)
+      reloj = reloj + 1000000 -- 1 ms por marca
+      marcas[id] = reloj
+    end,
+    getIv = function() return disponible and 1 or 0 end,
+    getUi64 = function(id) return marcas[id] or 0 end,
+    bufInt = { [0] = 0 },
+    bufU64 = { [0] = 0 },
+  }
+end
+
+local FASES = { "sombras", "terreno", "arboles",
+  "personajes", "hierba", "agua", "update", "dibujo",
+  "flush", "subida" }
+local function fotograma()
+  for _, f in ipairs(FASES) do GpuTimers.beginPhase(f) end
+  for _, f in ipairs(FASES) do GpuTimers.endPhase(f) end
+  GpuTimers.poll()
+end
+
+-- 1. Disponible: muestreo 1/10, en 100 fotogramas entran
+--    ~10 hornadas x 10 fases y se leen; pool no se agota.
+GpuTimers._setDepsForTest({ gl = glFalso(true) })
+for _ = 1, 100 do fotograma() end
+local st = GpuTimers.stats()
+check("muestreo: leidas ~100 (10 hornadas x 10 fases)",
+  st.leidas >= 90 and st.leidas <= 110)
+check("muestreo: sin descartes por pool lleno",
+  st.descartadas == 0 and st.descartadasCabeza == 0)
+local linea = GpuTimers.lineaLog()
+check("[gpu] trae leidas/polls/edad/ultimoDisponible",
+  linea:find("leidas=", 1, true) ~= nil
+    and linea:find("polls=", 1, true) ~= nil
+    and linea:find("edadCabeza=", 1, true) ~= nil
+    and linea:find("ultimoDisponible=1", 1, true) ~= nil
+    and linea:find("muestreo=1/10", 1, true) ~= nil)
+check("[gpu] fase con ms y n>0",
+  linea:find("sombras=%d+%.%d+ms%(n=%d+") ~= nil)
+
+-- 2. Nunca disponible (el atasco del Mac): la cabeza vieja
+--    se descarta contándola, la cola no se bloquea para
+--    siempre y leidas=0 queda dicho en el log.
+GpuTimers._setDepsForTest({ gl = glFalso(false) })
+for _ = 1, 200 do fotograma() end
+st = GpuTimers.stats()
+check("atasco: leidas=0", st.leidas == 0)
+check("atasco: cabeza descartada contándola",
+  st.descartadasCabeza > 0)
+check("atasco: pendientes acotados (pool no lleno)",
+  st.pendientes < 96)
+check("atasco: ultimoDisponible crudo = 0",
+  st.ultimoDisponible == 0)
+linea = GpuTimers.lineaLog()
+check("[gpu] atasco discriminante en una línea",
+  linea:find("leidas=0", 1, true) ~= nil
+    and linea:find("descartadasCabeza=", 1, true) ~= nil
+    and linea:find("sin-dato", 1, true) ~= nil)
+
+-- 3. Ritmo: sesión jugada previa se guarda en
+--    ritmo-anterior.log; un proceso trivial cap 30 no la
+--    pisa después.
+package.loaded["src.core.GcSolape"] = {
+  reset = function() end,
+}
+local ficheros = {
+  ["logs/ritmo.log"] = "[ritmo] --- arranque ---\n"
+    .. "[ritmo] resumen fotogramas=300 modo=panel\n"
+    .. "[gpu] estado=disponible sombras=1.00ms(n=3)\n",
+}
+love = { filesystem = {
+  createDirectory = function() end,
+  read = function(path) return ficheros[path] end,
+  write = function(path, contenido)
+    ficheros[path] = contenido
+    return true
+  end,
+  append = function(path, contenido)
+    ficheros[path] = (ficheros[path] or "") .. contenido
+    return true
+  end,
+} }
+local FramePacing = assert(loadfile(
+  root .. "/src/core/FramePacing.lua"))()
+FramePacing.plan({ paced = true, cap = 30, hz = 60,
+  now = 0, presentEnd = 0, visible = true })
+check("ritmo: sesión jugada guardada en anterior",
+  ficheros["logs/ritmo-anterior.log"] ~= nil
+    and ficheros["logs/ritmo-anterior.log"]
+      :find("[gpu]", 1, true) ~= nil)
+check("ritmo: marcador nombra el anterior guardado",
+  ficheros["logs/ritmo.log"]
+    :find("ritmo-anterior.log", 1, true) ~= nil)
+-- Segundo proceso trivial: su ritmo.log (2 líneas cap 30)
+-- no debe pisar el anterior jugada.
+FramePacing.reset()
+FramePacing.plan({ paced = true, cap = 30, hz = 60,
+  now = 0, presentEnd = 0, visible = true })
+check("ritmo: proceso trivial no pisa el anterior",
+  ficheros["logs/ritmo-anterior.log"]
+    :find("[gpu]", 1, true) ~= nil)
+
+if failures > 0 then
+  print(failures .. " fallos de " .. total)
+  os.exit(1)
+end
+print("todo OK (" .. total .. " comprobaciones)")

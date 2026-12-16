@@ -390,6 +390,14 @@ end
 -- Volver al lanzador dentro del mismo proceso no trunca: el
 -- módulo sigue cargado y la sesión continúa; truncar es por
 -- arranque de proceso, que es cuando empieza sesión de log.
+-- Pero un proceso posterior trivial (lanzador/importador/
+-- inactivo en modo software cap 30 al cerrar) truncaba la
+-- sesión jugada y la evidencia se perdía (sesión 200015:
+-- ritmo.log quedó con 2 líneas cap 30). Ahora, antes de
+-- truncar, si el ritmo.log existente parece sesión jugada
+-- (trae [gpu] o resumen, o más de 10 líneas) se guarda
+-- entero en logs/ritmo-anterior.log; un fichero trivial no
+-- pisa ese anterior guardado.
 local LOG_MAX_LINES = 240 -- líneas por sesión, marcador incluido
 local function logLine(line)
   print(line)
@@ -409,8 +417,28 @@ local function logLine(line)
         local ok, f = pcall(os.date, "%Y-%m-%d %H:%M:%S")
         if ok and type(f) == "string" then fecha = f end
       end
+      local anteriorGuardado = false
+      if love.filesystem.read and love.filesystem.write then
+        local okRead, previo = pcall(love.filesystem.read,
+          "logs/ritmo.log")
+        if okRead and type(previo) == "string"
+            and #previo > 0 then
+          local _, lineas = previo:gsub("\n", "\n")
+          local jugada = previo:find("[gpu]", 1, true)
+            or previo:find("resumen fotogramas=", 1, true)
+            or lineas > 10
+          if jugada then
+            local okWrite = pcall(love.filesystem.write,
+              "logs/ritmo-anterior.log", previo)
+            anteriorGuardado = okWrite == true
+          end
+        end
+      end
       state.logBuffer[1] = "[ritmo] --- arranque del motor "
-        .. fecha .. " (ritmo.log de esta sesión, truncado) ---"
+        .. fecha .. " (ritmo.log de esta sesión, truncado"
+        .. (anteriorGuardado
+          and "; sesión anterior en ritmo-anterior.log" or "")
+        .. ") ---"
     end
     state.logBuffer[#state.logBuffer + 1] = line
     while #state.logBuffer > LOG_MAX_LINES do
