@@ -1,88 +1,32 @@
--- GC acotado solapado con la espera de present (sesión 2026-12-13
--- 01:56, Celeste tras PR #131: cuadro 19,9-21,3 ms, trabajo medio
--- ~14,5 ms, present 5,1-6,0 ms de media y >4 ms en ~72 % de los
--- fotogramas, gcMotor tras present 0,2-1,0 ms, basura 1,06-1,30
--- MB/fotograma, recogidas mayores de 30-51 MB y GC visible de
--- 25-47 ms en 8-11 fotogramas por ventana de 5 s).
---
--- El problema no era dormir (modo panel, sleep 0, gated=true): era
--- DÓNDE corría el GC acotado. Tras present() el periodo siguiente
--- ya corre, así que cada milisegundo de GC retrasa update+dibujo y
--- la fase de present; y como la holgura estimada (periodo - trabajo
--- EMA - 2 ms) en Celeste es ~0,2 ms, el presupuesto salía casi cero
--- justo en el régimen pesado: la deuda la pagaba el colector
--- automático dentro del trabajo, a trompicones.
---
--- Aquí el GC corre DESPUÉS de dibujar y ANTES de present(): los
--- dibujos ya están enviados a la GPU (main.lua hace flushBatch
--- antes) y present() va a esperar de todos modos (vblank o cola
--- GPU, 5,35 ms de media en el log). Ese tiempo de espera es tiempo
--- muerto de CPU: gastarlo en GC no retrasa el retorno de present()
--- mientras el presupuesto quepa en lo que falta hasta el
--- del vencimiento con guarda. Si el fotograma ya llegó tarde (fase
--- >= periodo) no hay hueco real que gastar: presupuesto cero y la
--- deuda espera a un fotograma temprano, a menús o al GC tras
--- present con holgura real.
---
--- Presupuesto (función pura, probada en gc_solape_test.lua):
---   restante = tiempo hasta el próximo vencimiento de la
---              rejilla (desde el retorno del present anterior).
---              Sin hueco real no hay presupuesto: espera de
---              present sin probar o último present >8,3 ms
---              (cola/vblank perdido) = 0 en un periodo.
---              [resto-153] Régimen de dos periodos (Celeste zoom
---              lejos PR #153: cuadro 38,9 ms, trabajo ~27,8 ms,
---              resto/present ~11 ms): la fase al acabar de
---              dibujar ya pasó el primer vencimiento y la regla
---              anterior daba ventana cero SIEMPRE, así que la
---              espera real de present (tiempo muerto de CPU)
---              no pagaba ni GC ni bombeo y la deuda caía en el
---              colector automático dentro del trabajo y en el
---              bombeo en serie tras present. Ahora la rejilla
---              se extiende al vencimiento siguiente SOLO con
---              espera probada (EMA >= 4 ms) y restante acotado
---              a medio periodo: fase 20 ms con restante 13,3
---              sigue dando cero (el caso del log 20261213_
---              054940, donde envolver inventaba ventana y el
---              gasto de 3-4 ms empujaba la fase); fase ~27,8
---              con restante ~5,5 y EMA ~11 da el techo de
---              siempre (0,6/1,2 GC, bombeo acotado), que cabe
---              en la espera sin mover el retorno de present.
---              En multiperiodo el último present >8,3 ms ya no
---              bloquea el GC: es la espera probada que se está
---              gastando, no una cola sorpresa; mandan la EMA,
---              el restante acotado y la guarda de paso atómico.
---   techo    = 0,6 ms (1,2 ms con deuda o ventana ancha probada)
---   budget   = min(techo, (restante - guarda 0,8 ms) * 0,7,
---                  esperaPresentEMA * 0,6)
---   si budget < 0,15 ms -> 0 (un paso atómico suelto no merece el
---   riesgo de empujar present tras el vblank)
--- La guarda + el factor 0,7 absorben que present() vuelva algo
--- después del vblank (la rejilla real va unos ms por detrás del
--- retorno medido) y el sobrepaso de un paso del colector.
---
--- Sin reloj/GC inyectados degrada a no-op: carga bajo luajit pelado
--- y en tests. POKEPORT_GC_SOLAPE=0 lo apaga (vuelve el GC tras
--- present de siempre); POKEPORT_GC_BUDGET_MS sigue forzando
--- presupuesto explícito para bisect en campo, también aquí.
---
--- Ventana compartida (frente present/slack, bases mod 295c5e10 /
--- fork 1446d3f2): la misma espera de present paga también el bombeo
--- de subidas GPU (GpuUpload), que antes corría EN SERIE tras
--- present empujando la fase siguiente 1:1 en modo panel (y en
--- Celeste pesado su holgura era ~0: la cola ni avanzaba). Orden en
--- main.lua: flush, bombeo con presupuestoPump(), y el GC después
--- recalculando el restante con el reloj ya avanzado, así el total
--- sigue acotado por la ventana sin repartos a ciegas. Techos
--- 2026-12-13 (log 054940, dev bea2cbb1): GC 0,6 ms normal y 1,2 ms
--- con deuda o ventana ancha probada (restante >= 4,5 ms y EMA de
--- present >= 4 ms); la ventana ancha de 4 ms y el techo de deuda
--- de 2 ms gastaban 3-4 ms en los fotogramas que entraban tras la
--- guarda por peor paso atómico (11,6 ms) y empujaban la fase. El
--- bombeo NO hereda las guardas propias del GC (peor paso atómico,
--- present >8,3): comparte solo el hueco real (restante/espera).
--- POKEPORT_PUMP_SOLAPE=0 devuelve el bombeo tras present.
-
+-- GC acotado solapado con la espera de present (2026-12-13
+-- Celeste: cuadro 19,9-21,3 ms, trabajo ~14,5, present 5,1-6,0,
+-- basura 1,06-1,30 MB/f, GC visible 25-47 ms en 8-11 f/5 s).
+-- Tras present el periodo siguiente ya corre: cada ms de GC
+-- retrasa la fase, y la holgura estimada era ~0,2 ms justo en
+-- el régimen pesado, así que la deuda caía en el colector
+-- automático dentro del trabajo. Aquí el GC corre tras dibujar
+-- (flushBatch hecho) y antes de present, dentro de la espera
+-- que present hará de todos modos, acotado a lo que falta al
+-- vencimiento con guarda. Sin hueco real, presupuesto cero.
+-- Presupuesto (puro, gc_solape_test.lua): restante al próximo
+-- vencimiento de rejilla; espera sin probar o último present
+-- >8,3 ms en un periodo = 0. Multiperiodo acotado [resto-153]:
+-- fase ya pasada con espera probada (EMA >= 4) y restante <=
+-- medio periodo extiende al vencimiento siguiente (si no, en
+-- régimen de dos periodos la ventana era cero siempre); fase
+-- 20 ms con restante 13,3 sigue dando cero. Techo 0,6 ms (1,2
+-- con deuda o ventana ancha: restante >= 4,5 y EMA >= 4;
+-- techos mayores gastaban 3-4 ms y empujaban la fase, log
+-- 054940). budget = min(techo, (restante-0,8)*0,7, EMA*0,6);
+-- <0,15 -> 0. La guarda de paso atómico (ver
+-- ejecutarPresupuesto) exige que el peor paso reciente quepa.
+-- La misma ventana paga el bombeo GPU (GpuUpload): main.lua
+-- hace flush, bombeo con presupuestoPump() y GC después
+-- recalculando el restante. El bombeo no hereda las guardas
+-- del GC, comparte solo el hueco real.
+-- POKEPORT_GC_SOLAPE=0 lo apaga; POKEPORT_GC_BUDGET_MS fuerza
+-- presupuesto (bisect); POKEPORT_PUMP_SOLAPE=0 devuelve el
+-- bombeo tras present. Sin reloj/GC degrada a no-op.
 local GcSolape = {}
 
 local TECHO_MS = 0.6
@@ -103,14 +47,24 @@ local estado = {
   frames = 0,      -- fotogramas con gasto en solape
   msTotal = 0,
   msPeor = 0,      -- peor gasto total en un fotograma
-  pasoPeorMs = 0,  -- peor paso atómico suelto (lo no acotable)
+  pasoPeorMs = 0,  -- peor paso atómico de la sesión (solo log)
   ultimoMs = 0,    -- gasto del último fotograma (para restar holgura)
   ciclos = 0,
+  -- Paso adaptativo (dueño único, ver ejecutarPresupuesto):
+  trozoKB = TROZO_KB, -- tamaño del próximo paso, según coste medido
+  msPorKB = nil,       -- EMA del coste por KB del paso
+  guardaMs = 0,        -- guarda de admisión: peor paso reciente
+                       -- acotado y con decaimiento (no el peor
+                       -- de la sesión, que bloqueaba el solape
+                       -- para siempre tras un pico de 5,4 ms)
+  pasos = 0,
 }
 
 function GcSolape.reset()
   estado.frames, estado.msTotal, estado.msPeor = 0, 0, 0
   estado.pasoPeorMs, estado.ultimoMs, estado.ciclos = 0, 0, 0
+  estado.trozoKB, estado.msPorKB = TROZO_KB, nil
+  estado.guardaMs, estado.pasos = 0, 0
 end
 
 function GcSolape.ultimoMs() return estado.ultimoMs end
@@ -120,6 +74,8 @@ function GcSolape.stats()
     frames = estado.frames, msTotal = estado.msTotal,
     msPeor = estado.msPeor, pasoPeorMs = estado.pasoPeorMs,
     ultimoMs = estado.ultimoMs, ciclos = estado.ciclos,
+    trozoKB = estado.trozoKB, guardaMs = estado.guardaMs,
+    pasos = estado.pasos,
   }
 end
 
@@ -221,6 +177,60 @@ function GcSolape.presupuestoPump(opts)
   return 0
 end
 
+-- Paso GC adaptativo, dueño único: lo usan el solape (aquí) y
+-- el GC tras present (FramePacing.gcStep). Antes cada uno tenía
+-- su bucle con trozo fijo (2 KB solape / 4 KB tras present) y
+-- sin medir el paso: el coste atómico real (peor 3,2-7,0 ms en
+-- la sesión 10:56) no lo acota el presupuesto, lo acota no
+-- empezar un paso que no cabe. Aquí: trozo según coste medido
+-- por KB (crece si el paso sale casi gratis, se parte si
+-- duele), predicción del próximo paso y parada antes de
+-- empezarlo si no cabe en lo que queda de presupuesto (salvo
+-- el primer paso, con trozo mínimo: no pagar nunca deja la
+-- deuda al colector automático dentro del trabajo, peor).
+-- La guarda de admisión del solape usa el peor paso reciente
+-- acotado a 3 ms y decayendo con pasos baratos, no el peor de
+-- la sesión: con guarda monotónica de 5,42 ms el solape exigía
+-- restante >= 6,22 ms y casi nunca entraba en régimen.
+local GUARDA_MAX_MS = 3.0
+function GcSolape.ejecutarPresupuesto(budgetMs, gc, clock)
+  if not budgetMs or budgetMs <= 0 then return 0, false, 0 end
+  local inicio = clock()
+  local limite = inicio + budgetMs / 1000
+  local terminado, pasos = false, 0
+  while true do
+    local restanteMs = (limite - clock()) * 1000
+    local prediccionMs = estado.msPorKB
+      and estado.msPorKB * estado.trozoKB or 0.1
+    if pasos > 0 and (restanteMs <= 0
+        or prediccionMs > restanteMs + 0.1) then
+      break
+    end
+    local trozo = estado.trozoKB
+    if pasos == 0 and prediccionMs > budgetMs then trozo = 1 end
+    local pasoInicio = clock()
+    local ok, fin = pcall(gc, "step", trozo)
+    local pasoMs = (clock() - pasoInicio) * 1000
+    pasos = pasos + 1
+    estado.pasos = estado.pasos + 1
+    if pasoMs > estado.pasoPeorMs then estado.pasoPeorMs = pasoMs end
+    estado.guardaMs = math.max(estado.guardaMs * 0.99,
+      math.min(pasoMs, GUARDA_MAX_MS))
+    local porKB = pasoMs / trozo
+    estado.msPorKB = estado.msPorKB
+      and estado.msPorKB + (porKB - estado.msPorKB) * 0.3 or porKB
+    if pasoMs < 0.04 and estado.trozoKB < 32 then
+      estado.trozoKB = estado.trozoKB * 2
+    elseif pasoMs > 0.35 and estado.trozoKB > 1 then
+      estado.trozoKB = math.max(1, math.floor(estado.trozoKB / 2))
+    end
+    if not ok then break end
+    if fin then terminado = true break end
+    if clock() >= limite - 0.00001 then break end -- épsilon float
+  end
+  return (clock() - inicio) * 1000, terminado, pasos
+end
+
 -- Ejecuta el GC acotado en solape. opts: los de presupuesto() más
 -- gc/clock inyectables y activo (false = apagado por entorno).
 -- Devuelve ms gastados, cicloTerminado.
@@ -239,28 +249,13 @@ function GcSolape.ejecutar(opts)
     end
   end
   if opts.pasoPeorMs == nil then
-    opts.pasoPeorMs = estado.pasoPeorMs
+    opts.pasoPeorMs = estado.guardaMs
   end
   local budgetMs = GcSolape.presupuesto(opts)
   if budgetMs <= 0 then return 0, false end
-  local inicio = clock()
-  local limite = inicio + budgetMs / 1000
-  local terminado = false
-  local trozo = (estado.pasoPeorMs > 1) and 1 or TROZO_KB
-  while true do
-    local pasoInicio = clock()
-    local ok, fin = pcall(gc, "step", trozo)
-    local pasoMs = (clock() - pasoInicio) * 1000
-    if pasoMs > estado.pasoPeorMs then estado.pasoPeorMs = pasoMs end
-    if not ok then break end
-    if fin then
-      terminado = true
-      estado.ciclos = estado.ciclos + 1
-      break
-    end
-    if clock() >= limite - 0.00001 then break end -- épsilon float
-  end
-  local gastadoMs = (clock() - inicio) * 1000
+  local gastadoMs, terminado =
+    GcSolape.ejecutarPresupuesto(budgetMs, gc, clock)
+  if terminado then estado.ciclos = estado.ciclos + 1 end
   estado.frames = estado.frames + 1
   estado.msTotal = estado.msTotal + gastadoMs
   estado.ultimoMs = gastadoMs
@@ -273,9 +268,11 @@ function GcSolape.lineaLog(fotogramas)
   local f = math.max(1, tonumber(fotogramas) or 1)
   return string.format(
     "[gc-solape] gasto=%.3f ms/f fotogramasConGasto=%d"
-    .. " peorFotograma=%.2f ms peorPaso=%.2f ms ciclos=%d",
+    .. " peorFotograma=%.2f ms peorPaso=%.2f ms ciclos=%d"
+    .. " trozoKB=%d guardaMs=%.2f pasos=%d",
     estado.msTotal / f, estado.frames, estado.msPeor,
-    estado.pasoPeorMs, estado.ciclos)
+    estado.pasoPeorMs, estado.ciclos,
+    estado.trozoKB, estado.guardaMs, estado.pasos)
 end
 
 return GcSolape

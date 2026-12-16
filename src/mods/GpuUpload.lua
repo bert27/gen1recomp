@@ -88,6 +88,7 @@ local function freshState()
     queue = {}, jobs = {}, byKey = {}, epochs = {},
     nextId = 0, seq = 0, current = nil,
     done = 0, failed = 0, cancelled = 0, slices = 0,
+    preemptions = 0,
     bytes = 0, msTotal = 0, msWorstSlice = 0, slackMsTotal = 0,
     pool = {}, poolBytes = 0, poolHits = 0, poolMisses = 0,
     indexCache = {}, -- dtype -> { data=ByteData, filledQuads=n }
@@ -174,6 +175,40 @@ local function validateSpec(spec)
     end
     blocks[i] = { data = b.data, byteOffset = byteOffset, nVerts = nVerts }
   end
+  -- Índices de blob (hidratación prebuilt: el blob trae sus
+  -- índices uint32 arbitrarios, no el patrón quad): sin esto la
+  -- hidratación no podía usar la cola y pagaba setVertices/
+  -- setVertexMap síncronos en el hilo principal (12-43 ms por
+  -- llamada con la cola GPU llena, sesión 10:56). spec.index =
+  -- { data=ByteData|string, byteOffset=, count=, dtype= }.
+  -- Excluyente con quadIndices. Los valores no se validan uno a
+  -- uno (sería recorrer el blob en CPU, lo que se evita): es el
+  -- mismo contrato que el setVertexMap directo del mod.
+  local index = nil
+  if spec.index ~= nil then
+    if spec.quadIndices then
+      return nil, "quadIndices e index son excluyentes"
+    end
+    local idx = spec.index
+    if type(idx) ~= "table" then return nil, "index invalido" end
+    local dtype = idx.dtype or "uint32"
+    if dtype ~= "uint16" and dtype ~= "uint32" then
+      return nil, "dtype de indices invalido"
+    end
+    local elemBytes = dtype == "uint16" and 2 or 4
+    local size = blockSize(idx.data)
+    local count = tonumber(idx.count)
+    local byteOffset = tonumber(idx.byteOffset) or 0
+    if not size or not count or count <= 0
+       or count ~= math.floor(count)
+       or byteOffset < 0 or byteOffset ~= math.floor(byteOffset)
+       or byteOffset + count * elemBytes > size
+       or count * elemBytes > MAX_BYTES then
+      return nil, "indices fuera de rango"
+    end
+    index = { data = idx.data, byteOffset = byteOffset,
+      count = count, dtype = dtype, bytes = count * elemBytes }
+  end
   local usage = spec.usage or "static"
   if usage ~= "static" and usage ~= "dynamic" and usage ~= "stream" then
     return nil, "usage invalido"
@@ -181,7 +216,7 @@ local function validateSpec(spec)
   return {
     format = spec.format, stride = stride, sig = sigOrErr,
     blocks = blocks, nVerts = totalVerts, bytes = totalBytes,
-    quadIndices = spec.quadIndices == true,
+    quadIndices = spec.quadIndices == true, index = index,
     usage = usage, pool = spec.pool == true,
   }
 end
@@ -409,7 +444,8 @@ local function stepJob(job)
   if job.phase == "verts" then
     local block = spec.blocks[job.blockIdx]
     if not block then
-      job.phase = spec.quadIndices and "indices" or "finish"
+      job.phase = (spec.quadIndices or spec.index)
+        and "indices" or "finish"
       if spec.quadIndices then
         job.indexQuads = math.floor(spec.nVerts / 4)
         job.indexDone = 0
@@ -461,6 +497,47 @@ local function stepJob(job)
     return false
   end
 
+  if job.phase == "indices" and spec.index then
+    -- setVertexMap es atómico (sin offset que trocear): una
+    -- llamada con vista sobre el blob, dentro del presupuesto
+    -- del bombeo y en la ventana de solape/tras present, no en
+    -- mitad del update del mod. String -> ByteData una vez.
+    local idx = spec.index
+    if type(idx.data) == "string" then
+      local ok, bd = pcall(d.newByteData, idx.data)
+      if not ok or not bd then
+        failJob(job, bd or "newByteData de indices fallo")
+        return true
+      end
+      idx.data, idx.owned = bd, true
+    end
+    local view, releaseView = idx.data, false
+    if idx.byteOffset > 0 or idx.bytes < (blockSize(idx.data) or 0) then
+      if d.newDataView then
+        local ok, v = pcall(d.newDataView, idx.data,
+          idx.byteOffset, idx.bytes)
+        if not ok or not v then failJob(job, v or "newDataView de indices fallo"); return true end
+        view, releaseView = v, true
+      else
+        local ok, v = pcall(d.newByteData, idx.data,
+          idx.byteOffset, idx.bytes)
+        if not ok or not v then failJob(job, v or "newByteData de indices fallo"); return true end
+        view, releaseView = v, true
+      end
+    end
+    local ok, err = pcall(job.mesh.setVertexMap, job.mesh, view,
+      idx.dtype, idx.count)
+    if releaseView and view.release then pcall(view.release, view) end
+    if idx.owned and idx.data.release then
+      pcall(idx.data.release, idx.data)
+      idx.owned = false
+    end
+    if not ok then failJob(job, err); return true end
+    st.bytes = st.bytes + idx.bytes
+    job.phase = "finish"
+    return false
+  end
+
   if job.phase == "indices" then
     local dtype = indexDtype(spec.nVerts)
     local cache = st.indexCache[dtype]
@@ -497,7 +574,8 @@ local function stepJob(job)
   -- finish: rango de dibujo (pool) y flush para que la subida no caiga
   -- en el primer dibujo si el driver la difiere.
   if spec.pool and job.mesh.setDrawRange then
-    local count = spec.quadIndices and (math.floor(spec.nVerts / 4) * 6)
+    local count = spec.index and spec.index.count
+      or spec.quadIndices and (math.floor(spec.nVerts / 4) * 6)
       or spec.nVerts
     pcall(job.mesh.setDrawRange, job.mesh, 1, count)
   end
@@ -521,7 +599,8 @@ end
 
 --- submit(modId, key, spec, opts) -> handle | nil, err
 --- spec: { format=, blocks={{data=ByteData|string, byteOffset=, nVerts=}},
----         quadIndices=bool, usage="static", pool=bool }
+---         quadIndices=bool | index={data=, byteOffset=, count=,
+---         dtype="uint32"|"uint16"}, usage="static", pool=bool }
 --- opts: { priority=number (menor primero), class="visible"|"neighbor"|"prefetch" }
 function GpuUpload.submit(modId, key, spec, opts)
   if not GpuUpload.available() then
@@ -590,8 +669,9 @@ function GpuUpload.cancel(modId, handle)
     for i, job in ipairs(state.queue) do
       if job == handle then table.remove(state.queue, i) break end
     end
-    handle.status = "cancelled"
-    state.cancelled = state.cancelled + 1
+    -- Un trabajo preemptado vuelve a la cola ya con Mesh creado:
+    -- cancelar debe liberarlo (cancelJob), no solo marcarlo.
+    cancelJob(handle)
   elseif handle.status == "running" then
     handle.cancelled = true -- se aborta en el siguiente trozo
   end
@@ -604,9 +684,8 @@ function GpuUpload.bumpEpoch(modId)
   st.epochs[modId] = (st.epochs[modId] or 0) + 1
   for i = #st.queue, 1, -1 do
     if st.queue[i].modId == modId then
-      st.queue[i].status = "cancelled"
-      table.remove(st.queue, i)
-      st.cancelled = st.cancelled + 1
+      local job = table.remove(st.queue, i)
+      cancelJob(job) -- libera el Mesh si venía preemptado
     end
   end
   if st.current and st.current.modId == modId then
@@ -623,6 +702,33 @@ function GpuUpload.pump(budgetMs)
   if not GpuUpload.hasWork() then return 0, 0 end
   if not GpuUpload.available() then return 0, 0 end
   local st = ensureState()
+  -- Preempción por clase: la cola ordena por clase/prioridad
+  -- (jobLess), pero el trabajo en curso nunca cedía: un visible
+  -- enviado mientras un prefetch grande estaba a medias esperaba
+  -- a que terminara entero, inversión de prioridad a grano de
+  -- trabajo. Al entrar a bombear, si lo mejor encolado es de
+  -- clase estrictamente mejor que lo en curso, lo en curso
+  -- vuelve a la cola con su fase/trozo intactos y se retoma
+  -- después. Solo por clase (no por prioridad dentro de la
+  -- clase) para no oscilar entre trabajos visibles.
+  if st.current and #st.queue > 0 then
+    local ahora = clock()
+    local mejor = nil
+    for _, job in ipairs(st.queue) do
+      if not mejor or jobLess(job, mejor, ahora) then mejor = job end
+    end
+    local rango = function(job)
+      local r = CLASS_RANK[job.class] or 1
+      if r == 2 and ahora - job.queuedAt > 5 then r = 1 end
+      return r
+    end
+    if mejor and rango(mejor) < rango(st.current) then
+      st.current.status = "queued"
+      st.queue[#st.queue + 1] = st.current
+      st.current = nil
+      st.preemptions = st.preemptions + 1
+    end
+  end
   local start = clock()
   local deadline = start + math.max(0, tonumber(budgetMs) or 0) / 1000
   local finished = 0
@@ -711,10 +817,21 @@ function GpuUpload.stats(modId)
     poolBytes = st and st.poolBytes or 0,
     poolHits = st and st.poolHits or 0,
     poolMisses = st and st.poolMisses or 0,
+    preemptions = st and st.preemptions or 0,
+    queuedVisible = 0, queuedNeighbor = 0, queuedPrefetch = 0,
   }
   if st then
     for _, job in ipairs(st.queue) do
-      if not modId or job.modId == modId then s.queued = s.queued + 1 end
+      if not modId or job.modId == modId then
+        s.queued = s.queued + 1
+        if job.class == "visible" then
+          s.queuedVisible = s.queuedVisible + 1
+        elseif job.class == "prefetch" then
+          s.queuedPrefetch = s.queuedPrefetch + 1
+        else
+          s.queuedNeighbor = s.queuedNeighbor + 1
+        end
+      end
     end
     if st.current and (not modId or st.current.modId == modId) then
       s.running = 1

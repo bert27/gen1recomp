@@ -1,0 +1,300 @@
+-- Temporizadores GPU por fase con lectura diferida (2026-12-16
+-- 10:56, Pallet quieto: CPU 9,8-10,7 ms, dibujo 6,4-8,0,
+-- cuadro 18,7-19,7, present 7,2-8,9; el pico migra de fase
+-- con conteos idénticos: espera de cola GPU sin medir).
+-- Marcas GL_TIMESTAMP (glQueryCounter) al entrar/salir de cada
+-- fase: se anidan y el resultado se lee SOLO con
+-- GL_QUERY_RESULT_AVAILABLE, en poll() tras present; leer sin
+-- estar listo sincronizaría CPU/GPU y crearía el tirón medido.
+-- Mide el span GPU entre marcas: span de dibujo >> dibujo CPU
+-- = cola llena, manda GPU; span ~= CPU y present grande =
+-- vblank/compositor. Símbolos vía SDL_GL_GetProcAddress, core
+-- o EXT (GLES, descarte por GL_GPU_DISJOINT_EXT). Sin símbolos
+-- o POKEPORT_GPU_TIMERS=0: no-disponible en [gpu], coste cero.
+-- Pool/fases acotados: descartadas cuenta lo que no cupo.
+local GpuTimers = {}
+local GL_TIMESTAMP, GL_QUERY_RESULT = 0x8E28, 0x8866
+local GL_QUERY_RESULT_AVAILABLE, GL_GPU_DISJOINT = 0x8867, 0x8FBB
+local POOL_QUERIES = 192 -- 96 fases en vuelo; a 4/f, 24 fotogramas
+local MAX_FASES, MAX_POLL, REINTENTOS_MAX = 16, 64, 12
+local deps, estado = nil, nil -- deps: costura de tests
+local function nuevoEstado()
+  return {
+    listo = false, motivo = "sin inicializar", ext = false,
+    gl = nil, ffi = nil, intentos = 0, pollDesdeIntento = 0,
+    pool = {}, pendientes = {}, cabeza = 1,
+    abiertas = {}, -- nombre -> id de marca inicial
+    fases = {}, orden = {}, -- nombre -> ventana {suma,n,max}
+    descartadas = 0, disjuntas = 0, leidas = 0,
+  }
+end
+estado = nuevoEstado()
+function GpuTimers.reset()
+  local gl, ffi = estado.gl, estado.ffi
+  estado = nuevoEstado()
+  estado.gl, estado.ffi = gl, ffi
+  if gl then estado.listo, estado.motivo = true, "disponible" end
+end
+local function apagado()
+  if deps and deps.apagado ~= nil then return deps.apagado end
+  local v = os.getenv and os.getenv("POKEPORT_GPU_TIMERS")
+  return v == "0"
+end
+-- Carga FFI + símbolos GL (reintentos si aún no hay contexto).
+local function inicializar()
+  if estado.listo then return true end
+  if apagado() then
+    estado.motivo = "apagado por POKEPORT_GPU_TIMERS=0"
+    return false
+  end
+  if deps and deps.gl then
+    estado.gl, estado.ext = deps.gl, deps.gl.ext == true
+    for i = POOL_QUERIES, 1, -1 do estado.pool[i] = i end
+    estado.listo, estado.motivo = true, "disponible (inyectado)"
+    return true
+  end
+  if estado.intentos >= REINTENTOS_MAX then return false end
+  estado.intentos = estado.intentos + 1
+  local okFfi, ffi = pcall(require, "ffi")
+  if not okFfi then
+    estado.motivo = "sin FFI en este runtime"
+    estado.intentos = REINTENTOS_MAX
+    return false
+  end
+  estado.ffi = ffi
+  pcall(ffi.cdef, "void *SDL_GL_GetProcAddress(const char *proc);")
+  local sdl = nil
+  local okLoad, lib = pcall(ffi.load, "SDL2")
+  if okLoad then sdl = lib end
+  if not sdl then
+    local okSym = pcall(function() return ffi.C.SDL_GL_GetProcAddress end)
+    if okSym then sdl = ffi.C end
+  end
+  if not sdl then
+    estado.motivo = "SDL2 no cargable para SDL_GL_GetProcAddress"
+    return false
+  end
+  local function simbolo(nombre, firma)
+    local ok, p = pcall(sdl.SDL_GL_GetProcAddress, nombre)
+    if not ok or p == nil or p == ffi.NULL then return nil end
+    local okCast, fn = pcall(ffi.cast, firma, p)
+    return okCast and fn or nil
+  end
+  local function juego(sufijo)
+    return {
+      gen = simbolo("glGenQueries" .. sufijo, "void (*)(int, unsigned int *)"),
+      counter = simbolo("glQueryCounter" .. sufijo,
+        "void (*)(unsigned int, unsigned int)"),
+      getIv = simbolo("glGetQueryObjectiv" .. sufijo,
+        "void (*)(unsigned int, unsigned int, int *)"),
+      getUi64 = simbolo("glGetQueryObjectui64v" .. sufijo,
+        "void (*)(unsigned int, unsigned int, unsigned long long *)"),
+      getIntegerv = simbolo("glGetIntegerv", "void (*)(unsigned int, int *)"),
+    }
+  end
+  local gl = juego("")
+  local ext = false
+  if not (gl.gen and gl.counter and gl.getIv and gl.getUi64) then
+    gl, ext = juego("EXT"), true
+  end
+  if not (gl.gen and gl.counter and gl.getIv and gl.getUi64) then
+    estado.motivo = "sin glQueryCounter/glGetQueryObjectui64v "
+      .. "(ni core ni EXT): driver sin temporizadores GPU"
+    return false
+  end
+  -- Buffers de lectura reutilizados: cero asignación por poll.
+  gl.bufId = ffi.new("unsigned int[?]", POOL_QUERIES)
+  gl.bufInt = ffi.new("int[1]")
+  gl.bufU64 = ffi.new("unsigned long long[1]")
+  local okGen = pcall(gl.gen, POOL_QUERIES, gl.bufId)
+  if not okGen or gl.bufId[0] == 0 then
+    estado.motivo = "glGenQueries no devolvió queries "
+      .. "(¿contexto GL aún sin crear?)"
+    return false
+  end
+  for i = POOL_QUERIES - 1, 0, -1 do
+    estado.pool[#estado.pool + 1] = tonumber(gl.bufId[i])
+  end
+  estado.gl, estado.ext = gl, ext
+  estado.listo = true
+  estado.motivo = ext and "disponible (EXT_disjoint_timer_query)"
+    or "disponible"
+  return true
+end
+local function nombreValido(n)
+  return type(n) == "string" and #n >= 1 and #n <= 32
+    and n:match("^[%w_%-]+$") ~= nil
+end
+local function faseDe(nombre)
+  local f = estado.fases[nombre]
+  if f then return f end
+  if #estado.orden >= MAX_FASES then return nil end
+  f = { suma = 0, n = 0, max = 0 }
+  estado.fases[nombre] = f
+  estado.orden[#estado.orden + 1] = nombre
+  return f
+end
+-- Toma una query del pool y deja la marca; nil si no hay.
+local function marca()
+  local id = table.remove(estado.pool)
+  if not id then return nil end
+  if not pcall(estado.gl.counter, id, GL_TIMESTAMP) then
+    estado.pool[#estado.pool + 1] = id
+    return nil
+  end
+  return id
+end
+--- Marca el inicio de una fase. Anidar fases distintas es
+--- válido; reabrir la misma sin cerrar descarta la marca vieja
+--- (un error en el código envuelto no deja la fase colgada).
+function GpuTimers.beginPhase(nombre)
+  if not nombreValido(nombre) then return end
+  if not estado.listo and not inicializar() then return end
+  if not faseDe(nombre) then
+    estado.descartadas = estado.descartadas + 1
+    return
+  end
+  local vieja = estado.abiertas[nombre]
+  if vieja then -- reapertura sin cierre: fuera la marca vieja
+    estado.pool[#estado.pool + 1] = vieja
+    estado.abiertas[nombre] = nil
+    estado.descartadas = estado.descartadas + 1
+  end
+  estado.abiertas[nombre] = marca()
+  if not estado.abiertas[nombre] then
+    estado.descartadas = estado.descartadas + 1
+  end
+end
+--- Cierra la fase y encola el par para lectura diferida.
+function GpuTimers.endPhase(nombre)
+  local idIni = estado.abiertas[nombre]
+  if not idIni then return end
+  estado.abiertas[nombre] = nil
+  local idFin = marca()
+  if not idFin then
+    estado.pool[#estado.pool + 1] = idIni
+    estado.descartadas = estado.descartadas + 1
+    return
+  end
+  estado.pendientes[#estado.pendientes + 1] =
+    { nombre = nombre, ini = idIni, fin = idFin }
+end
+-- En tests el gl inyectado devuelve el valor; con FFI se lee
+-- del buffer reutilizado. Solo se llama si ya está disponible.
+local function leerU64(gl, id)
+  local v = gl.getUi64(id, GL_QUERY_RESULT, gl.bufU64)
+  return type(v) == "number" and v or tonumber(gl.bufU64[0])
+end
+local function leerInt(fn, a, b, buf)
+  local v = b and fn(a, b, buf) or fn(a, buf)
+  return type(v) == "number" and v or tonumber(buf[0])
+end
+--- Lee los resultados ya disponibles (sin bloquear nunca) y
+--- acumula la ventana. Llamar una vez por fotograma tras
+--- present: lo leído es de fotogramas anteriores, por diseño.
+function GpuTimers.poll()
+  if not estado.listo then
+    -- Reintento espaciado si el contexto GL aún no existía.
+    estado.pollDesdeIntento = estado.pollDesdeIntento + 1
+    if estado.pollDesdeIntento >= 60 then
+      estado.pollDesdeIntento = 0
+      inicializar()
+    end
+    return 0
+  end
+  local gl = estado.gl
+  if estado.ext and gl.getIntegerv then
+    local ok, disjunto = pcall(leerInt, gl.getIntegerv,
+      GL_GPU_DISJOINT, nil, gl.bufInt)
+    if ok and disjunto and disjunto ~= 0 then
+      -- Muestra disjunta (reloj GPU reiniciado): todo lo
+      -- pendiente es sospechoso, se descarta entero.
+      for i = estado.cabeza, #estado.pendientes do
+        local p = estado.pendientes[i]
+        estado.pool[#estado.pool + 1] = p.ini
+        estado.pool[#estado.pool + 1] = p.fin
+        estado.disjuntas = estado.disjuntas + 1
+      end
+      estado.pendientes, estado.cabeza = {}, 1
+      return 0
+    end
+  end
+  local leidasAhora = 0
+  while estado.cabeza <= #estado.pendientes
+      and leidasAhora < MAX_POLL do
+    local p = estado.pendientes[estado.cabeza]
+    local okDisp, disp = pcall(leerInt, gl.getIv, p.fin,
+      GL_QUERY_RESULT_AVAILABLE, gl.bufInt)
+    if not okDisp or not disp or disp == 0 then break end
+    local okIni, ini = pcall(leerU64, gl, p.ini)
+    local okFin, fin = pcall(leerU64, gl, p.fin)
+    estado.pool[#estado.pool + 1] = p.ini
+    estado.pool[#estado.pool + 1] = p.fin
+    estado.cabeza = estado.cabeza + 1
+    leidasAhora = leidasAhora + 1
+    estado.leidas = estado.leidas + 1
+    if okIni and okFin and ini and fin and fin >= ini then
+      local ms = (fin - ini) / 1000000
+      local f = ms <= 250 and faseDe(p.nombre) or nil
+      if f then
+        f.suma, f.n = f.suma + ms, f.n + 1
+        if ms > f.max then f.max = ms end
+      else
+        estado.descartadas = estado.descartadas + 1
+      end
+    else
+      estado.descartadas = estado.descartadas + 1
+    end
+  end
+  if estado.cabeza > 64 and estado.cabeza > #estado.pendientes / 2 then
+    local resto = {}
+    for i = estado.cabeza, #estado.pendientes do
+      resto[#resto + 1] = estado.pendientes[i]
+    end
+    estado.pendientes, estado.cabeza = resto, 1
+  end
+  return leidasAhora
+end
+function GpuTimers.available() return estado.listo or inicializar() end
+function GpuTimers.stats()
+  local fases = {}
+  for _, nombre in ipairs(estado.orden) do
+    local f = estado.fases[nombre]
+    fases[nombre] = { mediaMs = f.n > 0 and f.suma / f.n or nil,
+      n = f.n, maxMs = f.max }
+  end
+  return { disponible = estado.listo, motivo = estado.motivo,
+    fases = fases, pendientes = #estado.pendientes - estado.cabeza + 1,
+    descartadas = estado.descartadas, disjuntas = estado.disjuntas,
+    leidas = estado.leidas }
+end
+--- Línea [gpu] para ritmo.log y reinicia la ventana. Sin
+--- muestras de una fase sale sin-dato, nunca 0 inventado.
+function GpuTimers.lineaLog()
+  if not estado.listo then
+    inicializar()
+    if not estado.listo then
+      return "[gpu] estado=no-disponible motivo=" .. estado.motivo
+        .. " (sin gpuMs: la espera de present sigue sin partir)"
+    end
+  end
+  local partes = { "[gpu] estado=" .. estado.motivo }
+  for _, nombre in ipairs(estado.orden) do
+    local f = estado.fases[nombre]
+    if f.n > 0 then
+      partes[#partes + 1] = ("%s=%.2fms(n=%d max=%.2f)"):format(
+        nombre, f.suma / f.n, f.n, f.max)
+    else
+      partes[#partes + 1] = nombre .. "=sin-dato"
+    end
+    f.suma, f.n, f.max = 0, 0, 0
+  end
+  partes[#partes + 1] = ("pendientes=%d descartadas=%d "
+    .. "disjuntas=%d (span GPU entre marcas, lectura diferida)")
+    :format(math.max(0, #estado.pendientes - estado.cabeza + 1),
+      estado.descartadas, estado.disjuntas)
+  return table.concat(partes, " ")
+end
+-- Costura de tests: gl falso devolviendo números en Lua.
+function GpuTimers._setDepsForTest(d) deps, estado = d, nuevoEstado() end
+return GpuTimers
