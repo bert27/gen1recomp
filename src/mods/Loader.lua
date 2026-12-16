@@ -1850,6 +1850,15 @@ function Loader:_api(mod)
                maxWallQuads = refuse, maxRoofQuads = refuse,
                maxWaterQuads = refuse, resolveChunk = refuse,
           resolveFlat = refuse,
+          -- Faltaban en refuse (auditoria 2026-12-16): sin
+          -- permiso, llamarlas daba "attempt to call nil" en
+          -- vez del refuse que nombra el permiso, y una sonda
+          -- type(...) == "function" no distinguia "sin
+          -- permiso" de "fork viejo". Toda funcion de
+          -- NativeMesher.api esta expuesta arriba o rechazada
+          -- aqui (tests/mesher_facade_contract_test.py).
+          meshTrees = refuse, scanChunkBounds = refuse,
+          evalPoseBind = refuse,
           skinPartVerts = refuse, frustumCullAabbs = refuse,
           packInstanceMatrices = refuse,
           gpuPhaseBegin = refuse, gpuPhaseEnd = refuse,
