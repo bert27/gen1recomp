@@ -116,6 +116,7 @@ local state = {
   solapeSinDescontarMs = 0, -- GC+bombeo en solape dentro de noteWork
   pumpSolapeUltimoMs = 0, -- bombeo GPU en solape del último frame
   pumpSolapeEsteFrame = false,
+  pumpTrasEsteFrameMs = 0, -- bombeo en serie tras present (ver slack)
   contadorPump = 0, -- turnos GC/bombeo en ventana estrecha
 }
 
@@ -253,6 +254,7 @@ function FramePacing.reset()
   state.gcSolapeEsteFrame, state.ultimoPresentFin = false, nil
   state.workDevEmaMs, state.solapeSinDescontarMs = nil, 0
   state.pumpSolapeUltimoMs, state.pumpSolapeEsteFrame = 0, false
+  state.pumpTrasEsteFrameMs = 0
   state.contadorPump = 0
   GcSolape.reset()
   ventanaSeq = 0
@@ -280,6 +282,7 @@ end
 -- media serie tras el vencimiento.
 function FramePacing.noteWork(seconds)
   if type(seconds) ~= "number" or seconds <= 0 or seconds > 1 then return end
+  state.pumpTrasEsteFrameMs = 0
   if state.solapeSinDescontarMs > 0 then
     seconds = math.max(0.0001,
       seconds - state.solapeSinDescontarMs / 1000)
@@ -763,6 +766,7 @@ function FramePacing.noteRestoPresent(inicio, fin)
       state.presentSamples = state.presentSamples + 1
       state.presentUltimoMs = esperaMs
       state.ultimoPresentFin = fin
+      state.pumpTrasEsteFrameMs = 0
     end
   end
   if not restoActivo() or not resto.activo then return end
@@ -1006,17 +1010,32 @@ function FramePacing.plan(opts)
     or (state.presentSamples >= PRESENT_MUESTRAS_MIN
       and state.presentEmaMs ~= nil
       and state.presentEmaMs >= PRESENT_ESPERA_MIN_MS)
-  -- Margen por varianza solo con freno probado: empezar antes hace
-  -- que present espere más, no que el cuadro crezca; sin freno
-  -- (vsync sin efecto) empezar antes subiría la tasa sobre el cap.
-  local workPlan = work
+  -- Margen por varianza solo con freno probado. Ojo al signo según
+  -- el objetivo: en el clásico (acabar justo antes del vencimiento)
+  -- el margen adelanta el arranque y present espera el resto; en
+  -- rejilla el peligro es el contrario, acabar ANTES del vblank
+  -- anterior al debido y voltear ahí (intervalo de medio presupuesto,
+  -- cap roto y dt alternando: cap60/panel120 con trabajo EMA 6,1 ms
+  -- y desviación 2,1 acababa a los 6,3 ms, antes del vblank de los
+  -- 8,3, y volteaba a 120 Hz; cap30/panel60 acababa a los 14,7 de
+  -- 16,7). La fórmula anterior sumaba el margen al trabajo también
+  -- en rejilla, empujando el fin justo al otro lado del borde.
+  -- En rejilla el margen retrasa el arranque: el fin esperado queda
+  -- tras el vblank anterior con guarda+desviación de colchón, y un
+  -- fotograma ligero (trabajo EMA-desviación) aún acaba tras él;
+  -- uno pesado acaba más tarde dentro de la ventana y present
+  -- espera igual al vencimiento debido. Sin freno (vsync sin
+  -- efecto) no hay margen: empezar antes subiría la tasa del cap.
+  local margenVarianza = 0
   if frenoProbado and state.workDevEmaMs then
-    workPlan = work + math.min(0.002, state.workDevEmaMs / 1000)
-    if workPlan > budget then workPlan = budget end
+    margenVarianza = math.min(0.002, state.workDevEmaMs / 1000)
   end
+  local workPlan = work + margenVarianza
+  if workPlan > budget then workPlan = budget end
   if opts.vsyncOn and frenoProbado and panelPeriod
       and budget > panelPeriod * 1.05 then
-    target = presentEnd + budget - panelPeriod - workPlan
+    target = presentEnd + budget - panelPeriod
+      + GUARD + margenVarianza - work
   else
     target = presentEnd + budget - workPlan - GUARD
   end
@@ -1038,7 +1057,15 @@ end
 -- are about to take, or the part of the panel period work does not use.
 function FramePacing.slack(opts)
   opts = opts or {}
-  if opts.sleep and opts.sleep > 0 then return opts.sleep end
+  -- El bombeo en serie tras present ya gastó parte de esta misma
+  -- holgura antes de que main.lua pregunte por el GC: descontarlo
+  -- entero. Antes solo entraba en la EMA de trabajo con peso 0,1,
+  -- así que un bombeo de 2 ms reducía la holgura 0,2 ms y el GC
+  -- volvía a gastar de un hueco ya pagado, empujando la fase.
+  local pumpTras = (state.pumpTrasEsteFrameMs or 0) / 1000
+  if opts.sleep and opts.sleep > 0 then
+    return math.max(0, opts.sleep - pumpTras)
+  end
   local hz = tonumber(opts.hz)
   local cap = tonumber(opts.cap) or 0
   -- El presupuesto del fotograma es el mayor de cap y panel: con cap 60
@@ -1057,9 +1084,25 @@ function FramePacing.slack(opts)
   -- margen para varianza/eventos, el presupuesto sobreestima el
   -- hueco y el present siguiente llega tarde tras el vblank.
   -- Dormir para alinear empeora: la palanca es llegar antes.
-  local slack = period - work - 0.002
+  local slack = period - work - 0.002 - pumpTras
   if slack < 0 then slack = 0 end
   return slack
+end
+
+-- ¿El dt anterior perdió un fotograma entero del presupuesto que
+-- manda (el mayor de cap y panel, como en slack)? main.lua lo
+-- comparaba solo con el periodo del panel: con cap60 en panel120
+-- el dt normal de 16,7 ms salía "perdido" cada fotograma y el GC
+-- tras present doblaba su techo (0,6 -> 1,2 ms) compitiendo con
+-- la fase siguiente sin que hubiera vblank perdido que pagar.
+function FramePacing.missedFrame(dt, cap, hz)
+  dt, cap, hz = tonumber(dt), tonumber(cap), tonumber(hz)
+  if not dt or dt <= 0 then return false end
+  local budget = 0
+  if cap and cap > 0 then budget = math.max(budget, 1 / cap) end
+  if hz and hz > 0 then budget = math.max(budget, 1 / hz) end
+  if budget <= 0 then return false end
+  return dt >= budget * 1.8
 end
 
 local function tuneGc(gc)
@@ -1341,8 +1384,11 @@ function FramePacing.pumpSolapeUltimoMs()
 end
 
 -- Trabajo en serie tras present() que noteWork no ve (bombeo de
--- subida GPU en el wrapper de present): si no entra en la EMA, la
--- holgura se sobreestima y pump+GC gastan de un hueco que no hay.
+-- subida GPU en el wrapper de present): se anota el gasto de este
+-- fotograma y slack() lo descuenta entero de la holgura que queda
+-- para el GC. No entra en la EMA de trabajo: la EMA es update+dibujo
+-- y plan() la usa para situar el fin del trabajo; meter el bombeo
+-- ahí adelantaba ese fin en rejilla justo hacia el vblank anterior.
 -- También con ms=0 (main.lua anota cada present): pumpTrasPresent
 -- deja de ser sin-dato cuando el bombeo no entra (ya corrió en
 -- solape, sin cola o sin holgura) y pasa a 0,00 medido.
@@ -1355,9 +1401,7 @@ function FramePacing.noteTrabajoExtra(ms)
       resto.pumpTrasConGasto = resto.pumpTrasConGasto + 1
     end
   end
-  if ms > 0 and state.workEma then
-    state.workEma = state.workEma + (ms / 1000) * 0.1
-  end
+  state.pumpTrasEsteFrameMs = ms
 end
 
 --- [reparacion-142] Id de ventana/fotograma para alinear

@@ -2125,9 +2125,11 @@ function love.run()
             and (love.timer.getTime() + sleep) or nil
           slackOpts.sleep, slackOpts.cap, slackOpts.hz = sleep, cap, hz
           local slack = FramePacing.slack(slackOpts)
-          local period = hz and hz > 0 and 1 / hz or nil
           FramePacing.gcStep(slack, {
-            missedFrame = period ~= nil and dt >= period * 1.8,
+            -- Presupuesto que manda (cap o panel, el mayor), no
+            -- solo el periodo del panel: cap60/panel120 con dt
+            -- normal de 16,7 ms no ha perdido ningún fotograma.
+            missedFrame = FramePacing.missedFrame(dt, cap, hz),
           })
           if wakeAt then sleepUntilFrame(wakeAt) end
         end
