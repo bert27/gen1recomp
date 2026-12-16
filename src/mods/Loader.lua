@@ -1646,6 +1646,7 @@ function Loader:_api(mod)
     mesher = (function()
       local NativeMesher = engineRequire("src.mods.NativeMesher")
       local api = NativeMesher and NativeMesher.api
+      local gpuTimersMod = nil -- cacheado: gpuPhase va por fotograma
       if mod.manifest.permissionSet.mesh and api then
         return {
           available = function() return api.available() end,
@@ -1668,6 +1669,28 @@ function Loader:_api(mod)
           meshTrees = function(_, ...) return api.meshTrees(...) end,
           scanChunkBounds = function(_, ...) return api.scanChunkBounds(...) end,
           evalPoseBind = function(_, ...) return api.evalPoseBind(...) end,
+          -- Faltaban en la fachada (fork rust 36526af6): el mod
+          -- rust las busca con type(...) == "function" y sin
+          -- esto caía a su camino anterior en silencio, así que
+          -- skin/frustum/matrices no estaban conectadas de
+          -- verdad pese a existir en NativeMesher.api.
+          skinPartVerts = function(_, ...) return api.skinPartVerts(...) end,
+          frustumCullAabbs = function(_, ...) return api.frustumCullAabbs(...) end,
+          packInstanceMatrices = function(_, ...) return api.packInstanceMatrices(...) end,
+          -- Temporizadores GPU por fase (src/core/GpuTimers.lua):
+          -- el mod marca sus fases (sombras/personajes/hierba)
+          -- dentro de "dibujo" y la línea [gpu] de ritmo.log las
+          -- nombra con lectura diferida, sin sincronizar. Nombre
+          -- acotado validado en el motor; sin GPU disponible es
+          -- no-op. No devuelve datos al mod: el log es del motor.
+          gpuPhaseBegin = function(_, nombre)
+            gpuTimersMod = gpuTimersMod
+              or engineRequire("src.core.GpuTimers") or false
+            if gpuTimersMod then gpuTimersMod.beginPhase(nombre) end
+          end,
+          gpuPhaseEnd = function(_, nombre)
+            if gpuTimersMod then gpuTimersMod.endPhase(nombre) end
+          end,
           buildAvailable = function()
             local MW = engineRequire("src.mods.MeshWorker")
             return MW ~= nil and MW.buildAvailable() and api.available()
@@ -1830,6 +1853,9 @@ function Loader:_api(mod)
                maxWaterQuads = refuse, setThreads = refuse,
                numThreads = refuse, resolveChunk = refuse,
           resolveFlat = refuse,
+          skinPartVerts = refuse, frustumCullAabbs = refuse,
+          packInstanceMatrices = refuse,
+          gpuPhaseBegin = refuse, gpuPhaseEnd = refuse,
           buildAvailable = function() return false end,
           buildMapAvailable = function() return false end,
           buildChunkAsync = refuse, buildMapAsync = refuse,

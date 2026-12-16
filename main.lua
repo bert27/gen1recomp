@@ -232,6 +232,11 @@ local FrameProfiler = require("src.core.FrameProfiler")
 -- [resto-1294] Marcas del resto del cuadro (present/vsync/GC/sleep/
 -- eventos) en los wrappers de abajo; love.run no se toca (shell 4).
 local FramePacing = require("src.core.FramePacing")
+-- Temporizadores GPU por fase con lectura diferida: marcas en
+-- los mismos wrappers que el resto (update/dibujo/flush/subida)
+-- y poll() tras present. Sin símbolos GL es no-op y la línea
+-- [gpu] de ritmo.log nombra el motivo.
+local GpuTimers = require("src.core.GpuTimers")
 local function restoClock()
   if love and love.timer and love.timer.getTime then
     return love.timer.getTime()
@@ -290,6 +295,9 @@ local function wrapPresent()
     FramePacing.noteRestoPresent(restoInicio, restoClock())
     FrameProfiler.pop("present")
     FrameProfiler.endFrame()
+    -- Lectura diferida de temporizadores GPU: solo resultados
+    -- ya disponibles, nunca sincroniza con la GPU.
+    GpuTimers.poll()
     -- Si el bombeo ya corrió en solape antes de present, no repetir
     -- en serie tras present (empujaría la fase siguiente 1:1). Se
     -- anota también el 0: pumpTrasPresent=0,00 medido frente a
@@ -314,7 +322,9 @@ local function wrapPresent()
       -- EMA de trabajo (antes no se contaba en ningún sitio).
       slack = math.max(0, slack - (FramePacing.gcSolapeUltimoMs()
         + FramePacing.pumpSolapeUltimoMs()) / 1000)
+      GpuTimers.beginPhase("subida")
       pumpTrasMs = GpuUpload.pumpSlack(slack) or 0
+      GpuTimers.endPhase("subida")
     end
     if GpuUpload then FramePacing.noteTrabajoExtra(pumpTrasMs) end
   end
@@ -1892,7 +1902,9 @@ do
     FrameProfiler.beginFrame(enJuego)
     FrameProfiler.push("update")
     local restoInicio = restoClock()
+    if enJuego then GpuTimers.beginPhase("update") end
     local a, b = gameUpdate(dt)
+    if enJuego then GpuTimers.endPhase("update") end
     FramePacing.noteRestoUpdate(restoInicio, restoClock(), enJuego)
     FrameProfiler.pop("update")
     return a, b
@@ -1901,7 +1913,11 @@ do
   function love.draw(...)
     FrameProfiler.push("draw")
     local restoInicio = restoClock()
+    local enJuegoDraw = Game ~= nil and not (Importer or editorMode
+      or Studio or TouchEditor or Prelaunch)
+    if enJuegoDraw then GpuTimers.beginPhase("dibujo") end
     local a, b = gameDraw(...)
+    if enJuegoDraw then GpuTimers.endPhase("dibujo") end
     FramePacing.noteRestoDraw(restoInicio, restoClock())
     FrameProfiler.pop("draw")
     FrameProfiler.sampleGfx()
@@ -1917,9 +1933,11 @@ do
       or Studio or TouchEditor or Prelaunch)
     if enJuego then
       local flushInicio = restoClock()
+      GpuTimers.beginPhase("flush")
       if love.graphics and love.graphics.flushBatch then
         love.graphics.flushBatch()
       end
+      GpuTimers.endPhase("flush")
       local flushFin = restoClock()
       if flushInicio and flushFin then
         FramePacing.noteRestoFlush((flushFin - flushInicio) * 1000)
@@ -1949,7 +1967,9 @@ do
           cap = capSolape, hz = hzSolape, hayPump = true,
         })
         if pumpMs > 0 then
+          GpuTimers.beginPhase("subida")
           gastadoPumpMs = solapeGpuUpload.pump(pumpMs) or 0
+          GpuTimers.endPhase("subida")
         end
       else
         FramePacing.presupuestoPumpSolape({ hayPump = false })
