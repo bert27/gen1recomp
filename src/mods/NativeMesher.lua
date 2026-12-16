@@ -165,27 +165,12 @@ typedef struct TmWallFlags {
   uint8_t  _reserved[5];
 } TmWallFlags;
 
-typedef struct TmOutput {
-  float   *verts;
-  uint32_t n_verts;
-  uint32_t cap_verts;
-  uint32_t *indices;
-  uint32_t n_indices;
-  uint32_t cap_indices;
-  uint32_t n_quads;
-  uint32_t n_cells_emitted;
-  uint32_t n_cells_skipped;
-  int32_t  error;
-} TmOutput;
-
 const char *tm_version(void);
 uint64_t tm_max_quads(uint32_t width, uint32_t height);
 uint64_t tm_max_wall_quads(uint32_t width, uint32_t height, uint32_t max_bands_per_side);
 uint64_t tm_max_roof_quads(uint32_t width, uint32_t height);
 uint64_t tm_max_water_quads(uint32_t width, uint32_t height);
 int32_t tm_fill_quad_indices(uint32_t *out, uint32_t n_quads);
-int32_t tm_set_threads(uint32_t n);
-uint32_t tm_num_threads(void);
 int32_t tm_mesh_terrain_into(const uint16_t *tiles,
                              const float *heights,
                              const float *top_h,
@@ -194,12 +179,6 @@ int32_t tm_mesh_terrain_into(const uint16_t *tiles,
                              float *verts_out,
                              uint32_t *idx_out,
                              uint32_t *n_skipped_out);
-int32_t tm_mesh_terrain(const uint16_t *tiles,
-                        const float *heights,
-                        const float *top_h,
-                        const uint8_t *skip,
-                        const TmParams *params,
-                        TmOutput *out);
 int32_t tm_mesh_walls_into(const float *heights,
                            const float *top_h,
                            const uint16_t *tiles,
@@ -218,32 +197,6 @@ int32_t tm_mesh_walls_into(const float *heights,
                            uint32_t *idx_out,
                            size_t idx_cap,
                            uint32_t *n_skipped_out);
-int32_t tm_mesh_walls_into_par(const float *heights,
-                               const float *top_h,
-                               const uint16_t *tiles,
-                               const uint16_t *tile_map,
-                               const uint8_t *has_run,
-                               const float *run_h,
-                               const int32_t *run_front,
-                               const int32_t *run_north,
-                               const uint8_t *upright,
-                               const uint16_t *shape_class,
-                               const uint8_t *skip_side_wall,
-                               const TmParams *params,
-                               const TmWallFlags *flags,
-                               float *verts_out,
-                               size_t verts_cap_floats,
-                               uint32_t *idx_out,
-                               size_t idx_cap,
-                               uint32_t *n_skipped_out);
-int32_t tm_mesh_terrain_into_par(const uint16_t *tiles,
-                                 const float *heights,
-                                 const float *top_h,
-                                 const uint8_t *skip,
-                                 const TmParams *params,
-                                 float *verts_out,
-                                 uint32_t *idx_out,
-                                 uint32_t *n_skipped_out);
 int32_t tm_mesh_water_into(const uint8_t *water,
                            const uint8_t *bed,
                            const float *bed_h,
@@ -377,9 +330,6 @@ int32_t tm_frustum_cull_aabbs(uint32_t       n_chunks,
 int32_t tm_pack_instance_matrices(uint32_t       n,
                                   const double  *mats_row_major,
                                   float         *verts_out);
-void tm_free_f32(float *ptr, size_t len, size_t cap);
-void tm_free_u32(uint32_t *ptr, size_t len, size_t cap);
-void tm_free_output(TmOutput *out);
 ]])
   -- NOTE: no ffiOf() here -- it is declared below, and ensureLib runs
   -- before that declaration executes; the module-level ffi upvalue is
@@ -1473,24 +1423,6 @@ local function maxWaterQuads(w, h)
   return tonumber(okLib.tm_max_water_quads(w, h))
 end
 
-local function setThreads(n)
-  local okLib, err = checkLib()
-  if not okLib then return nil, err end
-  n = n or 0
-  if type(n) ~= "number" or math.floor(n) ~= n or n < 0 then
-    return nil, "thread count must be a non-negative integer (0 = auto)"
-  end
-  local rc = okLib.tm_set_threads(n)
-  if rc ~= 0 then return nil, ("tm_set_threads returned %d"):format(rc) end
-  return true
-end
-
-local function numThreads()
-  local okLib, err = checkLib()
-  if not okLib then return nil, err end
-  return tonumber(okLib.tm_num_threads())
-end
-
 -- ============================================================================
 -- resolveChunk: resolucion de celdas EN EL MOTOR (opcion 2).
 -- ============================================================================
@@ -2492,8 +2424,6 @@ NativeMesher.api = {
   maxWallQuads = maxWallQuads,
   maxRoofQuads = maxRoofQuads,
   maxWaterQuads = maxWaterQuads,
-  setThreads = setThreads,
-  numThreads = numThreads,
   resolveChunk = resolveChunk,
   resolveFlat = resolveFlat,
   meshTrees = meshTrees,

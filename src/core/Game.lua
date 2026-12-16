@@ -476,29 +476,9 @@ function Game:update(dt)
   require("src.render.Pipelines").update(dt)
   pcall(discordPresenceUpdate, dt)
   self:updateSync(dt)
-  -- Steady-state memory backstop: advance the incremental collector one
-  -- small step every few rendered frames.  The heavy GPU objects are now
-  -- freed explicitly (map eviction, battle exit, canvas/renderer swaps), so
-  -- this only has to keep ordinary Lua-heap garbage (per-frame tables) from
-  -- drifting upward over a long session, and to spread collection out so the
-  -- default lazy schedule never batches it into a visible pause.  Every 4th
-  -- frame (not every frame) so the stepping itself does not compete with
-  -- the frame budget on weak single-core handhelds.
-  self.gcStepFrame = (self.gcStepFrame or 0) + 1
-  -- Con FramePacing activo el GC acotado ya corre en solape con la
-  -- espera de present (GcSolape) y tras present como respaldo: este
-  -- step(1) dentro de update era un tercer GC sin presupuesto en
-  -- mitad del trabajo (updateMotor), capaz de pagar la fase atómica
-  -- justo antes de dibujar. Solo queda como respaldo legacy
-  -- (POKEPORT_FRAME_PACING=0 o shell vieja sin FramePacing cargado).
-  local pacing = package.loaded["src.core.FramePacing"]
-  local pacingActivo = pacing and pacing.enabled and pacing.enabled()
-  if collectgarbage and not pacingActivo
-      and self.gcStepFrame % 4 == 0 then
-    FrameProfiler.push("gc")
-    collectgarbage("step", 1)
-    FrameProfiler.pop("gc")
-  end
+  -- Rama rust: sin tercer conductor de GC. El GC acotado de
+  -- FramePacing/GcSolape es el dueno unico; con el pacing apagado
+  -- (POKEPORT_FRAME_PACING=0) no hay step manual (bisect asumido).
   if relojTramos and tUpdateInicio and tTrasLogica and tTrasMusica then
     local tFin = relojTramos()
     local logicaMs = (tTrasLogica - tUpdateInicio) * 1000
