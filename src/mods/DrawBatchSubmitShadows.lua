@@ -10,7 +10,12 @@
 -- lienzo guarda la profundidad minima, es idempotente).
 -- Items opacos no asignan textura (su variante no muestrea;
 -- asignarla ensuciaria la cache del pase principal). En items
--- de descarte se restaura la textura previa de la malla. Los
+-- de descarte se restaura la textura previa de la malla.
+-- Items con first/count (seccion de caster estatico, rango
+-- de vertices 1-based de la malla residente) dibujan solo ese
+-- rango: setDrawRange(first, count), draw/drawInstanced y
+-- setDrawRange() para dejar la malla como estaba, tambien si
+-- el draw falla. Sin rango, malla entera como siempre. Los
 -- instanciados adjuntan ModeloFila0..2 con el buffer de
 -- instancias del motor, empaquetado por Rust
 -- (tm_pack_instance_matrices, el mismo del mod), y sueltan los
@@ -128,7 +133,14 @@ local function drawInstanced(g, item)
       return false, "attachAttribute-fallo"
     end
   end
+  if item.first ~= nil then
+    pcall(item.mesh.setDrawRange, item.mesh,
+      item.first, item.count)
+  end
   local ok = pcall(g.drawInstanced, item.mesh, n)
+  if item.first ~= nil then
+    pcall(item.mesh.setDrawRange, item.mesh)
+  end
   for i = 1, 3 do
     pcall(item.mesh.detachAttribute, item.mesh, FORMAT[i][1])
   end
@@ -158,6 +170,15 @@ function Shadows.submit(g, lote)
     end
     if not isShader(variantFor(shaders, item)) then
       return false, "variante-shader-ausente"
+    end
+    if item.first ~= nil or item.count ~= nil then
+      if type(item.first) ~= "number" or item.first < 1
+          or type(item.count) ~= "number" or item.count < 1 then
+        return false, "rango-invalido-en-lote"
+      end
+      if type(item.mesh.setDrawRange) ~= "function" then
+        return false, "rango-no-soportado-en-lote"
+      end
     end
     if item.tipo == "instanciado" then
       local n = math.floor(tonumber(item.n) or 0)
@@ -241,7 +262,14 @@ function Shadows.submit(g, lote)
         end
         lastModel = model
       end
+      if item.first ~= nil then
+        pcall(item.mesh.setDrawRange, item.mesh,
+          item.first, item.count)
+      end
       local ok = pcall(g.draw, item.mesh)
+      if item.first ~= nil then
+        pcall(item.mesh.setDrawRange, item.mesh)
+      end
       if touched then
         pcall(item.mesh.setTexture, item.mesh, prevTex)
       end
