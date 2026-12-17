@@ -1675,6 +1675,7 @@ function Loader:_api(mod)
           skinPartVerts = function(_, ...) return api.skinPartVerts(...) end,
           frustumCullAabbs = function(_, ...) return api.frustumCullAabbs(...) end,
           packInstanceMatrices = function(_, ...) return api.packInstanceMatrices(...) end,
+          shuffleColumns = function(_, ...) return api.shuffleColumns(...) end,
           -- Temporizadores GPU por fase (src/core/GpuTimers.lua):
           -- el mod marca sus fases (sombras/personajes/hierba)
           -- dentro de "dibujo" y la línea [gpu] de ritmo.log las

@@ -37,7 +37,7 @@
 
 local NativeMesher = {}
 
-NativeMesher.VERSION = "0.2.0"
+NativeMesher.VERSION = "0.3.0"
 
 -- ffi is captured ONCE, here, at module load (engine state, real caller).
 -- It must never be required lazily inside a function a mod can invoke:
@@ -330,6 +330,12 @@ int32_t tm_frustum_cull_aabbs(uint32_t       n_chunks,
 int32_t tm_pack_instance_matrices(uint32_t       n,
                                   const double  *mats_row_major,
                                   float         *verts_out);
+int32_t tm_shuffle_columns(const uint8_t *src,
+                           uint32_t       len,
+                           uint32_t       stride,
+                           uint32_t       inverse,
+                           uint8_t       *out,
+                           uint32_t       out_len);
 ]])
   -- NOTE: no ffiOf() here -- it is declared below, and ensureLib runs
   -- before that declaration executes; the module-level ffi upvalue is
@@ -2407,6 +2413,32 @@ local function resolveFlat(flat, rect, opts)
   return result, err
 end
 
+-- [pack-columnas] Transposicion por columnas (stride 24) de un marco
+-- del pack/aux antes de comprimir, y su inversa exacta al hidratar.
+-- Entrada y salida son cadenas Lua del mismo tamano: el mod nunca ve
+-- punteros. Sin libreria o con stride invalido devuelve nil+motivo y
+-- el mod degrada a su transposicion Lua (correcta, mas lenta).
+local MAX_SHUFFLE_BYTES = 64 * 1024 * 1024
+local function shuffleColumns(data, stride, inverse)
+  local okLib, why = checkLib()
+  if not okLib then return nil, why end
+  if type(data) ~= "string" then return nil, "shuffleColumns: cadena esperada" end
+  if #data > MAX_SHUFFLE_BYTES then return nil, "shuffleColumns: marco enorme" end
+  stride = math.floor(tonumber(stride) or 0)
+  if stride < 2 or stride > 256 then return nil, "shuffleColumns: stride invalido" end
+  if #data == 0 then return "" end
+  local ffi = ffiOf()
+  local src = ffi.new("uint8_t[?]", #data)
+  ffi.copy(src, data, #data)
+  local out = ffi.new("uint8_t[?]", #data)
+  local rc = okLib.tm_shuffle_columns(src, #data, stride,
+    inverse and 1 or 0, out, #data)
+  if rc ~= 0 then
+    return nil, ("tm_shuffle_columns devolvio %d"):format(rc)
+  end
+  return ffi.string(out, #data)
+end
+
 -- The public surface the Loader binds as mod.mesher (behind "mesh").
 -- Plain functions; the Loader wraps them in the colon-style facade, so a
 -- mod calls mod.mesher:terrainInto(...) like mod.fetch:get(...).
@@ -2432,6 +2464,7 @@ NativeMesher.api = {
   skinPartVerts = skinPartVerts,
   frustumCullAabbs = frustumCullAabbs,
   packInstanceMatrices = packInstanceMatrices,
+  shuffleColumns = shuffleColumns,
 }
 
 return NativeMesher
