@@ -361,18 +361,32 @@ function GpuTimers.lineaLog()
     f.suma, f.n, f.max = 0, 0, 0
   end
   local cabeza = estado.pendientes[estado.cabeza]
-  partes[#partes + 1] = ("leidas=%d polls=%d pendientes=%d "
-    .. "descartadas=%d descartadasCabeza=%d disjuntas=%d "
-    .. "edadCabeza=%d ultimoDisponible=%d erroresLectura=%d "
+  -- [auditoria-logs] leidas/polls/descartadas/errores eran
+  -- acumulados de sesion en una linea de ventana: leidas>0 no
+  -- probaba lecturas EN esta ventana (el falso verde de
+  -- leidas=0 al reves). Ahora delta de ventana + total.
+  local prev = estado._logPrevio or {}
+  local function delta(k) return estado[k] - (prev[k] or 0) end
+  partes[#partes + 1] = ("leidasVentana=%d leidasTotal=%d "
+    .. "pollsVentana=%d pendientes=%d "
+    .. "descartadasVentana=%d descartadasCabezaVentana=%d "
+    .. "disjuntasVentana=%d "
+    .. "edadCabeza=%d ultimoDisponible=%d "
+    .. "erroresLecturaVentana=%d erroresLecturaTotal=%d "
     .. "muestreo=1/%d (span GPU entre marcas, lectura diferida)")
-    :format(estado.leidas, estado.polls,
+    :format(delta("leidas"), estado.leidas, delta("polls"),
       math.max(0, #estado.pendientes - estado.cabeza + 1),
-      estado.descartadas, estado.descartadasCabeza,
-      estado.disjuntas,
+      delta("descartadas"), delta("descartadasCabeza"),
+      delta("disjuntas"),
       cabeza and (estado.fotograma
         - (cabeza.fotograma or 0)) or 0,
-      estado.ultimoDisponible, estado.erroresLectura,
-      MUESTREO_CADA)
+      estado.ultimoDisponible, delta("erroresLectura"),
+      estado.erroresLectura, MUESTREO_CADA)
+  estado._logPrevio = { leidas = estado.leidas,
+    polls = estado.polls, descartadas = estado.descartadas,
+    descartadasCabeza = estado.descartadasCabeza,
+    disjuntas = estado.disjuntas,
+    erroresLectura = estado.erroresLectura }
   if estado.erroresLectura > 0 then
     partes[#partes + 1] =
       "ultimoErrorLectura=" .. (estado.ultimoErrorLectura or "?")

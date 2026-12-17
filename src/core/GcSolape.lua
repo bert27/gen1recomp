@@ -290,10 +290,13 @@ function GcSolape.ejecutar(opts)
 end
 
 --- Línea de log en español (ritmo.log): gasto medio y peor paso.
+--- [auditoria-logs] estado es acumulado de sesion y lineaLog NO
+--- lo reinicia: gasto/peor/ciclos no son de ventana salvo que el
+--- llamante llame reset() tras emitir (no verificado en staging).
 function GcSolape.lineaLog(fotogramas)
   local f = math.max(1, tonumber(fotogramas) or 1)
   return string.format(
-    "[gc-solape] gasto=%.3f ms/f fotogramasConGasto=%d"
+    "[gc-solape] gasto=%.3f ms/f fotogramasConPresupuesto=%d"
     .. " peorFotograma=%.2f ms peorPaso=%.2f ms ciclos=%d"
     .. " trozoKB=%d guardaMs=%.2f pasos=%d",
     estado.msTotal / f, estado.frames, estado.msPeor,
