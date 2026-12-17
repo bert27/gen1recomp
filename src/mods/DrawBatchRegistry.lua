@@ -70,10 +70,21 @@ local function buildEntries(entries)
         and not isObject(e.texture, { "getWidth" }) then
       return nil, "entrada " .. i .. ": textura invalida"
     end
-    local first = math.floor(tonumber(e.first) or 1)
-    local count = math.floor(tonumber(e.count) or 0)
-    local inst = math.floor(tonumber(e.instances) or 0)
-    if first < 1 or count < 0 or inst < 0
+    -- NaN/inf/>u32: math.floor(NaN) pasa toda comparacion y el
+    -- empaquetado u32 truncaba en silencio (nativo != Lua).
+    local function enteroU32(v, defecto)
+      local n = tonumber(v)
+      if n == nil then return defecto end
+      if n ~= n or n == math.huge or n == -math.huge
+          or n < 0 or n > 4294967295 or n ~= math.floor(n) then
+        return nil
+      end
+      return n
+    end
+    local first = enteroU32(e.first, 1)
+    local count = enteroU32(e.count, 0)
+    local inst = enteroU32(e.instances, 0)
+    if not first or not count or not inst or first < 1
         or (count > 0 and first + count - 1 > 4294967295) then
       return nil, "entrada " .. i .. ": rango invalido"
     end
@@ -98,7 +109,10 @@ local function buildEntries(entries)
       end
       local parts = {}
       for j = 1, 16 do
-        if type(e.model[j]) ~= "number" then
+        if type(e.model[j]) ~= "number"
+            or e.model[j] ~= e.model[j]
+            or e.model[j] == math.huge
+            or e.model[j] == -math.huge then
           return nil, "entrada " .. i
             .. ": modelo de 16 numeros esperado"
         end
@@ -156,6 +170,9 @@ local function packEntries(b)
   end
   if not ptr then return nil, "getFFIPointer-devolvio-nil" end
   local okOut, out = pcall(data.newByteData, b.n * 32)
+  if okOut and out and not out.getFFIPointer then
+    return nil, "ByteData-salida-sin-getFFIPointer"
+  end
   if not okOut then
     return nil, "newByteData-salida-fallo: " .. causa(out)
   end
@@ -210,6 +227,9 @@ function Registry.update(modId, batchId, entries)
   end
   local nb, err = buildEntries(entries)
   if not nb then return nil, (err) end
+  if nb.hasModel and not b.shader then
+    return nil, ("modelo por entrada sin shader en el lote")
+  end
   nb.name, nb.modId, nb.shader = b.name, b.modId, b.shader
   nb.orderIndependent = b.orderIndependent
   nb.packed, nb.packedReason = packEntries(nb)

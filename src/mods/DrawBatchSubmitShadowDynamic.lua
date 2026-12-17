@@ -23,7 +23,8 @@ local Dynamic = {}
 local deps = nil -- costura de tests: { graphics= }
 
 local function released(v)
-  if v and type(v.isReleased) == "function" then
+  if (type(v) == "userdata" or type(v) == "table")
+      and type(v.isReleased) == "function" then
     local ok, rel = pcall(v.isReleased, v)
     return ok and rel == true
   end
@@ -83,8 +84,12 @@ function Dynamic.submit(g, lote)
       if released(item.mesh) then
         return false, "malla-liberada-en-lote"
       end
-      if item.texture ~= nil and released(item.texture) then
-        return false, "textura-liberada-en-lote"
+      if item.texture ~= nil
+          and ((type(item.texture) ~= "userdata"
+            and type(item.texture) ~= "table")
+            or released(item.texture)
+            or type(item.mesh.getTexture) ~= "function") then
+        return false, "textura-invalida-en-lote"
       end
       draws = draws + 1
     else
@@ -147,7 +152,7 @@ function Dynamic.submit(g, lote)
       end
     else
       local prevTex, touched = nil, false
-      if item.texture ~= nil and item.mesh.getTexture then
+      if item.texture ~= nil then
         local ok, cur = pcall(item.mesh.getTexture, item.mesh)
         if not ok then
           return false, "getTexture-fallo-en-lote",
@@ -163,8 +168,13 @@ function Dynamic.submit(g, lote)
         end
       end
       local ok = pcall(g.draw, item.mesh)
+      local okTex = true
       if touched then
-        pcall(item.mesh.setTexture, item.mesh, prevTex)
+        okTex = pcall(item.mesh.setTexture, item.mesh, prevTex)
+      end
+      if ok and not okTex then
+        return false, "restaurar-textura-fallo-en-lote",
+          { drawn = drawn + 1 }
       end
       if not ok then
         return false, "draw-fallo-en-lote", { drawn = drawn }

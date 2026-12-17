@@ -239,23 +239,11 @@ local rawRequire = require
 -- a module the loader pulls in late on the mod's behalf.  The mod asked for
 -- a facade, not for this module nor for whatever it drags in, so the whole
 -- load runs at shim depth and neither level is attributed to the mod.
-local _engineRequireFallos = {}
 local function engineRequire(name)
   devShim.depth = devShim.depth + 1
   local ok, module = pcall(rawRequire, name)
   devShim.depth = devShim.depth - 1
-  if not ok then
-    -- [auditoria-vrequire] El error se perdia y cada llamada
-    -- reintentaba el require entero (por lote y fotograma).
-    -- Se nombra una vez por modulo; el reintento sigue (un
-    -- modulo puede entrar tras cargar la dylib).
-    if not _engineRequireFallos[name] then
-      _engineRequireFallos[name] = true
-      print("[motor] require de " .. tostring(name)
-        .. " fallo: " .. tostring(module))
-    end
-    return nil
-  end
+  if not ok then return nil end
   return module
 end
 
@@ -1664,8 +1652,7 @@ function Loader:_api(mod)
           available = function() return api.available() end,
           version = function() return api.version() end,
           identity = function()
-            return api.identity and api.identity() or nil
-          end,
+            return api.identity and api.identity() or nil end,
           loadError = function() return api.loadError() end,
           resolveChunk = function(_, ...) return api.resolveChunk(...) end,
           resolveFlat = function(_, ...) return api.resolveFlat(...) end,
@@ -1888,16 +1875,7 @@ function Loader:_api(mod)
             if not DS then
               return false, "fork-sin-DrawBatchSubmit"
             end
-            -- [auditoria-vrequire] Nunca lanzar al mod: un
-            -- error a mitad no garantiza "sin dibujar", el
-            -- parcial lo dice con drawn=-1 (desconocido).
-            local okS, resS, extraS, parcialS = pcall(
-              DS.submit, modId, pase, lote)
-            if not okS then
-              return false, "error-motor: " .. tostring(resS),
-                { drawn = -1 }
-            end
-            return resS, extraS, parcialS
+            return DS.submit(modId, pase, lote)
           end,
           drawBatchStats = function()
             local DB = engineRequire("src.mods.DrawBatch")

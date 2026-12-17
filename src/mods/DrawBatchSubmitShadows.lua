@@ -1,12 +1,12 @@
--- Lote inmediato de sombras estaticas (submitDrawBatch): el mod dejo
--- el lienzo abierto; aqui variante de shader por item, lightVP una
--- vez por variante, model solo si cambia, orden de items. Validacion
--- antes del primer draw: false+motivo y el mod repite por Lua (lienzo
--- de profundidad minima, idempotente). Opacos sin textura; descarte
--- restaura la previa. first/count = seccion de caster (setDrawRange
--- y limpieza tambien si el draw falla). Instanciados: ModeloFila0..2
--- empaquetado por Rust (tm_pack_instance_matrices), atributos sueltos
--- al terminar cada item.
+-- Lote inmediato de sombras estaticas (submitDrawBatch).
+-- El mod dejo el lienzo abierto; aqui variante de shader por
+-- item, lightVP una vez por variante, model si cambia, orden
+-- de items. Validacion antes del primer draw: false+motivo+
+-- {drawn} y el mod repite por Lua (lienzo idempotente).
+-- Opacos no asignan textura; descarte restaura la previa.
+-- first/count = rango 1-based con setDrawRange y restauracion.
+-- Instanciados: ModeloFila0..2 con buffer del motor
+-- (tm_pack_instance_matrices), atributos soltados al salir.
 local Shadows = {}
 local deps = nil -- costura de tests: { graphics=, pack= }
 local instanceBuffer = nil -- { mesh=, data=, ptr=, capacidad= }
@@ -19,7 +19,8 @@ local IDENTITY = { 1, 0, 0, 0, 0, 1, 0, 0,
   0, 0, 1, 0, 0, 0, 0, 1 }
 
 local function released(v)
-  if v and type(v.isReleased) == "function" then
+  if (type(v) == "userdata" or type(v) == "table")
+      and type(v.isReleased) == "function" then
     local ok, rel = pcall(v.isReleased, v)
     return ok and rel == true
   end
@@ -48,10 +49,15 @@ local function packFn()
   if deps and deps.pack then return deps.pack end
   local ok, NativeMesher = pcall(require,
     "src.mods.NativeMesher")
-  if ok and NativeMesher and NativeMesher.api then
+  if not ok then
+    return nil, "sin-NativeMesher: " .. tostring(NativeMesher)
+  end
+  if NativeMesher and NativeMesher.api
+      and type(NativeMesher.api.packInstanceMatrices)
+        == "function" then
     return NativeMesher.api.packInstanceMatrices
   end
-  return nil
+  return nil, "packInstanceMatrices-no-expuesto"
 end
 
 -- Buffer de instancias reutilizable (48 B por instancia).
@@ -85,9 +91,10 @@ end
 local function drawInstanced(g, item)
   local n = math.floor(tonumber(item.n) or 0)
   local buffer = bufferFor(g, n)
-  local pack = packFn()
+  local pack, packMotivo = packFn()
   if not buffer or not pack then
-    return false, "sin-empaquetado-instancias"
+    return false, "sin-empaquetado-instancias: "
+      .. tostring(packMotivo or "sin-buffer-instancias")
   end
   if not item.opaque and item.texture then
     if not pcall(item.mesh.setTexture, item.mesh,
@@ -118,14 +125,11 @@ local function drawInstanced(g, item)
       return false, "attachAttribute-fallo"
     end
   end
-  -- [auditoria-vrequire] setDrawRange ignorado: rango no
-  -- aplicado = caster entero contando como seccion.
-  local okRango = true
   if item.first ~= nil then
-    okRango = pcall(item.mesh.setDrawRange, item.mesh,
+    pcall(item.mesh.setDrawRange, item.mesh,
       item.first, item.count)
   end
-  local ok = okRango and pcall(g.drawInstanced, item.mesh, n)
+  local ok = pcall(g.drawInstanced, item.mesh, n)
   if item.first ~= nil then
     pcall(item.mesh.setDrawRange, item.mesh)
   end
@@ -153,20 +157,25 @@ function Shadows.submit(g, lote)
     if released(item.mesh) then
       return false, "malla-liberada-en-lote"
     end
-    if not item.opaque and item.texture == nil then
-      -- [auditoria-vrequire] Descarte sin textura dibujaba
-      -- con la textura que trajera la malla, en verde.
-      return false, "descarte-sin-textura-en-lote"
+    if item.tipo ~= nil and item.tipo ~= "instanciado"
+        and item.tipo ~= "simple" and item.tipo ~= "rango" then
+      return false, "tipo-no-soportado-en-sombras:"
+        .. tostring(item.tipo)
     end
-    if not item.opaque and released(item.texture) then
-      return false, "textura-liberada-en-lote"
+    if not item.opaque and item.texture ~= nil
+        and ((type(item.texture) ~= "userdata"
+          and type(item.texture) ~= "table")
+          or released(item.texture)) then
+      return false, "textura-invalida-en-lote"
     end
     if not isShader(variantFor(shaders, item)) then
       return false, "variante-shader-ausente"
     end
     if item.first ~= nil or item.count ~= nil then
-      if type(item.first) ~= "number" or item.first < 1
-          or type(item.count) ~= "number" or item.count < 1 then
+      local function entero(v)
+        return type(v) == "number" and v >= 1
+          and v == math.floor(v) and v < math.huge end
+      if not entero(item.first) or not entero(item.count) then
         return false, "rango-invalido-en-lote"
       end
       if type(item.mesh.setDrawRange) ~= "function" then
@@ -189,20 +198,22 @@ function Shadows.submit(g, lote)
     end
     vertices = vertices + (tonumber(item.vertices) or 0)
   end
-  local current, cambios = nil, 0
+  local current, cambios, drawn = nil, 0, 0
   local lightSent, lastModel = {}, nil
   for _, item in ipairs(items) do
     local sh = variantFor(shaders, item)
     if sh ~= current then
       if not pcall(g.setShader, sh) then
-        return false, "setShader-fallo-en-lote"
+        return false, "setShader-fallo-en-lote",
+          { drawn = drawn }
       end
       current, cambios, lastModel = sh, cambios + 1, nil
       if not lightSent[sh] then
         local ok, err = pcall(sh.send, sh, "lightVP",
           "row", lote.lightVP)
         if not ok then
-          return false, "lightVP-fallo: " .. tostring(err)
+          return false, "lightVP-fallo: " .. tostring(err),
+          { drawn = drawn }
         end
         lightSent[sh] = true
       end
@@ -215,12 +226,7 @@ function Shadows.submit(g, lote)
           and item.mesh.getTexture then
         local ok, cur = pcall(item.mesh.getTexture,
           item.mesh)
-        -- getTexture fallido: touched=true para restaurar a
-        -- nil tras el draw en vez de dejar la del lote puesta
-        -- (la cache del mod dejaria de ser verdad).
-        if not ok then
-          prevTex, touched = nil, true
-        elseif cur ~= item.texture then
+        if ok and cur ~= item.texture then
           prevTex, touched = cur, true
         end
       end
@@ -228,22 +234,21 @@ function Shadows.submit(g, lote)
       if touched then
         pcall(item.mesh.setTexture, item.mesh, prevTex)
       end
-      if not ok then return false, err end
+      if not ok then return false, err, { drawn = drawn } end
     else
       local prevTex, touched = nil, false
       if not item.opaque and item.texture then
         if item.mesh.getTexture then
           local ok, cur = pcall(item.mesh.getTexture,
             item.mesh)
-          if not ok then
-            prevTex, touched = nil, true
-          elseif cur ~= item.texture then
+          if ok and cur ~= item.texture then
             prevTex, touched = cur, true
           end
         end
         if not pcall(item.mesh.setTexture, item.mesh,
             item.texture) then
-          return false, "setTexture-fallo-en-lote"
+          return false, "setTexture-fallo-en-lote",
+          { drawn = drawn }
         end
       end
       local model = item.model or IDENTITY
@@ -260,16 +265,16 @@ function Shadows.submit(g, lote)
         local ok, err = pcall(sh.send, sh, "model",
           "row", model)
         if not ok then
-          return false, "modelo-fallo: " .. tostring(err)
+          return false, "modelo-fallo: " .. tostring(err),
+          { drawn = drawn }
         end
         lastModel = model
       end
-      local okRango = true
       if item.first ~= nil then
-        okRango = pcall(item.mesh.setDrawRange, item.mesh,
+        pcall(item.mesh.setDrawRange, item.mesh,
           item.first, item.count)
       end
-      local ok = okRango and pcall(g.draw, item.mesh)
+      local ok = pcall(g.draw, item.mesh)
       if item.first ~= nil then
         pcall(item.mesh.setDrawRange, item.mesh)
       end
@@ -277,10 +282,10 @@ function Shadows.submit(g, lote)
         pcall(item.mesh.setTexture, item.mesh, prevTex)
       end
       if not ok then
-        return false, okRango and "draw-fallo-en-lote"
-          or "setDrawRange-fallo-en-lote"
+        return false, "draw-fallo-en-lote", { drawn = drawn }
       end
     end
+    drawn = drawn + 1
   end
   return true, { draws = #items, vertices = vertices,
     cambiosShader = cambios }

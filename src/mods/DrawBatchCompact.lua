@@ -1,13 +1,11 @@
 -- Compactacion de lotes de dibujo (src/mods/DrawBatch.lua).
--- ============================================================================
--- Convierte las entradas registradas de un lote + la mascara de
--- visibilidad del fotograma en la lista final de draws: descarta
--- ocultas, agrupa por textura/malla/modelo SOLO si el lote se
+-- Convierte entradas registradas + mascara de visibilidad en
+-- la lista final de draws: descarta ocultas, agrupa por
+-- textura/malla/modelo SOLO si el lote se
 -- registro orderIndependent (sombras estaticas: el lienzo guarda
 -- la profundidad minima y el orden no cambia el resultado, mismo
 -- criterio que SombraPase.ordenCola del mod) y fusiona rangos
 -- contiguos de la misma malla/textura/modelo en un solo draw.
---
 -- Dos vias con la MISMA semantica, verificadas contra los mismos
 -- vectores (tests/draw_batch_compact_vectors.py):
 --   nativo: tm_draw_batch_compact en libterrarium_mesher (Rust),
@@ -15,13 +13,8 @@
 --   lua:    este bucle, cuando la dylib es anterior al simbolo,
 --           no hay FFI o el nativo devuelve error. El motivo viaja
 --           en stats/log; nunca se vende como nativo si no lo es.
--- Esto NO es GL crudo: LÖVE no expone VBO/VAO/textura/programa de
--- sus Mesh/Shader/Canvas y cambiar el estado GL por detras
--- desincroniza su cache interna (ver docs/draw-batch.md). Los
--- draws los sigue enviando love.graphics en el hilo principal;
--- lo que desaparece es el Lua del mod draw a draw.
--- ============================================================================
-
+-- NO es GL crudo (docs/draw-batch.md): dibuja love.graphics
+-- en el hilo principal; desaparece el Lua del mod por draw.
 local Compact = {}
 
 Compact.MAX_ENTRIES = 8192
@@ -149,7 +142,41 @@ end
 --- nil (todas), cadena de bytes o tabla 1/0 por entrada.
 --- overrideTexId: textura efectiva para todas o nil.
 --- Devuelve nDraws, stats | nil, err (sin haber dibujado nada).
+local function validar(batch, visible, overrideTexId)
+  if type(batch) ~= "table" or type(batch.n) ~= "number"
+      or batch.n < 1 or batch.n > Compact.MAX_ENTRIES
+      or batch.n ~= math.floor(batch.n) then
+    return "lote: n fuera de 1.." .. Compact.MAX_ENTRIES end
+  if visible ~= nil then
+    local len = type(visible) == "string" and #visible
+      or type(visible) == "table" and #visible or -1
+    if len ~= batch.n then
+      return "visibilidad: " .. len .. " para " .. batch.n end
+  end
+  if overrideTexId ~= nil and (type(overrideTexId) ~= "number"
+      or overrideTexId < 1
+      or overrideTexId ~= math.floor(overrideTexId)) then
+    return "overrideTexId invalido" end
+  local function u32(v, min)
+    return type(v) == "number" and v >= min
+      and v <= 4294967295 and v == math.floor(v) end
+  for i = 1, batch.n do
+    if not u32(batch.meshId[i], 1) or not u32(batch.texId[i], 0)
+        or not u32(batch.first[i], 1)
+        or not u32(batch.count[i], 0)
+        or not u32(batch.instances[i], 0)
+        or not u32(batch.modelId[i], 0)
+        or (batch.count[i] > 0 and batch.first[i]
+          + batch.count[i] - 1 > 4294967295) then
+      return "entrada " .. i .. ": rango invalido" end
+  end
+  return nil
+end
+Compact.validar = validar
+
 function Compact.lua(batch, visible, overrideTexId)
+  local errV = validar(batch, visible, overrideTexId)
+  if errV then return nil, errV end
   local nVisible = buildOrder(batch, visible, overrideTexId)
   local draws, coalesced, binds, modelSends = 0, 0, 0, 0
   local prevTex, prevModel = nil, nil
@@ -206,6 +233,8 @@ end
 --- en la misma llamada y lo nombra en stats.motivo: el resultado
 --- dibujado es identico, solo cambia quien compacta.
 function Compact.run(batch, visible, overrideTexId)
+  local errV = validar(batch, visible, overrideTexId)
+  if errV then return nil, errV end
   local fn, reason = nativeFn()
   -- packed=nil con su motivo de registro (DrawBatchRegistry):
   -- sin esto el log decia via=lua motivo=- con la sonda en verde.
@@ -220,7 +249,24 @@ function Compact.run(batch, visible, overrideTexId)
     local okFn, draws, statsOrErr = pcall(fn, batch, visible,
       overrideTexId, scratch)
     if not okFn then draws, statsOrErr = nil, draws end
-    if draws then return draws, statsOrErr end
+    if draws then
+      local salidaOk = type(draws) == "number"
+        and draws >= 0 and draws <= batch.n
+        and draws == math.floor(draws)
+        and type(statsOrErr) == "table"
+        and statsOrErr.draws == draws
+      if salidaOk then
+        for d = 1, draws do
+          local e = scratch.entry[d]
+          if type(e) ~= "number" or e < 1 or e > batch.n then
+            salidaOk = false break
+          end
+        end
+      end
+      if salidaOk then return draws, statsOrErr end
+      draws, statsOrErr = nil,
+        "respuesta-nativa-rara draws=" .. tostring(draws)
+    end
     fallosNativos = fallosNativos + 1
     local d, st = Compact.lua(batch, visible, overrideTexId)
     if d and st then

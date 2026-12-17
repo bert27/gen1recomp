@@ -59,6 +59,7 @@ local estado = {
   -- sesion en una linea de ventana y el peor nunca bajaba).
   vFrames = 0, vMsTotal = 0, vMsPeor = 0, vPasoPeorMs = 0,
   vCiclos = 0, vPasos = 0,
+  vMotivosCero = {}, vErrores = 0,
   guardaMs = 0,        -- guarda de admisión: peor paso reciente
                        -- acotado y con decaimiento (no el peor
                        -- de la sesión, que bloqueaba el solape
@@ -73,6 +74,8 @@ function GcSolape.reset()
   estado.guardaMs, estado.pasos = 0, 0
   estado.vFrames, estado.vMsTotal, estado.vMsPeor = 0, 0, 0
   estado.vPasoPeorMs, estado.vCiclos, estado.vPasos = 0, 0, 0
+  estado.vMotivosCero, estado.vErrores = {}, 0
+  estado.errores, estado.ultimoError = 0, nil
 end
 
 function GcSolape.ultimoMs() return estado.ultimoMs end
@@ -101,11 +104,11 @@ local function ventanaRealMs(opts, esPump)
   if not periodoMs or periodoMs <= 0 then periodoMs = 1000 / 60 end
   local ahora = tonumber(opts.ahora)
   local ultimoFin = tonumber(opts.ultimoPresentFin)
-  if not ahora or not ultimoFin then return 0 end
+  if not ahora or not ultimoFin then return 0, "sin-reloj-o-present" end
   local faseMs = (ahora - ultimoFin) * 1000
-  if faseMs < 0 then return 0 end
+  if faseMs < 0 then return 0, "fase-negativa" end
   local presentEmaMs = tonumber(opts.presentEmaMs)
-  if not presentEmaMs or presentEmaMs <= 0 then return 0 end
+  if not presentEmaMs or presentEmaMs <= 0 then return 0, "present-sin-probar" end
   -- [resto-153] Rejilla multiperiodo acotada (ver cabecera):
   -- periodos enteros ya perdidos, restante al vencimiento
   -- siguiente. Fuera de un periodo solo hay ventana con espera
@@ -113,12 +116,12 @@ local function ventanaRealMs(opts, esPump)
   -- tres periodos no inventa ventana (la rejilla ya no describe
   -- nada tras una pausa así).
   local periodosPerdidos = math.floor(faseMs / periodoMs)
-  if periodosPerdidos > 3 then return 0 end
+  if periodosPerdidos > 3 then return 0, "fase-perdida-mas-3-periodos" end
   local restanteMs = (periodosPerdidos + 1) * periodoMs - faseMs
   local multiperiodo = periodosPerdidos >= 1
   if multiperiodo and (presentEmaMs < ANCHA_PRESENT_MS
       or restanteMs > periodoMs * 0.5) then
-    return 0
+    return 0, "multiperiodo-sin-espera-probada-o-restante-largo"
   end
   local techo
   if esPump then
@@ -142,7 +145,7 @@ local function ventanaRealMs(opts, esPump)
         and (tonumber(opts.presentUltimoMs) or 0) > 8.3
         and not (presentEmaMs >= ANCHA_PRESENT_MS
           and restanteMs >= 2.5) then
-      return 0
+      return 0, "present-largo-sin-espera-probada"
     end
     -- Guarda por peor paso atómico observado: un paso del
     -- colector no se puede acotar (peor 11,6 ms en el log
@@ -150,7 +153,7 @@ local function ventanaRealMs(opts, esPump)
     -- se empieza; la deuda espera a más restante o a menús.
     local pasoPeor = tonumber(opts.pasoPeorMs) or 0
     if pasoPeor > 0 and restanteMs < pasoPeor + GUARDA_MS then
-      return 0
+      return 0, "peor-paso-no-cabe"
     end
     techo = TECHO_MS
     if opts.deuda or (restanteMs >= ANCHA_RESTANTE_MS
@@ -161,7 +164,7 @@ local function ventanaRealMs(opts, esPump)
   local budget = math.min(techo,
     (restanteMs - GUARDA_MS) * FRACCION_RESTANTE,
     presentEmaMs * FRACCION_PRESENT)
-  if budget < MINIMO_MS then return 0 end
+  if budget < MINIMO_MS then return 0, "presupuesto-bajo-minimo" end
   return budget
 end
 
@@ -170,7 +173,10 @@ end
 function GcSolape.presupuesto(opts)
   opts = opts or {}
   local forzado = tonumber(opts.forzadoMs)
-  if forzado then return math.max(0, forzado) end
+  if forzado then
+    return math.max(0, forzado),
+      forzado > 0 and nil or "forzado-cero"
+  end
   return ventanaRealMs(opts, false)
 end
 
@@ -183,17 +189,21 @@ end
 -- el resto recalculado. Devuelve ms (0 = no bombear).
 function GcSolape.presupuestoPump(opts)
   opts = opts or {}
-  if not opts.hayPump then return 0 end
-  if tonumber(opts.forzadoMs) then return 0 end -- bisect GC manda
-  local ventanaMs = ventanaRealMs(opts, true)
-  if ventanaMs < PUMP_MINIMO_MS then return 0 end
+  if not opts.hayPump then return 0, "sin-bombeo" end
+  if tonumber(opts.forzadoMs) then
+    return 0, "bisect-gc-manda"
+  end
+  local ventanaMs, motivoVentana = ventanaRealMs(opts, true)
+  if ventanaMs < PUMP_MINIMO_MS then
+    return 0, motivoVentana or "ventana-bajo-minimo-bombeo"
+  end
   if ventanaMs >= PUMP_MINIMO_MS / 0.6 then
     return math.min(PUMP_TECHO_MS, ventanaMs * 0.6)
   end
   if opts.turnoPump then
     return math.min(PUMP_TECHO_MS, ventanaMs * 0.8)
   end
-  return 0
+  return 0, "turno-de-gc"
 end
 
 -- Paso GC adaptativo, dueño único: lo usan el solape (aquí) y
@@ -266,7 +276,9 @@ function GcSolape.ejecutarPresupuesto(budgetMs, gc, clock)
       -- [auditoria-vrequire] Error del colector contado y
       -- nombrado en la linea, no tragado en silencio.
       estado.errores = (estado.errores or 0) + 1
-      estado.ultimoError = tostring(fin)
+      estado.vErrores = estado.vErrores + 1
+      estado.ultimoError = tostring(fin):gsub("%s+", "_")
+        :sub(1, 120)
       break
     end
     if fin then terminado = true break end
@@ -281,9 +293,17 @@ end
 function GcSolape.ejecutar(opts)
   opts = opts or {}
   estado.ultimoMs = 0
-  if opts.activo == false then return 0, false end
+  if opts.activo == false then
+    estado.vMotivosCero.apagado =
+      (estado.vMotivosCero.apagado or 0) + 1
+    return 0, false, "apagado"
+  end
   local gc = opts.gc or collectgarbage
-  if type(gc) ~= "function" then return 0, false end
+  if type(gc) ~= "function" then
+    estado.vMotivosCero["sin-gc"] =
+      (estado.vMotivosCero["sin-gc"] or 0) + 1
+    return 0, false, "sin-gc"
+  end
   local clock = opts.clock
   if not clock then
     if love and love.timer and love.timer.getTime then
@@ -295,8 +315,13 @@ function GcSolape.ejecutar(opts)
   if opts.pasoPeorMs == nil then
     opts.pasoPeorMs = estado.guardaMs
   end
-  local budgetMs = GcSolape.presupuesto(opts)
-  if budgetMs <= 0 then return 0, false end
+  local budgetMs, motivoCero = GcSolape.presupuesto(opts)
+  if budgetMs <= 0 then
+    local clave = motivoCero or "presupuesto-cero"
+    estado.vMotivosCero[clave] =
+      (estado.vMotivosCero[clave] or 0) + 1
+    return 0, false, clave
+  end
   local gastadoMs, terminado =
     GcSolape.ejecutarPresupuesto(budgetMs, gc, clock)
   if terminado then
@@ -320,6 +345,17 @@ end
 --- crecia sin techo y peor/ciclos nunca bajaban.
 function GcSolape.lineaLog(fotogramas)
   local f = math.max(1, tonumber(fotogramas) or 1)
+  local claves = {}
+  for k in pairs(estado.vMotivosCero) do
+    claves[#claves + 1] = k
+  end
+  table.sort(claves)
+  for i = 1, #claves do
+    claves[i] = claves[i] .. "="
+      .. estado.vMotivosCero[claves[i]]
+  end
+  local motivosCero = #claves > 0
+    and table.concat(claves, ",") or "-" 
   local linea = string.format(
     "[gc-solape] gastoVentana=%.3f ms/f"
     .. " fotogramasConPresupuestoVentana=%d"
@@ -327,16 +363,18 @@ function GcSolape.lineaLog(fotogramas)
     .. " ciclosVentana=%d pasosVentana=%d"
     .. " trozoKB=%d guardaMs=%.2f"
     .. " gastoSesionMs=%.1f peorPasoSesion=%.2f ms ciclosSesion=%d"
-    .. " errores=%d%s",
+    .. " motivosCeroVentana=[%s] erroresVentana=%d"
+    .. " erroresSesion=%d%s",
     estado.vMsTotal / f, estado.vFrames, estado.vMsPeor,
     estado.vPasoPeorMs, estado.vCiclos, estado.vPasos,
     estado.trozoKB, estado.guardaMs,
     estado.msTotal, estado.pasoPeorMs, estado.ciclos,
-    estado.errores or 0,
+    motivosCero, estado.vErrores, estado.errores or 0,
     estado.ultimoError
       and (" ultimoError=" .. estado.ultimoError) or "")
   estado.vFrames, estado.vMsTotal, estado.vMsPeor = 0, 0, 0
   estado.vPasoPeorMs, estado.vCiclos, estado.vPasos = 0, 0, 0
+  estado.vMotivosCero, estado.vErrores = {}, 0
   return linea
 end
 

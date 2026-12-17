@@ -32,11 +32,25 @@ function Uniforms.send(shader, uniforms)
         return nil, "uniforme ausente en el shader: " .. u.name
       end
     end
-    local value = u.row or u.texture or u.value
+    local value = u.row
+    if value == nil then value = u.texture end
+    if value == nil then value = u.value end
     if value == nil then
       return nil, "uniforme " .. u.name .. " sin valor"
     end
-    if porShader[u.name] ~= value then
+    -- Fila mutada en la misma tabla: identidad no basta.
+    local cacheado = porShader[u.name]
+    local igual = cacheado == value
+    if igual and u.row and type(cacheado) == "table" then
+      igual = false
+      if #cacheado == #u.row then
+        igual = true
+        for j = 1, #u.row do
+          if cacheado[j] ~= u.row[j] then igual = false break end
+        end
+      end
+    end
+    if not igual then
       local ok, err
       if u.row then
         ok, err = pcall(shader.send, shader, u.name,
@@ -48,7 +62,13 @@ function Uniforms.send(shader, uniforms)
         return nil, "uniforme " .. u.name .. ": "
           .. tostring(err)
       end
-      porShader[u.name] = value
+      if u.row then
+        local copia = {}
+        for j = 1, #u.row do copia[j] = u.row[j] end
+        porShader[u.name] = copia
+      else
+        porShader[u.name] = value
+      end
     end
   end
   return true

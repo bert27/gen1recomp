@@ -52,7 +52,8 @@ local function graphics()
 end
 
 local function released(v)
-  if v and type(v.isReleased) == "function" then
+  if (type(v) == "userdata" or type(v) == "table")
+      and type(v.isReleased) == "function" then
     local ok, rel = pcall(v.isReleased, v)
     return ok and rel == true
   end
@@ -73,9 +74,10 @@ local function validate(lote)
   if type(items) ~= "table" or #items < 1 then
     return "lote-vacio"
   end
-  if lote.instancias ~= nil
-      and (type(lote.instancias) ~= "number"
-        or lote.instancias < 1) then
+  local function entero(v)
+    return type(v) == "number" and v >= 1
+      and v == math.floor(v) and v < math.huge end
+  if lote.instancias ~= nil and not entero(lote.instancias) then
     return "instancias-invalidas"
   end
   local sh = lote.shader
@@ -109,11 +111,15 @@ local function validate(lote)
       if released(item.mesh) then
         return "malla-liberada-en-lote"
       end
-      if item.texture == nil or released(item.texture) then
+      if item.texture == nil
+          or (type(item.texture) ~= "userdata"
+            and type(item.texture) ~= "table")
+          or released(item.texture) then
         return "textura-liberada-en-lote"
       end
     elseif item.tipo == "estado" then
-      if not ESTADOS[item.nombre] then
+      if not ESTADOS[item.nombre]
+          or type(item.a) ~= "string" then
         return "estado-no-soportado"
       end
     elseif item.tipo == "dibujo" then
@@ -123,17 +129,14 @@ local function validate(lote)
       if released(item.mesh) then
         return "malla-liberada-en-lote"
       end
-      if item.first ~= nil
-          and (type(item.first) ~= "number" or item.first < 1) then
+      if item.first ~= nil and not entero(item.first) then
         return "rango-invalido-en-lote"
       end
-      if item.count ~= nil
-          and (type(item.count) ~= "number" or item.count < 1) then
+      if item.count ~= nil and not entero(item.count) then
         return "rango-vacio-en-lote"
       end
       if item.instancias ~= nil
-          and (type(item.instancias) ~= "number"
-            or item.instancias < 1) then
+          and not entero(item.instancias) then
         return "instancias-invalidas"
       end
       draws = draws + 1
@@ -156,13 +159,9 @@ local function applyTexture(item)
       igual = ok and fmin == item.filtro and fmag == item.filtro
         and fanis == (item.aniso or 1)
     end
-    if not igual then
-      -- [auditoria-vrequire] Resultado ignorado: filtro no
-      -- aplicado y el draw contaba como nativo exacto.
-      if not pcall(tex.setFilter, tex, item.filtro,
-          item.filtro, item.aniso) then
-        return false
-      end
+    if not igual and not pcall(tex.setFilter, tex,
+        item.filtro, item.filtro, item.aniso) then
+      return false
     end
   end
   if (item.wrapS or item.wrapT) and tex.setWrap then
@@ -171,11 +170,9 @@ local function applyTexture(item)
       local ok, ws, wt = pcall(tex.getWrap, tex)
       igual = ok and ws == item.wrapS and wt == item.wrapT
     end
-    if not igual then
-      if not pcall(tex.setWrap, tex, item.wrapS,
-          item.wrapT) then
-        return false
-      end
+    if not igual and not pcall(tex.setWrap, tex,
+        item.wrapS, item.wrapT) then
+      return false
     end
   end
   local mesh = item.mesh
@@ -187,9 +184,6 @@ local function applyTexture(item)
 end
 
 local function applyState(g, item)
-  -- [auditoria-vrequire] Sin la funcion de estado no es
-  -- "aplicado": cull/profundidad/blend quedarian los del
-  -- pase anterior contando el segmento como exacto.
   if item.nombre == "cull" then
     if not g.setMeshCullMode then return false end
     g.setMeshCullMode(item.a)
@@ -227,27 +221,26 @@ function Characters.submit(g, lote)
     elseif item.tipo == "textura" then
       ok = applyTexture(item)
     elseif item.tipo == "estado" then
-      -- pcall ok no basta: applyState devuelve false si el
-      -- estado no se pudo aplicar.
-      local okCall, aplicado = pcall(applyState, g, item)
-      ok = okCall and aplicado == true
+      local okCall, resState = pcall(applyState, g, item)
+      ok = okCall and resState == true
     elseif item.tipo == "dibujo" then
       local mesh = item.mesh
       local conRango = item.first ~= nil or item.count ~= nil
-      local okRango = true
-      if conRango then
-        okRango = pcall(mesh.setDrawRange, mesh,
-          item.first or 1, item.count)
+      if conRango and not pcall(mesh.setDrawRange, mesh,
+          item.first or 1, item.count) then
+        return false, "item-" .. i .. "-setDrawRange-fallo",
+          { drawn = drawn, aplicados = i - 1,
+            omitidos = omitidos }
       end
       local n = item.instancias or lote.instancias
-      if not okRango then
-        ok = false
-      elseif n then
+      if n then
         ok = pcall(g.drawInstanced, mesh, n)
       else
         ok = pcall(g.draw, mesh)
       end
-      if conRango then pcall(mesh.setDrawRange, mesh) end
+      if conRango and not pcall(mesh.setDrawRange, mesh) then
+        ok = false
+      end
       if ok then
         drawn = drawn + 1
         vertices = vertices + (tonumber(item.vertices) or 0)

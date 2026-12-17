@@ -60,7 +60,8 @@ local function reject(reason)
 end
 
 local function released(v)
-  if v and type(v.isReleased) == "function" then
+  if (type(v) == "userdata" or type(v) == "table")
+      and type(v.isReleased) == "function" then
     local ok, rel = pcall(v.isReleased, v)
     return ok and rel == true
   end
@@ -71,6 +72,10 @@ local function isMesh(v)
   return (type(v) == "userdata" or type(v) == "table")
     and type(v.setDrawRange) == "function"
     and type(v.setTexture) == "function"
+end
+
+local function mesh_getTexture(item)
+  return item.mesh and item.mesh.getTexture or nil
 end
 
 -- Terreno/arboles: validar todo, luego dibujar en orden.
@@ -87,30 +92,38 @@ local function submitSimple(g, lote, pase)
     if released(item.mesh) then
       return reject("malla-liberada-en-lote")
     end
-    if item.texture ~= nil and released(item.texture) then
-      return reject("textura-liberada-en-lote")
+    if item.texture ~= nil
+        and ((type(item.texture) ~= "userdata"
+          and type(item.texture) ~= "table")
+          or released(item.texture)
+          or type(mesh_getTexture(item)) ~= "function") then
+      return reject("textura-invalida-en-lote")
     end
-    if item.first ~= nil
-        and (type(item.first) ~= "number" or item.first < 1) then
+    local function entero(v, min)
+      return type(v) == "number" and v >= min
+        and v == math.floor(v) and v < math.huge
+    end
+    if item.first ~= nil and not entero(item.first, 1) then
       return reject("rango-invalido-en-lote")
     end
-    if item.count ~= nil
-        and (type(item.count) ~= "number" or item.count < 1) then
+    if item.count ~= nil and not entero(item.count, 1) then
       return reject("rango-vacio-en-lote")
     end
-    vertices = vertices + (tonumber(item.vertices) or 0)
+    if item.vertices ~= nil
+        and not entero(item.vertices, 0) then
+      return reject("vertices-invalidos-en-lote")
+    end
+    vertices = vertices + (item.vertices or 0)
   end
   local drawn = 0
   for _, item in ipairs(items) do
     local mesh, prevTex, touched = item.mesh, nil, false
-    if item.texture ~= nil and mesh.getTexture then
+    if item.texture ~= nil then
       local ok, cur = pcall(mesh.getTexture, mesh)
-      -- [auditoria-vrequire] getTexture fallido no es "ya
-      -- enlazada": dibujaria con la textura anterior contando
-      -- el draw como bueno.
       if not ok then
         totals.rejected = totals.rejected + 1
-        totals.lastReason = "getTexture-fallo-en-lote"
+        totals.lastReason = "getTexture-fallo-en-lote: "
+          .. tostring(cur)
         return false, totals.lastReason, { drawn = drawn }
       end
       if cur ~= item.texture then
@@ -125,23 +138,31 @@ local function submitSimple(g, lote, pase)
         end
       end
     end
-    -- [auditoria-vrequire] setDrawRange sin pcall lanzaba a
-    -- mitad: textura sin restaurar y el mod repetia el
-    -- segmento entero duplicando draws ya emitidos.
-    local okRango = true
     if item.first ~= nil or item.count ~= nil then
-      okRango = pcall(mesh.setDrawRange, mesh,
-        item.first or 1, item.count)
+      if not pcall(mesh.setDrawRange, mesh,
+          item.first or 1, item.count) then
+        if touched then pcall(mesh.setTexture, mesh, prevTex) end
+        totals.rejected = totals.rejected + 1
+        totals.lastReason = "setDrawRange-fallo-en-lote"
+        return false, totals.lastReason, { drawn = drawn }
+      end
     end
-    local ok = okRango and pcall(g.draw, mesh)
-    pcall(mesh.setDrawRange, mesh)
+    local ok = pcall(g.draw, mesh)
+    local okRango = pcall(mesh.setDrawRange, mesh)
+    local okTex = true
     if touched then
-      pcall(mesh.setTexture, mesh, prevTex)
+      okTex = pcall(mesh.setTexture, mesh, prevTex)
+    end
+    if ok and (not okRango or not okTex) then
+      -- Dibujo, pero la malla queda con rango/textura del lote:
+      -- la cache del mod ya no es verdad; nombrarlo, no verde.
+      totals.rejected = totals.rejected + 1
+      totals.lastReason = "restaurar-fallo-en-lote"
+      return false, totals.lastReason, { drawn = drawn + 1 }
     end
     if not ok then
       totals.rejected = totals.rejected + 1
-      totals.lastReason = okRango and "draw-fallo-en-lote"
-        or "setDrawRange-fallo-en-lote"
+      totals.lastReason = "draw-fallo-en-lote"
       return false, totals.lastReason, { drawn = drawn }
     end
     drawn = drawn + 1
@@ -157,19 +178,6 @@ end
 --- -> false, motivo (sin dibujar si es de validacion; en
 ---    sombras el mod puede repetir el lote entero: el lienzo
 ---    guarda la profundidad minima y es idempotente).
--- [auditoria-vrequire] Rechazos por pase en TODOS los pases:
--- antes terreno/arboles/sombras-estatica no anotaban en
--- porPase y personajes contaba el rechazo como submit.
-local function anotarRechazo(pase, reason)
-  local st = totals.porPase[pase]
-  if not st then
-    st = { submits = 0, draws = 0, rejected = 0 }
-    totals.porPase[pase] = st
-  end
-  st.rejected = st.rejected + 1
-  totals.lastReason = reason
-end
-
 function Submit.submit(modId, pase, lote)
   if disabled() then
     return reject("apagado-por-POKEPORT_NO_DRAW_BATCH")
@@ -185,15 +193,15 @@ function Submit.submit(modId, pase, lote)
     -- horneados en una malla, un rango por grupo/textura con
     -- el estado del pase ya puesto por el mod; misma
     -- semantica simple (restaurar textura/rango por item).
-    local okS, resS, parcialS = submitSimple(g, lote, pase)
-    if not okS then anotarRechazo(pase, resS) end
-    return okS, resS, parcialS
+    return submitSimple(g, lote, pase)
   end
   if pase == "personajes" then
     local ok, res, parcial = Characters.submit(g, lote)
     if not ok then
-      anotarRechazo(pase, res)
+      local st = anotarPase(pase, 0)
+      st.rejected = st.rejected + 1
       totals.rejected = totals.rejected + 1
+      totals.lastReason = res
       return false, res, parcial
     end
     totals.submits = totals.submits + 1
@@ -202,10 +210,13 @@ function Submit.submit(modId, pase, lote)
     return true, res
   end
   if pase == "sombras-estatica" then
-    local ok, res = Shadows.submit(g, lote, deps)
+    local ok, res, parcial = Shadows.submit(g, lote, deps)
     if not ok then
-      anotarRechazo(pase, res)
-      return reject(res)
+      local st = anotarPase(pase, parcial and parcial.drawn or 0)
+      st.rejected = st.rejected + 1
+      totals.rejected = totals.rejected + 1
+      totals.lastReason = res
+      return false, res, parcial
     end
     totals.submits = totals.submits + 1
     totals.draws = totals.draws + (res.draws or 0)
@@ -215,8 +226,10 @@ function Submit.submit(modId, pase, lote)
   if pase == "sombras-dinamica-stadium" then
     local ok, res, parcial = ShadowDynamic.submit(g, lote)
     if not ok then
-      anotarRechazo(pase, res)
+      local st = anotarPase(pase, 0)
+      st.rejected = st.rejected + 1
       totals.rejected = totals.rejected + 1
+      totals.lastReason = res
       return false, res, parcial
     end
     totals.submits = totals.submits + 1
@@ -224,7 +237,7 @@ function Submit.submit(modId, pase, lote)
     anotarPase(pase, res.draws)
     return true, res
   end
-  return reject("pase-no-soportado")
+  return reject("pase-no-soportado:" .. tostring(pase))
 end
 
 function Submit.stats()

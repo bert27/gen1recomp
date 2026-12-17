@@ -18,7 +18,6 @@ local totals = WindowStats.nuevo()
 local boundTex = setmetatable({}, { __mode = "k" })
 local boundFirst = setmetatable({}, { __mode = "k" })
 local boundCount = setmetatable({}, { __mode = "k" })
-
 local function graphics()
   if deps and deps.graphics then return deps.graphics end
   return love and love.graphics or nil
@@ -197,8 +196,8 @@ function DrawBatch.execute(modId, batchId, opts)
         binds = binds + 1
       end
     end
-    if b.hasModel
-        and s.flags[d] % 2 == Compact.FLAG_SEND_MODEL then
+    if b.hasModel and (modelSends == 0
+        or s.flags[d] % 2 == Compact.FLAG_SEND_MODEL) then
       local ok, err = pcall(b.shader.send, b.shader,
         modelName, "row", b.models[s.modelId[d]])
       if not ok then
@@ -291,7 +290,8 @@ end
 function DrawBatch._setDepsForTest(d)
   deps = d
   Registry._setDepsForTest(d)
-  totals = WindowStats.nuevo()
+  Compact._setDepsForTest(d and d.compact or nil)
+  totals = WindowStats.nuevo() -- sonda compact tambien se resetea
   WindowStats.resetLog()
   DrawBatch.invalidateTextures()
   Uniforms._resetForTest()

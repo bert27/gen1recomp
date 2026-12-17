@@ -174,7 +174,10 @@ local function ensureLib()
   -- in bert27/pokemon3d.  If the C API changes, both change together and
   -- TM_VERSION goes up.
   if not cdefDone then
-    cdefDone = true
+    -- cdefDone solo si entro: si fallo (redefinicion en recarga
+    -- o conflicto), reintentar en el re-sondeo y no vender el
+    -- error rancio como causa de una carga posterior buena.
+    cdefDone = false
     local okCdef, errCdef = pcall(ffi.cdef, [[
 typedef struct TmParams {
   uint32_t width;
@@ -385,7 +388,8 @@ int32_t tm_draw_batch_compact(const TmDrawEntry *entries,
                               uint32_t out_cap,
                               uint32_t *stats_out);
 ]])
-    if not okCdef then cdefErr = tostring(errCdef) end
+    if okCdef then cdefDone, cdefErr = true, nil
+    else cdefErr = tostring(errCdef) end
   end
   -- NOTE: no ffiOf() here -- it is declared below, and ensureLib runs
   -- before that declaration executes; the module-level ffi upvalue is
@@ -816,13 +820,29 @@ local function meshTrees(placements, useShadow, shadowProxy, asStrings)
   return vObj, iObj, wide, outNV[0], outNI[0], descartados, resumenDescartados
 end
 
+local function finito(v)
+  return type(v) == "number" and v == v
+    and v ~= math.huge and v ~= -math.huge
+end
+local function enteroPos(v)
+  return finito(v) and v > 0 and v == math.floor(v)
+end
+
 -- Escanea [x0, z0, x1, z1] sobre bytes de un chunk (96 B/quad) directamente en C.
 local function scanChunkBounds(bytes, nQuads, pad, offsetBytes)
   local okLib, err = checkLib()
   if not okLib then return nil, err end
-  if type(nQuads) ~= "number" or nQuads <= 0 then return nil, "nQuads inválido" end
-  local off = tonumber(offsetBytes) or 0
-  if off < 0 then return nil, "offset negativo" end
+  if not enteroPos(nQuads) then
+    return nil, "nQuads inválido"
+  end
+  if pad ~= nil and not finito(pad) then
+    return nil, "pad inválido"
+  end
+  local off = offsetBytes == nil and 0 or offsetBytes
+  if not (finito(off) and off >= 0
+      and off == math.floor(off)) then
+    return nil, "offset inválido"
+  end
   local ffi = ffiOf()
   local ptr, avail
   if isByteData(bytes) then
@@ -969,6 +989,12 @@ local function evalPoseBind(model, animIndex, frameA, frameB, alpha, moveBreak, 
     byAnim[key] = entry
   end
   if entry.invalid then return false, "esqueleto no elegible" end
+  for _, v in ipairs({ frameA, frameB, alpha, moveBreak,
+      rotBreak }) do
+    if v ~= nil and not finito(v) then
+      return false, "pose: parámetro no finito"
+    end
+  end
 
   local need = entry.nB * 12
   if _poseOutCap < need then
@@ -1173,7 +1199,10 @@ local function packInstanceMatrices(matrices, vertsPtr, n)
   local okLib, err = checkLib()
   if not okLib then return false, err end
   local count = n or (type(matrices) == "table" and #matrices or 0)
-  if count == 0 or vertsPtr == nil then return false, "argumentos inválidos" end
+  if type(matrices) ~= "table" or not enteroPos(count)
+      or vertsPtr == nil then
+    return false, "argumentos inválidos"
+  end
   local ffi = ffiOf()
   local need = count * 16
   if _packMatCap < need then
@@ -1182,9 +1211,15 @@ local function packInstanceMatrices(matrices, vertsPtr, n)
   end
   for i = 1, count do
     local m = matrices[i]
+    if type(m) ~= "table" then
+      return false, "matriz " .. i .. " no es tabla"
+    end
     local b = (i - 1) * 16
     for j = 1, 16 do
-      _packMatBuf[b + j - 1] = m[j] or 0
+      if not finito(m[j]) then
+        return false, "matriz " .. i .. " no finita"
+      end
+      _packMatBuf[b + j - 1] = m[j]
     end
   end
   local rc = okLib.tm_pack_instance_matrices(count, _packMatBuf, ffi.cast("float*", vertsPtr))
@@ -2264,6 +2299,14 @@ function NativeMesher.drawBatchCompactProbe()
       overrideTexId or 0, outPtr, batch.n, statsBuf)
     if rc < 0 then
       return nil, ("tm_draw_batch_compact devolvio %d"):format(rc)
+    end
+    -- rc/stats fuera de rango (dylib con otra semantica): no
+    -- leer outPtr mas alla de batch.n ni vender draws raros.
+    if rc > batch.n or tonumber(statsBuf[1]) ~= rc
+        or tonumber(statsBuf[0]) > batch.n then
+      return nil, "tm_draw_batch_compact respuesta-rara rc="
+        .. tostring(rc) .. " drawsStats="
+        .. tostring(tonumber(statsBuf[1]))
     end
     for d = 1, rc do
       local o = outPtr[d - 1]
