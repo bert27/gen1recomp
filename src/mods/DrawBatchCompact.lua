@@ -1,0 +1,202 @@
+-- Compactacion de lotes de dibujo (src/mods/DrawBatch.lua).
+-- ============================================================================
+-- Convierte las entradas registradas de un lote + la mascara de
+-- visibilidad del fotograma en la lista final de draws: descarta
+-- ocultas, agrupa por textura/malla/modelo SOLO si el lote se
+-- registro orderIndependent (sombras estaticas: el lienzo guarda
+-- la profundidad minima y el orden no cambia el resultado, mismo
+-- criterio que SombraPase.ordenCola del mod) y fusiona rangos
+-- contiguos de la misma malla/textura/modelo en un solo draw.
+--
+-- Dos vias con la MISMA semantica, verificadas contra los mismos
+-- vectores (tests/draw_batch_compact_vectors.py):
+--   nativo: tm_draw_batch_compact en libterrarium_mesher (Rust),
+--           sobre buffers empaquetados construidos al registrar.
+--   lua:    este bucle, cuando la dylib es anterior al simbolo,
+--           no hay FFI o el nativo devuelve error. El motivo viaja
+--           en stats/log; nunca se vende como nativo si no lo es.
+-- Esto NO es GL crudo: LÖVE no expone VBO/VAO/textura/programa de
+-- sus Mesh/Shader/Canvas y cambiar el estado GL por detras
+-- desincroniza su cache interna (ver docs/draw-batch.md). Los
+-- draws los sigue enviando love.graphics en el hilo principal;
+-- lo que desaparece es el Lua del mod draw a draw.
+-- ============================================================================
+
+local Compact = {}
+
+Compact.MAX_ENTRIES = 8192
+-- Banderas del draw compactado (mismas que el struct Rust).
+Compact.FLAG_SEND_MODEL = 1
+Compact.FLAG_BIND_TEXTURE = 2
+
+local deps = nil -- costura de tests: { native=fn|nil, ffi= }
+local nativeState = nil -- nil sin probar, false sin simbolo, fn listo
+local nativeReason = "sin probar"
+
+local function nativeFn()
+  if deps and deps.native ~= nil then
+    return deps.native, deps.native and "nativo (inyectado)"
+      or "sin nativo (inyectado)"
+  end
+  if nativeState ~= nil then return nativeState, nativeReason end
+  local ok, NativeMesher = pcall(require, "src.mods.NativeMesher")
+  if not ok or type(NativeMesher) ~= "table"
+      or type(NativeMesher.drawBatchCompact) ~= "function" then
+    nativeState, nativeReason = false,
+      "fork sin NativeMesher.drawBatchCompact"
+    return nativeState, nativeReason
+  end
+  local fn, reason = NativeMesher.drawBatchCompactProbe()
+  nativeState, nativeReason = fn or false, reason
+  return nativeState, nativeReason
+end
+
+--- Via que usaria compact() ahora: "nativo" o "lua", y el motivo
+--- exacto si es lua. No dibuja ni registra nada.
+function Compact.path()
+  local fn, reason = nativeFn()
+  if fn then return "nativo", nil end
+  return "lua", reason
+end
+
+-- Scratch reutilizado entre ejecuciones: cero tablas por draw.
+-- out[i] = { entry, first, count, instances, flags, texId,
+-- modelId } en arrays paralelos; el llamante consume antes de la
+-- siguiente compactacion (mismo hilo, sin reentrada).
+local scratch = { entry = {}, first = {}, count = {},
+  instances = {}, flags = {}, texId = {}, modelId = {} }
+Compact.scratch = scratch
+
+local function visibleAt(visible, i)
+  if visible == nil then return true end
+  if type(visible) == "string" then
+    return visible:byte(i) ~= 0
+  end
+  return visible[i] and visible[i] ~= 0
+end
+
+-- Orden de ejecucion: registro tal cual, o agrupado estable por
+-- (textura efectiva, malla, modelo) si orderIndependent. La
+-- agrupacion conserva el orden de primera aparicion de cada
+-- grupo y el orden interno: determinista y comparable en tests.
+local orderScratch = {}
+local function buildOrder(batch, visible, overrideTexId)
+  local n = 0
+  if not batch.orderIndependent then
+    for i = 1, batch.n do
+      if visibleAt(visible, i) then
+        n = n + 1
+        orderScratch[n] = i
+      end
+    end
+    return n
+  end
+  local groups, groupOf = {}, {}
+  for i = 1, batch.n do
+    if visibleAt(visible, i) then
+      local tex = overrideTexId or batch.texId[i]
+      local key = tex .. ":" .. batch.meshId[i]
+        .. ":" .. batch.modelId[i]
+      local g = groupOf[key]
+      if not g then
+        g = { items = {} }
+        groupOf[key] = g
+        groups[#groups + 1] = g
+      end
+      g.items[#g.items + 1] = i
+    end
+  end
+  for _, g in ipairs(groups) do
+    for _, i in ipairs(g.items) do
+      n = n + 1
+      orderScratch[n] = i
+    end
+  end
+  return n
+end
+
+--- Compacta en Lua. batch: arrays paralelos meshId/texId/first/
+--- count/instances/modelId + n + orderIndependent. visible:
+--- nil (todas), cadena de bytes o tabla 1/0 por entrada.
+--- overrideTexId: textura efectiva para todas o nil.
+--- Devuelve nDraws, stats | nil, err (sin haber dibujado nada).
+function Compact.lua(batch, visible, overrideTexId)
+  local nVisible = buildOrder(batch, visible, overrideTexId)
+  local draws, coalesced, binds, modelSends = 0, 0, 0, 0
+  local prevTex, prevModel = nil, nil
+  for k = 1, nVisible do
+    local i = orderScratch[k]
+    local tex = overrideTexId or batch.texId[i]
+    local first, count = batch.first[i], batch.count[i]
+    -- Fusion con el draw anterior: misma malla/textura/modelo,
+    -- sin instancias y rangos contiguos con count > 0 en ambos.
+    local merged = false
+    if draws > 0 and batch.instances[i] == 0
+        and scratch.instances[draws] == 0
+        and batch.meshId[scratch.entry[draws]] == batch.meshId[i]
+        and scratch.texId[draws] == tex
+        and scratch.modelId[draws] == batch.modelId[i]
+        and count > 0 and scratch.count[draws] > 0
+        and scratch.first[draws] + scratch.count[draws] == first
+    then
+      scratch.count[draws] = scratch.count[draws] + count
+      coalesced = coalesced + 1
+      merged = true
+    end
+    if not merged then
+      draws = draws + 1
+      scratch.entry[draws] = i
+      scratch.first[draws] = first
+      scratch.count[draws] = count
+      scratch.instances[draws] = batch.instances[i]
+      scratch.texId[draws] = tex
+      scratch.modelId[draws] = batch.modelId[i]
+      local flags = 0
+      if tex ~= 0 and tex ~= prevTex then
+        flags = flags + Compact.FLAG_BIND_TEXTURE
+        binds = binds + 1
+      end
+      if batch.modelId[i] ~= 0
+          and batch.modelId[i] ~= prevModel then
+        flags = flags + Compact.FLAG_SEND_MODEL
+        modelSends = modelSends + 1
+      end
+      scratch.flags[draws] = flags
+      if tex ~= 0 then prevTex = tex end
+      if batch.modelId[i] ~= 0 then
+        prevModel = batch.modelId[i]
+      end
+    end
+  end
+  return draws, { visible = nVisible, draws = draws,
+    coalesced = coalesced, binds = binds,
+    modelSends = modelSends, via = "lua" }
+end
+
+--- Compacta por la via disponible. Si el nativo falla, cae a Lua
+--- en la misma llamada y lo nombra en stats.motivo: el resultado
+--- dibujado es identico, solo cambia quien compacta.
+function Compact.run(batch, visible, overrideTexId)
+  local fn, reason = nativeFn()
+  if fn and batch.packed then
+    local draws, statsOrErr = fn(batch, visible, overrideTexId,
+      scratch)
+    if draws then return draws, statsOrErr end
+    local d, st = Compact.lua(batch, visible, overrideTexId)
+    if d and st then
+      st.motivo = "nativo fallo (" .. tostring(statsOrErr)
+        .. "); compactado en lua"
+    end
+    return d, st
+  end
+  local d, st = Compact.lua(batch, visible, overrideTexId)
+  if d and st and reason then st.motivo = reason end
+  return d, st
+end
+
+function Compact._setDepsForTest(d)
+  deps = d
+  nativeState, nativeReason = nil, "sin probar"
+end
+
+return Compact

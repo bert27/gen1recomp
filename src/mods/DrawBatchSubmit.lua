@@ -1,0 +1,166 @@
+-- Envio inmediato de lotes: mod.mesher:submitDrawBatch.
+-- ============================================================================
+-- Contrato acordado con los frentes mod (terreno/arboles y
+-- sombras estaticas): una llamada por pase/segmento con la
+-- lista de items ya decidida por el mod, validacion completa
+-- antes del primer draw y false+motivo sin haber dibujado si
+-- algo no entra (el mod repite por su Lua exacto). Es la via
+-- para listas que se recrean cada fotograma; para conjuntos
+-- estables con mascara de visibilidad esta el registro
+-- drawBatch* (src/mods/DrawBatch.lua). Ambas comparten la
+-- misma regla: los draws los envia love.graphics en bloque
+-- desde el motor, sin volver al mod por draw, y ninguna es
+-- GL/Metal crudo (ver docs/draw-batch.md).
+--
+-- Pases terreno/arboles: el mod dejo shader/uniformes/canvas
+-- puestos y la textura enlazada; aqui no se toca ese estado.
+-- Por item: asignar textura solo si difiere y restaurar la
+-- anterior, setDrawRange, draw, setDrawRange(). Sin fusionar
+-- rangos: draws devueltos = #items, como espera el mod.
+-- Pase sombras-estatica: DrawBatchSubmitShadows.lua.
+-- ============================================================================
+
+local Shadows = require("src.mods.DrawBatchSubmitShadows")
+
+local Submit = {}
+local deps = nil -- costura de tests: { graphics=, env= }
+local totals = { submits = 0, draws = 0, rejected = 0,
+  lastReason = nil }
+
+local function graphics()
+  if deps and deps.graphics then return deps.graphics end
+  return love and love.graphics or nil
+end
+
+local function disabled()
+  local env = deps and deps.env
+  if env then return env.POKEPORT_NO_DRAW_BATCH == "1" end
+  return os and os.getenv
+    and os.getenv("POKEPORT_NO_DRAW_BATCH") == "1"
+end
+
+local function reject(reason)
+  totals.rejected = totals.rejected + 1
+  totals.lastReason = reason
+  return false, reason
+end
+
+local function released(v)
+  if v and type(v.isReleased) == "function" then
+    local ok, rel = pcall(v.isReleased, v)
+    return ok and rel == true
+  end
+  return false
+end
+
+local function isMesh(v)
+  return (type(v) == "userdata" or type(v) == "table")
+    and type(v.setDrawRange) == "function"
+    and type(v.setTexture) == "function"
+end
+
+-- Terreno/arboles: validar todo, luego dibujar en orden.
+local function submitSimple(g, lote)
+  local items = lote.items
+  if type(items) ~= "table" or #items < 1 then
+    return reject("lote-vacio")
+  end
+  local vertices = 0
+  for i, item in ipairs(items) do
+    if type(item) ~= "table" or not isMesh(item.mesh) then
+      return reject("item-" .. i .. "-sin-malla")
+    end
+    if released(item.mesh) then
+      return reject("malla-liberada-en-lote")
+    end
+    if item.texture ~= nil and released(item.texture) then
+      return reject("textura-liberada-en-lote")
+    end
+    if item.first ~= nil
+        and (type(item.first) ~= "number" or item.first < 1) then
+      return reject("rango-invalido-en-lote")
+    end
+    if item.count ~= nil
+        and (type(item.count) ~= "number" or item.count < 1) then
+      return reject("rango-vacio-en-lote")
+    end
+    vertices = vertices + (tonumber(item.vertices) or 0)
+  end
+  local drawn = 0
+  for _, item in ipairs(items) do
+    local mesh, prevTex, touched = item.mesh, nil, false
+    if item.texture ~= nil and mesh.getTexture then
+      local ok, cur = pcall(mesh.getTexture, mesh)
+      if ok and cur ~= item.texture then
+        -- prevTex puede ser nil (malla sin textura): touched
+        -- distingue "restaurar a nil" de "no se toco nada", o la
+        -- cache de texturas del mod dejaria de ser verdad.
+        prevTex, touched = cur, true
+        if not pcall(mesh.setTexture, mesh, item.texture) then
+          totals.rejected = totals.rejected + 1
+          totals.lastReason = "setTexture-fallo-en-lote"
+          return false, totals.lastReason, { drawn = drawn }
+        end
+      end
+    end
+    if item.first ~= nil or item.count ~= nil then
+      mesh:setDrawRange(item.first or 1, item.count)
+    end
+    local ok = pcall(g.draw, mesh)
+    mesh:setDrawRange()
+    if touched then
+      pcall(mesh.setTexture, mesh, prevTex)
+    end
+    if not ok then
+      totals.rejected = totals.rejected + 1
+      totals.lastReason = "draw-fallo-en-lote"
+      return false, totals.lastReason, { drawn = drawn }
+    end
+    drawn = drawn + 1
+  end
+  totals.submits = totals.submits + 1
+  totals.draws = totals.draws + #items
+  return true, { draws = #items, vertices = vertices }
+end
+
+--- mesher:submitDrawBatch(pase, lote)
+--- -> true, { draws=N, vertices=V [, cambiosShader=C] }
+--- -> false, motivo (sin dibujar si es de validacion; en
+---    sombras el mod puede repetir el lote entero: el lienzo
+---    guarda la profundidad minima y es idempotente).
+function Submit.submit(modId, pase, lote)
+  if disabled() then
+    return reject("apagado-por-POKEPORT_NO_DRAW_BATCH")
+  end
+  local g = graphics()
+  if not g then return reject("sin-love-graphics") end
+  if type(lote) ~= "table" or lote.version ~= 1 then
+    return reject("version-no-soportada")
+  end
+  if pase == "terreno" or pase == "arboles" then
+    return submitSimple(g, lote)
+  end
+  if pase == "sombras-estatica" then
+    local ok, res = Shadows.submit(g, lote, deps)
+    if not ok then return reject(res) end
+    totals.submits = totals.submits + 1
+    totals.draws = totals.draws + (res.draws or 0)
+    return true, res
+  end
+  return reject("pase-no-soportado")
+end
+
+function Submit.stats()
+  return { submits = totals.submits, draws = totals.draws,
+    rejected = totals.rejected,
+    lastReason = totals.lastReason }
+end
+
+function Submit._setDepsForTest(d)
+  deps = d
+  totals = { submits = 0, draws = 0, rejected = 0,
+    lastReason = nil }
+  Shadows._setDepsForTest(d)
+end
+
+return Submit

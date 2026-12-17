@@ -974,6 +974,15 @@ function love.load(args)
   -- available() == false.  See src/mods/NativeMesher.lua.
   pcall(function() require("src.mods.NativeMesher").install() end)
 
+  -- Draw batches (mod.mesher:submitDrawBatch / drawBatch*): load
+  -- after NativeMesher and before mods boot so the FFI capture in
+  -- DrawBatchRegistry happens outside any mod chain; a lazy load
+  -- from a mod would be denied ffi by the sandbox and the native
+  -- compaction would silently fall back to Lua. See
+  -- docs/draw-batch.md.
+  pcall(function() require("src.mods.DrawBatch").install() end)
+  pcall(function() require("src.mods.DrawBatchSubmit") end)
+
   -- NX fused mounts are unreliable for the blue|yellow cache overlay: wrap
   -- the love loaders once so every generated-asset read falls back to the
   -- versioned save-dir copy.  Never installed on desktop/Android/iOS.

@@ -336,6 +336,30 @@ int32_t tm_shuffle_columns(const uint8_t *src,
                            uint32_t       inverse,
                            uint8_t       *out,
                            uint32_t       out_len);
+/* Lotes de dibujo (aditivo, sin subir version: ver
+ * native/terrarium_mesher/src/draw_batch.rs en pokemon3d).
+ * Entrada/salida de 32 B: 8 x uint32. */
+typedef struct TmDrawEntry {
+  uint32_t mesh_id; uint32_t texture_id;
+  uint32_t first; uint32_t count;
+  uint32_t instances; uint32_t model_id;
+  uint32_t reserved0; uint32_t reserved1;
+} TmDrawEntry;
+typedef struct TmDrawOut {
+  uint32_t entry; uint32_t first;
+  uint32_t count; uint32_t instances;
+  uint32_t flags; uint32_t texture_id;
+  uint32_t model_id; uint32_t merged;
+} TmDrawOut;
+int32_t tm_draw_batch_compact(const TmDrawEntry *entries,
+                              uint32_t n_entries,
+                              const uint8_t *visible,
+                              uint32_t visible_len,
+                              uint32_t flags,
+                              uint32_t override_texture_id,
+                              TmDrawOut *out,
+                              uint32_t out_cap,
+                              uint32_t *stats_out);
 ]])
   -- NOTE: no ffiOf() here -- it is declared below, and ensureLib runs
   -- before that declaration executes; the module-level ffi upvalue is
@@ -2437,6 +2461,83 @@ local function shuffleColumns(data, stride, inverse)
     return nil, ("tm_shuffle_columns devolvio %d"):format(rc)
   end
   return ffi.string(out, #data)
+end
+
+-- ---------------------------------------------------------------------------
+-- Lotes de dibujo (interno del motor, NO va en NativeMesher.api:
+-- la fachada del mod es mod.mesher:drawBatch* en el Loader y la
+-- ejecuta src/mods/DrawBatch.lua). Simbolo aditivo de la dylib:
+-- si falta (dylib anterior), la sonda devuelve nil + motivo y la
+-- compactacion va en Lua con la misma semantica. No se sube
+-- VERSION a proposito: ensureLib exige version exacta y subirla
+-- dejaria sin mesher entero a quien actualice el fork antes de
+-- recompilar la dylib.
+-- ---------------------------------------------------------------------------
+local drawBatchFn, drawBatchReason = nil, nil
+function NativeMesher.drawBatchCompactProbe()
+  if drawBatchFn ~= nil then
+    return drawBatchFn or nil, drawBatchReason
+  end
+  local okLib, err = checkLib()
+  if not okLib then
+    drawBatchFn, drawBatchReason = false,
+      "sin libreria nativa (" .. tostring(err) .. ")"
+    return nil, drawBatchReason
+  end
+  local ok, fn = pcall(function()
+    return okLib.tm_draw_batch_compact
+  end)
+  if not ok or fn == nil then
+    drawBatchFn, drawBatchReason = false,
+      "dylib sin tm_draw_batch_compact (anterior a lotes)"
+    return nil, drawBatchReason
+  end
+  drawBatchFn = function(batch, visible, overrideTexId, scratch)
+    local ffi = ffiOf()
+    local visPtr, visLen = nil, 0
+    local visBuf = nil
+    if type(visible) == "string" then
+      visBuf = ffi.new("uint8_t[?]", #visible)
+      ffi.copy(visBuf, visible, #visible)
+      visPtr, visLen = visBuf, #visible
+    elseif type(visible) == "table" then
+      visBuf = ffi.new("uint8_t[?]", #visible)
+      for i = 1, #visible do
+        visBuf[i - 1] = visible[i] and visible[i] ~= 0 and 1 or 0
+      end
+      visPtr, visLen = visBuf, #visible
+    elseif visible ~= nil then
+      return nil, "visibilidad no empaquetable"
+    end
+    local entriesPtr = ffi.cast("TmDrawEntry *",
+      batch.packed.entries:getFFIPointer())
+    local outPtr = ffi.cast("TmDrawOut *",
+      batch.packed.out:getFFIPointer())
+    local statsBuf = ffi.new("uint32_t[5]")
+    local flags = batch.orderIndependent and 1 or 0
+    local rc = fn(entriesPtr, batch.n, visPtr, visLen, flags,
+      overrideTexId or 0, outPtr, batch.n, statsBuf)
+    if rc < 0 then
+      return nil, ("tm_draw_batch_compact devolvio %d"):format(rc)
+    end
+    for d = 1, rc do
+      local o = outPtr[d - 1]
+      scratch.entry[d] = tonumber(o.entry)
+      scratch.first[d] = tonumber(o.first)
+      scratch.count[d] = tonumber(o.count)
+      scratch.instances[d] = tonumber(o.instances)
+      scratch.flags[d] = tonumber(o.flags)
+      scratch.texId[d] = tonumber(o.texture_id)
+      scratch.modelId[d] = tonumber(o.model_id)
+    end
+    return rc, { visible = tonumber(statsBuf[0]),
+      draws = tonumber(statsBuf[1]),
+      coalesced = tonumber(statsBuf[2]),
+      binds = tonumber(statsBuf[3]),
+      modelSends = tonumber(statsBuf[4]), via = "nativo" }
+  end
+  drawBatchReason = nil
+  return drawBatchFn, nil
 end
 
 -- The public surface the Loader binds as mod.mesher (behind "mesh").

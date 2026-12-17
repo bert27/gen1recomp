@@ -1833,6 +1833,67 @@ function Loader:_api(mod)
             return GU and GU.stats(modId)
               or { available = false, queued = 0, running = 0 }
           end,
+          -- Lotes de dibujo (src/mods/DrawBatch.lua): el mod
+          -- registra mallas/texturas/shader una vez y por
+          -- fotograma envia visibilidad + uniformes en UNA
+          -- llamada; el motor compacta (Rust si la dylib trae
+          -- tm_draw_batch_compact, Lua si no) y envia los draws
+          -- en bloque sin volver al mod por draw. nil,err =
+          -- nada dibujado y el mod va por su camino exacto.
+          -- Contrato completo en docs/draw-batch.md.
+          drawBatchAvailable = function()
+            local DB = engineRequire("src.mods.DrawBatch")
+            if not DB then
+              return false, nil, "fork sin DrawBatch"
+            end
+            return DB.available()
+          end,
+          drawBatchRegister = function(_, spec)
+            local DB = engineRequire("src.mods.DrawBatch")
+            if not DB then return nil, "fork sin DrawBatch" end
+            return DB.register(modId, spec)
+          end,
+          drawBatchUpdate = function(_, batchId, entries)
+            local DB = engineRequire("src.mods.DrawBatch")
+            if not DB then return nil, "fork sin DrawBatch" end
+            return DB.update(modId, batchId, entries)
+          end,
+          drawBatchRelease = function(_, batchId)
+            local DB = engineRequire("src.mods.DrawBatch")
+            return DB ~= nil and DB.release(modId, batchId)
+              or false
+          end,
+          drawBatchExecute = function(_, batchId, opts)
+            local DB = engineRequire("src.mods.DrawBatch")
+            if not DB then return nil, "fork sin DrawBatch" end
+            return DB.execute(modId, batchId, opts)
+          end,
+          drawBatchInvalidateTextures = function()
+            local DB = engineRequire("src.mods.DrawBatch")
+            return DB ~= nil and DB.invalidateTextures()
+              or false
+          end,
+          -- Envio inmediato acordado con los frentes mod:
+          -- submitDrawBatch(pase, lote) con pase terreno,
+          -- arboles o sombras-estatica. false+motivo sin
+          -- dibujar si la validacion falla.
+          submitDrawBatch = function(_, pase, lote)
+            local DS = engineRequire(
+              "src.mods.DrawBatchSubmit")
+            if not DS then
+              return false, "fork-sin-DrawBatchSubmit"
+            end
+            return DS.submit(modId, pase, lote)
+          end,
+          drawBatchStats = function()
+            local DB = engineRequire("src.mods.DrawBatch")
+            if not DB then
+              return { batches = 0, entries = 0, executes = 0,
+                draws = 0, coalesced = 0, binds = 0,
+                modelSends = 0, fallbacks = 0 }
+            end
+            return DB.stats()
+          end,
         }
       end
       local function refuse()
@@ -1875,6 +1936,20 @@ function Loader:_api(mod)
           uploadRelease = refuse,
           uploadStats = function()
             return { available = false, queued = 0, running = 0 }
+          end,
+          drawBatchAvailable = function()
+            return false, nil, "sin permiso mesh"
+          end,
+          drawBatchRegister = refuse,
+          drawBatchUpdate = refuse,
+          drawBatchRelease = refuse,
+          drawBatchExecute = refuse,
+          drawBatchInvalidateTextures = refuse,
+          submitDrawBatch = refuse,
+          drawBatchStats = function()
+            return { batches = 0, entries = 0, executes = 0,
+              draws = 0, coalesced = 0, binds = 0,
+              modelSends = 0, fallbacks = 0 }
           end }
     end)(),
     -- namespaced per mod; M11 backs these with save.modData /
