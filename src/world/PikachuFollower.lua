@@ -16,6 +16,7 @@
 -- converging by 1 per step toward 128).
 
 local Collision = require("src.world.Collision")
+local Logger = require("src.core.Logger")
 local GameVersion = require("src.core.GameVersion")
 local ModRuntime = require("src.mods.Runtime")
 
@@ -287,15 +288,79 @@ local BEHIND = { down = { 0, -1 }, up = { 0, 1 },
 local AHEAD = { down = { 0, 1 }, up = { 0, -1 },
                 left = { -1, 0 }, right = { 1, 0 } }
 
+-- Behind by 8-way heading (diagonal opposite when diagonal),
+-- nearest valid cell to the ideal behind cell when that is
+-- blocked or occupied; the player's own cell only when no
+-- nearby cell is free. Scripted states keep their cells.
+local function behindCell(ow)
+  local p = ow.player
+  local heading = p.currentHeading and p:currentHeading()
+    or p.heading or p.facing
+  local hd = Collision.DELTA8[heading]
+  local d = hd and { -hd[1], -hd[2] } or BEHIND[p.facing] or { 0, 1 }
+  local idealX, idealY = p.cellX + d[1], p.cellY + d[2]
+  local occupied = {}
+  local function claim(e)
+    if not e then return end
+    if e.cellX ~= nil and e.cellY ~= nil then
+      occupied[e.cellX .. "," .. e.cellY] = true
+    end
+    if e.targetX ~= nil and e.targetY ~= nil then
+      occupied[e.targetX .. "," .. e.targetY] = true
+    end
+  end
+  claim(p)
+  for _, e in ipairs(ow.entities or {}) do claim(e) end
+  for _, e in ipairs(ow.npcs or {}) do claim(e) end
+  local function free(x, y)
+    if occupied[x .. "," .. y] then return false end
+    if not (ow.map:inBounds(x, y) and ow.map:isWalkableCell(x, y)) then
+      return false
+    end
+    if ow.map.warpAtCell and ow.map:warpAtCell(x, y) then return false end
+    return true
+  end
+  local bx, by, motivo
+  if free(idealX, idealY) then
+    bx, by, motivo = idealX, idealY, "detras"
+  else
+    local cands = {}
+    for dy = -3, 3 do
+      for dx = -3, 3 do
+        if dx ~= 0 or dy ~= 0 then
+          local x, y = p.cellX + dx, p.cellY + dy
+          cands[#cands + 1] = { x = x, y = y,
+            score = ((x - idealX) ^ 2 + (y - idealY) ^ 2) * 100
+              + dx * dx + dy * dy }
+        end
+      end
+    end
+    table.sort(cands, function(a, b) return a.score < b.score end)
+    for _, c in ipairs(cands) do
+      if free(c.x, c.y) then
+        bx, by, motivo = c.x, c.y, "cercana-libre"
+        break
+      end
+    end
+    if not bx then bx, by, motivo = p.cellX, p.cellY, "sin-celda-libre" end
+  end
+  Logger.info(
+    "[seguidor-retorno] mapa=%s jugador=(%d,%d) rumbo=%s "
+    .. "seguidor1 celda=(%d,%d) relativo=(%d,%d) motivo=%s",
+    tostring(ow.map and ow.map.id), p.cellX, p.cellY,
+    tostring(heading), bx, by, bx - p.cellX, by - p.cellY, motivo)
+  return bx, by
+end
+
 -- pokeyellow engine/pikachu/pikachu_follow.asm:59
 local function placementCell(ow, state)
   local p = ow.player
+  if state == 2 then return behindCell(ow) end
   local d
   if state == 1 then d = { 1, 0 }
   elseif state == 4 then d = { 0, 1 }
   elseif state == 5 then d = { 0, -1 }
   elseif state == 6 then d = { -1, 0 }
-  elseif state == 2 then d = BEHIND[p.facing]
   elseif state == 7 then d = AHEAD[p.facing]
   else d = { 0, 0 } end
   d = d or { 0, 0 }
