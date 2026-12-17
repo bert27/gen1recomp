@@ -12,6 +12,12 @@
 -- o EXT (GLES, descarte por GL_GPU_DISJOINT_EXT). Sin símbolos
 -- o POKEPORT_GPU_TIMERS=0: no-disponible en [gpu], coste cero.
 -- Pool/fases acotados: descartadas cuenta lo que no cupo.
+-- Sesión 20261217_122755: leidas=0 y ultimoDisponible=-1 en
+-- 36 líneas. Causa: leerInt usaba `b and fn(...) or fn(a,buf)`;
+-- la fn FFI void devuelve nil, así que se la llamaba otra vez
+-- con 2 argumentos, FFI daba error, el pcall lo tragaba y la
+-- cabeza nunca constaba disponible. El fake de test devolvía
+-- número y no lo reproducía; ahora erroresLectura lo nombra.
 local GpuTimers = {}
 local GL_TIMESTAMP, GL_QUERY_RESULT = 0x8E28, 0x8866
 local GL_QUERY_RESULT_AVAILABLE, GL_GPU_DISJOINT = 0x8867, 0x8FBB
@@ -36,14 +42,22 @@ local function nuevoEstado()
     fases = {}, orden = {}, -- nombre -> ventana {suma,n,max}
     descartadas = 0, disjuntas = 0, leidas = 0,
     fotograma = 0, polls = 0, descartadasCabeza = 0,
+    erroresLectura = 0, ultimoErrorLectura = nil,
     ultimoDisponible = -1, -- crudo de la última cabeza (-1: sin leer)
   }
 end
 estado = nuevoEstado()
 function GpuTimers.reset()
-  local gl, ffi = estado.gl, estado.ffi
+  local gl, ffi, pool = estado.gl, estado.ffi, estado.pool
+  -- Las queries pendientes/abiertas vuelven al pool: sin esto
+  -- cada reset encogía el pool hasta agotar las marcas.
+  for i = estado.cabeza, #estado.pendientes do
+    pool[#pool + 1] = estado.pendientes[i].ini
+    pool[#pool + 1] = estado.pendientes[i].fin
+  end
+  for _, id in pairs(estado.abiertas) do pool[#pool + 1] = id end
   estado = nuevoEstado()
-  estado.gl, estado.ffi = gl, ffi
+  estado.gl, estado.ffi, estado.pool = gl, ffi, pool
   if gl then estado.listo, estado.motivo = true, "disponible" end
 end
 local function apagado()
@@ -198,11 +212,27 @@ end
 -- del buffer reutilizado. Solo se llama si ya está disponible.
 local function leerU64(gl, id)
   local v = gl.getUi64(id, GL_QUERY_RESULT, gl.bufU64)
-  return type(v) == "number" and v or tonumber(gl.bufU64[0])
+  if type(v) == "number" then return v end -- fake de tests
+  -- Crudo (cdata uint64 con FFI): restar antes de tonumber
+  -- conserva la precisión; el timestamp ns supera 2^53.
+  return gl.bufU64[0]
 end
 local function leerInt(fn, a, b, buf)
-  local v = b and fn(a, b, buf) or fn(a, buf)
-  return type(v) == "number" and v or tonumber(buf[0])
+  -- Sin `b and fn(...) or fn(a, buf)`: la fn FFI void devuelve
+  -- nil y ese patrón la llamaba otra vez con 2 argumentos.
+  local v
+  if b then v = fn(a, b, buf) else v = fn(a, buf) end
+  if type(v) == "number" then return v end -- fake de tests
+  return tonumber(buf[0])
+end
+-- Error de lectura contado y nombrado (solo en el camino de
+-- error; el mensaje se guarda saneado para una sola línea).
+local function anotaErrorLectura(err)
+  estado.erroresLectura = estado.erroresLectura + 1
+  local msg = tostring(err):gsub("%s+", "_"):sub(1, 80)
+  if msg ~= estado.ultimoErrorLectura then
+    estado.ultimoErrorLectura = msg
+  end
 end
 --- Lee los resultados ya disponibles (sin bloquear nunca) y
 --- acumula la ventana. Llamar una vez por fotograma tras
@@ -244,6 +274,7 @@ function GpuTimers.poll()
       GL_QUERY_RESULT_AVAILABLE, gl.bufInt)
     estado.ultimoDisponible =
       (okDisp and disp) and disp or -1
+    if not okDisp then anotaErrorLectura(disp) end
     if not okDisp or not disp or disp == 0 then
       -- Cabeza vieja sin disponible: fuera contándola y
       -- a por la siguiente; reciente: esperar al poll.
@@ -257,13 +288,15 @@ function GpuTimers.poll()
     else
     local okIni, ini = pcall(leerU64, gl, p.ini)
     local okFin, fin = pcall(leerU64, gl, p.fin)
+    if not okIni then anotaErrorLectura(ini) end
+    if not okFin then anotaErrorLectura(fin) end
     estado.pool[#estado.pool + 1] = p.ini
     estado.pool[#estado.pool + 1] = p.fin
     estado.cabeza = estado.cabeza + 1
     leidasAhora = leidasAhora + 1
     estado.leidas = estado.leidas + 1
     if okIni and okFin and ini and fin and fin >= ini then
-      local ms = (fin - ini) / 1000000
+      local ms = tonumber(fin - ini) / 1000000
       local f = ms <= 250 and faseDe(p.nombre) or nil
       if f then
         f.suma, f.n = f.suma + ms, f.n + 1
@@ -298,6 +331,8 @@ function GpuTimers.stats()
     descartadas = estado.descartadas, disjuntas = estado.disjuntas,
     leidas = estado.leidas, polls = estado.polls,
     descartadasCabeza = estado.descartadasCabeza,
+    erroresLectura = estado.erroresLectura,
+    ultimoErrorLectura = estado.ultimoErrorLectura,
     ultimoDisponible = estado.ultimoDisponible,
     edadCabeza = estado.pendientes[estado.cabeza]
       and (estado.fotograma
@@ -328,15 +363,20 @@ function GpuTimers.lineaLog()
   local cabeza = estado.pendientes[estado.cabeza]
   partes[#partes + 1] = ("leidas=%d polls=%d pendientes=%d "
     .. "descartadas=%d descartadasCabeza=%d disjuntas=%d "
-    .. "edadCabeza=%d ultimoDisponible=%d muestreo=1/%d "
-    .. "(span GPU entre marcas, lectura diferida)")
+    .. "edadCabeza=%d ultimoDisponible=%d erroresLectura=%d "
+    .. "muestreo=1/%d (span GPU entre marcas, lectura diferida)")
     :format(estado.leidas, estado.polls,
       math.max(0, #estado.pendientes - estado.cabeza + 1),
       estado.descartadas, estado.descartadasCabeza,
       estado.disjuntas,
       cabeza and (estado.fotograma
         - (cabeza.fotograma or 0)) or 0,
-      estado.ultimoDisponible, MUESTREO_CADA)
+      estado.ultimoDisponible, estado.erroresLectura,
+      MUESTREO_CADA)
+  if estado.erroresLectura > 0 then
+    partes[#partes + 1] =
+      "ultimoErrorLectura=" .. (estado.ultimoErrorLectura or "?")
+  end
   return table.concat(partes, " ")
 end
 -- Costura de tests: gl falso devolviendo números en Lua.

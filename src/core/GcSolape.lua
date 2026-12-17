@@ -121,8 +121,19 @@ local function ventanaRealMs(opts, esPump)
     -- cerca y gastar aquí empuja la fase igual que tras
     -- present. En multiperiodo acotado esa espera larga es
     -- justo el hueco probado que se gasta (ver cabecera).
+    -- [gc-122755] Present largo ya no anula el solape si la
+    -- espera esta probada (EMA >= 4) y queda restante holgado
+    -- (>= 2,5 ms): sesion 122755 present medio 7-10 ms y gasto
+    -- GC solo 0,44 ms/f en el 36 % de fotogramas, con monton
+    -- 320-430 MB y paso atomico de 90,4 ms pagado dentro del
+    -- trabajo. El presupuesto sigue acotado por restante,
+    -- guarda y EMA*0,6, asi que gastar 0,6-1,2 ms de una
+    -- espera probada de >=4 ms no mueve el retorno de present.
+    -- Sin espera probada o con restante justo, cero como antes.
     if not multiperiodo
-        and (tonumber(opts.presentUltimoMs) or 0) > 8.3 then
+        and (tonumber(opts.presentUltimoMs) or 0) > 8.3
+        and not (presentEmaMs >= ANCHA_PRESENT_MS
+          and restanteMs >= 2.5) then
       return 0
     end
     -- Guarda por peor paso atómico observado: un paso del
@@ -216,13 +227,28 @@ function GcSolape.ejecutarPresupuesto(budgetMs, gc, clock)
     if pasoMs > estado.pasoPeorMs then estado.pasoPeorMs = pasoMs end
     estado.guardaMs = math.max(estado.guardaMs * 0.99,
       math.min(pasoMs, GUARDA_MAX_MS))
-    local porKB = pasoMs / trozo
-    estado.msPorKB = estado.msPorKB
-      and estado.msPorKB + (porKB - estado.msPorKB) * 0.3 or porKB
-    if pasoMs < 0.04 and estado.trozoKB < 32 then
-      estado.trozoKB = estado.trozoKB * 2
-    elseif pasoMs > 0.35 and estado.trozoKB > 1 then
-      estado.trozoKB = math.max(1, math.floor(estado.trozoKB / 2))
+    -- [gc-122755] Un paso atomico (>3 ms, peor 90,4 ms en la
+    -- sesion) no cuesta por KB: meterlo en la EMA de coste/KB
+    -- dejaba la prediccion en decenas de ms y bloqueaba los
+    -- pasos siguientes, justo cuando mas deuda hay. Fuera de
+    -- la EMA, trozo a 1 y guarda acotada como siempre; la
+    -- prediccion vuelve a mandar con el coste normal medido.
+    if pasoMs > GUARDA_MAX_MS then
+      estado.trozoKB = 1
+    else
+      local porKB = pasoMs / trozo
+      estado.msPorKB = estado.msPorKB
+        and estado.msPorKB + (porKB - estado.msPorKB) * 0.3 or porKB
+      -- Techo de trozo 128 KB (antes 32): con pasos baratos
+      -- (<0,04 ms) el coste era el pcall+reloj por paso
+      -- (136.403 pasos en la sesion), no el colector. La
+      -- prediccion por KB sigue parando antes de empezar un
+      -- paso que no cabe en el presupuesto.
+      if pasoMs < 0.04 and estado.trozoKB < 128 then
+        estado.trozoKB = estado.trozoKB * 2
+      elseif pasoMs > 0.35 and estado.trozoKB > 1 then
+        estado.trozoKB = math.max(1, math.floor(estado.trozoKB / 2))
+      end
     end
     if not ok then break end
     if fin then terminado = true break end

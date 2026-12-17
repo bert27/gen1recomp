@@ -20,7 +20,9 @@ local GpuTimers = assert(loadfile(
   root .. "/src/core/GpuTimers.lua"))()
 
 -- gl falso: counter deja marca creciente; getIv/getUi64
--- devuelven número (costura de tests del módulo).
+-- devuelven número (costura de tests del módulo). Ojo: el
+-- camino FFI real es void+buffer (sección 3); este fake solo
+-- no reproduce errores de aridad FFI.
 local function glFalso(disponible)
   local reloj = 0
   local marcas = {}
@@ -84,7 +86,69 @@ check("[gpu] atasco discriminante en una línea",
     and linea:find("descartadasCabeza=", 1, true) ~= nil
     and linea:find("sin-dato", 1, true) ~= nil)
 
--- 3. Ritmo: sesión jugada previa se guarda en
+-- 3. Semántica FFI real (sesión 20261217_122755): getIv y
+--    getUi64 son void, escriben en el buffer y no devuelven
+--    nada; llamar con menos argumentos es error, como en
+--    LuaJIT FFI. El código viejo hacía `b and fn(...) or
+--    fn(a, buf)`: fn void devuelve nil, se la llamaba otra
+--    vez con 2 argumentos, el pcall tragaba el error y la
+--    cabeza nunca constaba disponible (leidas=0,
+--    ultimoDisponible=-1, pendientes=27 en el Mac).
+local function glFfiVoid(disponibleTras)
+  local reloj, marcas, escritasEn = 1000000000000000, {}, {}
+  local fotograma = 0
+  local gl = { ext = false, bufInt = { [0] = 0 },
+    bufU64 = { [0] = 0 } }
+  function gl.counter(id)
+    reloj = reloj + 1000000
+    marcas[id], escritasEn[id] = reloj, fotograma
+  end
+  function gl.getIv(id, _, buf)
+    if buf == nil then
+      error("wrong number of arguments for function call")
+    end
+    buf[0] = (fotograma - (escritasEn[id] or 0))
+      >= disponibleTras and 1 or 0
+  end
+  function gl.getUi64(id, _, buf)
+    if buf == nil then
+      error("wrong number of arguments for function call")
+    end
+    buf[0] = marcas[id] or 0
+  end
+  function gl.avanza() fotograma = fotograma + 1 end
+  return gl
+end
+local function correFfi(disponibleTras, fotogramas)
+  local gl = glFfiVoid(disponibleTras)
+  GpuTimers._setDepsForTest({ gl = gl })
+  for _ = 1, fotogramas do
+    for _, f in ipairs(FASES) do GpuTimers.beginPhase(f) end
+    for _, f in ipairs(FASES) do GpuTimers.endPhase(f) end
+    gl.avanza()
+    GpuTimers.poll()
+  end
+  return GpuTimers.stats()
+end
+st = correFfi(2, 300)
+check("ffi void: leidas>0 con GPU que publica a los 2f",
+  st.leidas >= 240)
+check("ffi void: ultimoDisponible=1 y sin errores de lectura",
+  st.ultimoDisponible == 1 and st.erroresLectura == 0)
+check("ffi void: sin descartes de cabeza",
+  st.descartadasCabeza == 0)
+linea = GpuTimers.lineaLog()
+check("ffi void: [gpu] ms por fase, sin sin-dato",
+  linea:find("sombras=%d+%.%d+ms%(n=%d+") ~= nil
+    and linea:find("sin-dato", 1, true) == nil)
+st = correFfi(1000000, 300)
+check("ffi void nunca disponible: ultimoDisponible=0",
+  st.leidas == 0 and st.ultimoDisponible == 0
+    and st.erroresLectura == 0)
+check("ffi void nunca disponible: cabeza contada, cola acotada",
+  st.descartadasCabeza > 0 and st.pendientes <= 36)
+
+-- 4. Ritmo: sesión jugada previa se guarda en
 --    ritmo-anterior.log; un proceso trivial cap 30 no la
 --    pisa después.
 package.loaded["src.core.GcSolape"] = {
