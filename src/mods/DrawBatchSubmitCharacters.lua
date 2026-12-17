@@ -157,8 +157,12 @@ local function applyTexture(item)
         and fanis == (item.aniso or 1)
     end
     if not igual then
-      pcall(tex.setFilter, tex, item.filtro, item.filtro,
-        item.aniso)
+      -- [auditoria-vrequire] Resultado ignorado: filtro no
+      -- aplicado y el draw contaba como nativo exacto.
+      if not pcall(tex.setFilter, tex, item.filtro,
+          item.filtro, item.aniso) then
+        return false
+      end
     end
   end
   if (item.wrapS or item.wrapT) and tex.setWrap then
@@ -168,7 +172,10 @@ local function applyTexture(item)
       igual = ok and ws == item.wrapS and wt == item.wrapT
     end
     if not igual then
-      pcall(tex.setWrap, tex, item.wrapS, item.wrapT)
+      if not pcall(tex.setWrap, tex, item.wrapS,
+          item.wrapT) then
+        return false
+      end
     end
   end
   local mesh = item.mesh
@@ -180,12 +187,18 @@ local function applyTexture(item)
 end
 
 local function applyState(g, item)
+  -- [auditoria-vrequire] Sin la funcion de estado no es
+  -- "aplicado": cull/profundidad/blend quedarian los del
+  -- pase anterior contando el segmento como exacto.
   if item.nombre == "cull" then
-    if g.setMeshCullMode then g.setMeshCullMode(item.a) end
+    if not g.setMeshCullMode then return false end
+    g.setMeshCullMode(item.a)
   elseif item.nombre == "profundidad" then
-    if g.setDepthMode then g.setDepthMode(item.a, item.b) end
+    if not g.setDepthMode then return false end
+    g.setDepthMode(item.a, item.b)
   elseif item.nombre == "blend" then
-    if g.setBlendMode then g.setBlendMode(item.a, item.b) end
+    if not g.setBlendMode then return false end
+    g.setBlendMode(item.a, item.b)
   end
   return true
 end
@@ -214,20 +227,27 @@ function Characters.submit(g, lote)
     elseif item.tipo == "textura" then
       ok = applyTexture(item)
     elseif item.tipo == "estado" then
-      ok = pcall(applyState, g, item)
+      -- pcall ok no basta: applyState devuelve false si el
+      -- estado no se pudo aplicar.
+      local okCall, aplicado = pcall(applyState, g, item)
+      ok = okCall and aplicado == true
     elseif item.tipo == "dibujo" then
       local mesh = item.mesh
       local conRango = item.first ~= nil or item.count ~= nil
+      local okRango = true
       if conRango then
-        mesh:setDrawRange(item.first or 1, item.count)
+        okRango = pcall(mesh.setDrawRange, mesh,
+          item.first or 1, item.count)
       end
       local n = item.instancias or lote.instancias
-      if n then
+      if not okRango then
+        ok = false
+      elseif n then
         ok = pcall(g.drawInstanced, mesh, n)
       else
         ok = pcall(g.draw, mesh)
       end
-      if conRango then mesh:setDrawRange() end
+      if conRango then pcall(mesh.setDrawRange, mesh) end
       if ok then
         drawn = drawn + 1
         vertices = vertices + (tonumber(item.vertices) or 0)

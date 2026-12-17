@@ -105,7 +105,15 @@ local function submitSimple(g, lote, pase)
     local mesh, prevTex, touched = item.mesh, nil, false
     if item.texture ~= nil and mesh.getTexture then
       local ok, cur = pcall(mesh.getTexture, mesh)
-      if ok and cur ~= item.texture then
+      -- [auditoria-vrequire] getTexture fallido no es "ya
+      -- enlazada": dibujaria con la textura anterior contando
+      -- el draw como bueno.
+      if not ok then
+        totals.rejected = totals.rejected + 1
+        totals.lastReason = "getTexture-fallo-en-lote"
+        return false, totals.lastReason, { drawn = drawn }
+      end
+      if cur ~= item.texture then
         -- prevTex puede ser nil (malla sin textura): touched
         -- distingue "restaurar a nil" de "no se toco nada", o la
         -- cache de texturas del mod dejaria de ser verdad.
@@ -117,17 +125,23 @@ local function submitSimple(g, lote, pase)
         end
       end
     end
+    -- [auditoria-vrequire] setDrawRange sin pcall lanzaba a
+    -- mitad: textura sin restaurar y el mod repetia el
+    -- segmento entero duplicando draws ya emitidos.
+    local okRango = true
     if item.first ~= nil or item.count ~= nil then
-      mesh:setDrawRange(item.first or 1, item.count)
+      okRango = pcall(mesh.setDrawRange, mesh,
+        item.first or 1, item.count)
     end
-    local ok = pcall(g.draw, mesh)
-    mesh:setDrawRange()
+    local ok = okRango and pcall(g.draw, mesh)
+    pcall(mesh.setDrawRange, mesh)
     if touched then
       pcall(mesh.setTexture, mesh, prevTex)
     end
     if not ok then
       totals.rejected = totals.rejected + 1
-      totals.lastReason = "draw-fallo-en-lote"
+      totals.lastReason = okRango and "draw-fallo-en-lote"
+        or "setDrawRange-fallo-en-lote"
       return false, totals.lastReason, { drawn = drawn }
     end
     drawn = drawn + 1
@@ -143,6 +157,19 @@ end
 --- -> false, motivo (sin dibujar si es de validacion; en
 ---    sombras el mod puede repetir el lote entero: el lienzo
 ---    guarda la profundidad minima y es idempotente).
+-- [auditoria-vrequire] Rechazos por pase en TODOS los pases:
+-- antes terreno/arboles/sombras-estatica no anotaban en
+-- porPase y personajes contaba el rechazo como submit.
+local function anotarRechazo(pase, reason)
+  local st = totals.porPase[pase]
+  if not st then
+    st = { submits = 0, draws = 0, rejected = 0 }
+    totals.porPase[pase] = st
+  end
+  st.rejected = st.rejected + 1
+  totals.lastReason = reason
+end
+
 function Submit.submit(modId, pase, lote)
   if disabled() then
     return reject("apagado-por-POKEPORT_NO_DRAW_BATCH")
@@ -158,15 +185,15 @@ function Submit.submit(modId, pase, lote)
     -- horneados en una malla, un rango por grupo/textura con
     -- el estado del pase ya puesto por el mod; misma
     -- semantica simple (restaurar textura/rango por item).
-    return submitSimple(g, lote, pase)
+    local okS, resS, parcialS = submitSimple(g, lote, pase)
+    if not okS then anotarRechazo(pase, resS) end
+    return okS, resS, parcialS
   end
   if pase == "personajes" then
     local ok, res, parcial = Characters.submit(g, lote)
     if not ok then
-      local st = anotarPase(pase, 0)
-      st.rejected = st.rejected + 1
+      anotarRechazo(pase, res)
       totals.rejected = totals.rejected + 1
-      totals.lastReason = res
       return false, res, parcial
     end
     totals.submits = totals.submits + 1
@@ -176,7 +203,10 @@ function Submit.submit(modId, pase, lote)
   end
   if pase == "sombras-estatica" then
     local ok, res = Shadows.submit(g, lote, deps)
-    if not ok then return reject(res) end
+    if not ok then
+      anotarRechazo(pase, res)
+      return reject(res)
+    end
     totals.submits = totals.submits + 1
     totals.draws = totals.draws + (res.draws or 0)
     anotarPase(pase, res.draws)
@@ -185,10 +215,8 @@ function Submit.submit(modId, pase, lote)
   if pase == "sombras-dinamica-stadium" then
     local ok, res, parcial = ShadowDynamic.submit(g, lote)
     if not ok then
-      local st = anotarPase(pase, 0)
-      st.rejected = st.rejected + 1
+      anotarRechazo(pase, res)
       totals.rejected = totals.rejected + 1
-      totals.lastReason = res
       return false, res, parcial
     end
     totals.submits = totals.submits + 1

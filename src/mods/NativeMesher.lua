@@ -1,10 +1,10 @@
 -- Load libterrarium_mesher from next to the exe and expose its tm_* passes
 -- to permissioned mods as a curated, data-only facade (mod.mesher).
 --
--- A1-bis: the binding is engine Lua with FFI, reusing the tested loader
--- from the TERRARIUM mod (native/terrarium_mesher/lua/terrarium_mesher.lua
--- in bert27/pokemon3d).  No new compiled code, no luaopen_* in Rust: the
--- tm_* core (v0.2.0) is untouched, and this module is the only place that
+-- A1-bis: the binding is engine Lua with FFI and this facade is the
+-- canonical loader (the prototype wrapper in the mod was deleted).
+-- No new compiled code, no luaopen_* in Rust: the tm_* core (v0.3.0)
+-- lives in bert27/pokemon3d, and this module is the only place that
 -- ever sees ffi, cdata or raw pointers -- exactly the Gen1Tls / ShaderFX
 -- precedent (src/net/Gen1Tls.lua, src/render/ShaderFX.lua).
 --
@@ -123,11 +123,12 @@ end
 
 local lib
 local libError
+local libPath -- ruta que cargo (solo diagnostico del motor)
 
 -- Clears the memoized load result.  Tests only: lets one process retry a
 -- load after pointing TERRARIUM_MESHER_LIB at a fresh build.
 function NativeMesher._resetForTest()
-  lib, libError = nil, nil
+  lib, libError, libPath = nil, nil, nil
 end
 
 local function ensureLib()
@@ -166,6 +167,7 @@ typedef struct TmWallFlags {
 } TmWallFlags;
 
 const char *tm_version(void);
+const char *tm_build_id(void);
 uint64_t tm_max_quads(uint32_t width, uint32_t height);
 uint64_t tm_max_wall_quads(uint32_t width, uint32_t height, uint32_t max_bands_per_side);
 uint64_t tm_max_roof_quads(uint32_t width, uint32_t height);
@@ -364,6 +366,7 @@ int32_t tm_draw_batch_compact(const TmDrawEntry *entries,
         if vok and ver == NativeMesher.VERSION then
           lib = loaded
           libError = nil
+          libPath = path
           return lib
         end
         tried[#tried + 1] = path .. " (version "
@@ -387,7 +390,34 @@ end
 -- FFI, or a version mismatch: the game goes on, mods keep their Lua mesher.
 function NativeMesher.install()
   local ok = ensureLib()
+  if ok then
+    -- Identidad en el log de arranque: version sola (0.3.0) no
+    -- distingue una dylib vieja con la misma version y otra
+    -- semantica de compactacion; buildId+ruta si.
+    print("[mesher-nativo] identidad="
+      .. tostring(NativeMesher.identity())
+      .. " ruta=" .. tostring(libPath))
+  end
   return ok ~= nil
+end
+
+--- Identidad de la dylib cargada: version + build id aditivo
+--- (tm_build_id, hash de fuentes que run.sh inyecta al compilar).
+--- Una dylib anterior a la identidad no trae el simbolo y se
+--- nombra como tal; NO se rechaza (dejar sin mesher a quien
+--- actualiza el fork antes de recompilar era la decision
+--- escrita), pero deja de ser indetectable en el log.
+function NativeMesher.identity()
+  local okLib = ensureLib()
+  if not okLib then return nil end
+  local ver = NativeMesher.version() or "?"
+  local ok, buildId = pcall(function()
+    return ffi.string(okLib.tm_build_id())
+  end)
+  if not ok or not buildId or buildId == "" then
+    return ver .. "+anterior-a-identidad"
+  end
+  return ver .. "+" .. buildId
 end
 
 function NativeMesher.available()
@@ -2136,6 +2166,7 @@ end
 NativeMesher.api = {
   available = function() return NativeMesher.available() end,
   version = function() return NativeMesher.version() end,
+  identity = function() return NativeMesher.identity() end,
   loadError = function() return NativeMesher.loadError() end,
   resolveChunk = resolveChunk,
   resolveFlat = resolveFlat,

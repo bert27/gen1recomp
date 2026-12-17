@@ -1,22 +1,11 @@
--- Lotes de dibujo del motor para mods con permiso "mesh".
--- ============================================================================
--- El mod registra una vez mallas/texturas/shader y la lista de
--- draws (rango, textura, modelo por entrada); por fotograma hace
--- UNA llamada execute con visibilidad y uniformes compartidos y
--- el motor envia los draws en bloque sin volver al mod por draw.
--- Compactacion en DrawBatchCompact (Rust si la dylib trae
--- tm_draw_batch_compact, Lua si no; misma semantica).
--- NO es GL/Metal crudo desde Rust: LÖVE no expone VBO/VAO, id de
--- textura, programa ni FBO de sus objetos y su estado cacheado
--- se desincronizaria (iOS ni tiene GL). Los draws los sigue
--- enviando love.graphics; desaparece el Lua del mod draw a draw.
--- Errores: validacion antes del primer draw; nil,err = nada
--- dibujado, camino exacto del mod. Fallo a mitad: drawn>0, err,
--- stats y NO redibujar el pase. POKEPORT_NO_DRAW_BATCH=1 apaga.
--- Registro/validacion en DrawBatchRegistry.lua. Contrato en
--- docs/draw-batch.md.
--- ============================================================================
-
+-- Lotes de dibujo del motor para mods con permiso "mesh": el mod
+-- registra mallas/texturas/shader y draws; por fotograma UNA llamada
+-- execute y el motor envia en bloque (love.graphics; LÖVE no expone
+-- GL crudo). Compactacion en DrawBatchCompact (Rust/Lua, misma
+-- semantica), registro en DrawBatchRegistry, contrato en
+-- docs/draw-batch.md. Errores: validacion antes del primer draw
+-- (nil,err = nada dibujado); fallo a mitad drawn>0,err,stats y NO
+-- redibujar. POKEPORT_NO_DRAW_BATCH=1 apaga.
 local Compact = require("src.mods.DrawBatchCompact")
 local Registry = require("src.mods.DrawBatchRegistry")
 local Uniforms = require("src.mods.DrawBatchUniforms")
@@ -26,10 +15,8 @@ local deps = nil -- costura de tests: { graphics=, data=, env= }
 local totals = { executes = 0, draws = 0, coalesced = 0,
   binds = 0, modelSends = 0, fallbacks = 0, lastError = nil,
   lastVia = nil, lastReason = nil }
--- Ultima textura/rango realmente asignados por malla (clave
--- debil). El mod no debe hacer setTexture/setDrawRange sobre
--- mallas registradas fuera del lote; si lo hace, debe llamar
--- drawBatchInvalidateTextures() para que se reasigne.
+-- Ultima textura/rango por malla (debil); tocar fuera del lote exige
+-- drawBatchInvalidateTextures().
 local boundTex = setmetatable({}, { __mode = "k" })
 local boundFirst = setmetatable({}, { __mode = "k" })
 local boundCount = setmetatable({}, { __mode = "k" })
@@ -107,10 +94,8 @@ function DrawBatch.invalidateTextures()
   return true
 end
 
---- Ejecuta el lote en bloque. opts: { visible=, uniforms=,
---- textureOverride=, modelUniform="model" }.
---- Devuelve drawn, stats | nil, err (nada dibujado) |
---- drawn, err, stats (fallo a mitad: no redibujar el pase).
+--- Ejecuta el lote. opts {visible,uniforms,textureOverride,modelUniform}.
+--- drawn,stats | nil,err (nada) | drawn,err,stats (mitad: no redibujar).
 function DrawBatch.execute(modId, batchId, opts)
   local g = graphics()
   if disabled() then
@@ -176,7 +161,10 @@ function DrawBatch.execute(modId, batchId, opts)
       cur = ok and got or nil
     end
     prevShader = cur
-    if cur ~= b.shader then g.setShader(b.shader) end
+    if cur ~= b.shader
+        and not pcall(g.setShader, b.shader) then
+      return fail("setShader fallo en lote")
+    end
   end
   local drawn, binds, modelSends = 0, 0, 0
   local okU, errU = Uniforms.send(b.shader, opts.uniforms)
@@ -212,10 +200,17 @@ function DrawBatch.execute(modId, batchId, opts)
     end
     if boundFirst[mesh] ~= s.first[d]
         or boundCount[mesh] ~= s.count[d] then
+      local okRango -- sin pcall lanzaba a mitad sin restaurar
       if s.count[d] > 0 then
-        mesh:setDrawRange(s.first[d], s.count[d])
+        okRango = pcall(mesh.setDrawRange, mesh,
+          s.first[d], s.count[d])
       else
-        mesh:setDrawRange()
+        okRango = pcall(mesh.setDrawRange, mesh)
+      end
+      if not okRango then
+        midErr = "entrada " .. i .. ": setDrawRange fallo"
+        boundFirst[mesh], boundCount[mesh] = nil, nil
+        break
       end
       boundFirst[mesh], boundCount[mesh] =
         s.first[d], s.count[d]
@@ -257,31 +252,35 @@ function DrawBatch.stats()
   return { batches = nBatches, entries = nEntries,
     executes = totals.executes, draws = totals.draws,
     coalesced = totals.coalesced, binds = totals.binds,
-    modelSends = totals.modelSends,
-    fallbacks = totals.fallbacks,
+    modelSends = totals.modelSends, fallbacks = totals.fallbacks,
     lastError = totals.lastError, lastVia = totals.lastVia,
     lastReason = totals.lastReason }
 end
 
---- Linea para ritmo.log junto a [gpu] (la consume main.lua).
+--- ritmo.log: ventana (deltas) + sesion; via= solo si ejecuto.
+local _logPrev = nil
 function DrawBatch.logLine()
   local st = DrawBatch.stats()
-  return string.format(
-    "[lotes-dibujo] via=%s lotes=%d entradas=%d "
-      .. "ejecuciones=%d draws=%d fusionados=%d binds=%d "
-      .. "modelos=%d fallbacks=%d%s%s",
-    st.lastVia or "sin-ejecutar", st.batches, st.entries,
-    st.executes, st.draws, st.coalesced, st.binds,
-    st.modelSends, st.fallbacks,
+  local prev = _logPrev or { executes = 0, draws = 0, coalesced = 0,
+    binds = 0, modelSends = 0, fallbacks = 0 }
+  _logPrev = { executes = st.executes, draws = st.draws,
+    coalesced = st.coalesced, binds = st.binds,
+    modelSends = st.modelSends, fallbacks = st.fallbacks }
+  local ejecVentana = st.executes - prev.executes
+  return string.format("[lotes-dibujo] via=%s lotes=%d entradas=%d"
+    .. " ejecucionesVentana=%d drawsVentana=%d fusionadosVentana=%d"
+    .. " bindsVentana=%d modelosVentana=%d fallbacksVentana=%d"
+    .. " ejecucionesSesion=%d drawsSesion=%d%s%s",
+    ejecVentana > 0 and (st.lastVia or "sin-via")
+      or "sin-ejecutar-en-ventana", st.batches, st.entries,
+    ejecVentana, st.draws - prev.draws, st.coalesced - prev.coalesced,
+    st.binds - prev.binds, st.modelSends - prev.modelSends,
+    st.fallbacks - prev.fallbacks, st.executes, st.draws,
     st.lastReason and (" motivo=" .. st.lastReason) or "",
     st.lastError and (" ultimoError=" .. st.lastError) or "")
 end
 
---- Carga en el arranque (main.lua, junto a
---- NativeMesher.install y despues de el): captura ffi y sonda
---- el simbolo nativo antes de que corra ningun mod. Sin esto el
---- primer register puede llegar con cadena del mod, el sandbox
---- deniega require("ffi") y la via cae a lua con motivo.
+--- Arranque: sonda ffi/simbolo antes de los mods (sandbox).
 function DrawBatch.install()
   local ok, via, reason = DrawBatch.available()
   return ok, via, reason
@@ -293,6 +292,7 @@ function DrawBatch._setDepsForTest(d)
   totals = { executes = 0, draws = 0, coalesced = 0,
     binds = 0, modelSends = 0, fallbacks = 0,
     lastError = nil, lastVia = nil, lastReason = nil }
+  _logPrev = nil
   DrawBatch.invalidateTextures()
   Uniforms._resetForTest()
 end

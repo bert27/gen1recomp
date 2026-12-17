@@ -10,8 +10,10 @@ accept `native` in mods (`docs/shaderfx.md:18-19`); this lives in the
 
 ## Why A1-bis (engine Lua + FFI) and not a Rust `luaopen_*`
 
-The binding is engine Lua that reuses the tested mod-side loader
-(`native/terrarium_mesher/lua/terrarium_mesher.lua` in `bert27/pokemon3d`).
+The binding is engine Lua, originally adapted from the mod-side
+prototype loader; that duplicate wrapper (and its harnesses) has
+been deleted, and `src/mods/NativeMesher.lua` is the only Lua
+mirror of the C API in `native/terrarium_mesher/include/`.
 No new compiled code, no Lua C API dependency in the crate, no new build
 step: the `tm_*` core is untouched. A Rust `luaopen_terrarium_mesher`
 remains possible later without changing the facade. The engine already

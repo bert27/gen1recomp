@@ -980,8 +980,20 @@ function love.load(args)
   -- from a mod would be denied ffi by the sandbox and the native
   -- compaction would silently fall back to Lua. See
   -- docs/draw-batch.md.
-  pcall(function() require("src.mods.DrawBatch").install() end)
-  pcall(function() require("src.mods.DrawBatchSubmit") end)
+  -- [auditoria-vrequire] Sin log, un DrawBatch roto en el
+  -- arranque solo se veia como via=lua sin motivo en el mod.
+  local okDB, errDB = pcall(function()
+    require("src.mods.DrawBatch").install() end)
+  if not okDB then
+    print("[lotes-dibujo] DrawBatch no cargo en arranque: "
+      .. tostring(errDB))
+  end
+  local okDS, errDS = pcall(function()
+    require("src.mods.DrawBatchSubmit") end)
+  if not okDS then
+    print("[lotes-dibujo] DrawBatchSubmit no cargo en "
+      .. "arranque: " .. tostring(errDS))
+  end
 
   -- NX fused mounts are unreliable for the blue|yellow cache overlay: wrap
   -- the love loaders once so every generated-asset read falls back to the

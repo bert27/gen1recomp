@@ -179,8 +179,11 @@ end
 function Compact.run(batch, visible, overrideTexId)
   local fn, reason = nativeFn()
   if fn and batch.packed then
-    local draws, statsOrErr = fn(batch, visible, overrideTexId,
-      scratch)
+    -- [auditoria-vrequire] El nativo que lanza no puede tumbar
+    -- el execute: misma caida a Lua que el que devuelve error.
+    local okFn, draws, statsOrErr = pcall(fn, batch, visible,
+      overrideTexId, scratch)
+    if not okFn then draws, statsOrErr = nil, draws end
     if draws then return draws, statsOrErr end
     local d, st = Compact.lua(batch, visible, overrideTexId)
     if d and st then

@@ -102,7 +102,10 @@ function Dynamic.submit(g, lote)
   local ultimoPorShader = {}
   for _, item in ipairs(items) do
     if item.shader ~= current then
-      g.setShader(item.shader)
+      if not pcall(g.setShader, item.shader) then
+        return false, "setShader-fallo-en-lote",
+          { drawn = drawn }
+      end
       current = item.shader
       if not lightSent[current] then
         local ok, err = pcall(current.send, current, "lightVP",
@@ -146,7 +149,11 @@ function Dynamic.submit(g, lote)
       local prevTex, touched = nil, false
       if item.texture ~= nil and item.mesh.getTexture then
         local ok, cur = pcall(item.mesh.getTexture, item.mesh)
-        if ok and cur ~= item.texture then
+        if not ok then
+          return false, "getTexture-fallo-en-lote",
+            { drawn = drawn }
+        end
+        if cur ~= item.texture then
           prevTex, touched = cur, true
           if not pcall(item.mesh.setTexture, item.mesh,
               item.texture) then

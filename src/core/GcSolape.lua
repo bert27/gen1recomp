@@ -53,6 +53,12 @@ local estado = {
   -- Paso adaptativo (dueño único, ver ejecutarPresupuesto):
   trozoKB = TROZO_KB, -- tamaño del próximo paso, según coste medido
   msPorKB = nil,       -- EMA del coste por KB del paso
+  -- Ventana de log (la reinicia lineaLog, NO reset: reset tambien
+  -- borra trozoKB/msPorKB/guardaMs, la adaptacion, y por eso el
+  -- llamante no lo llamaba tras emitir: gasto/peor/ciclos eran de
+  -- sesion en una linea de ventana y el peor nunca bajaba).
+  vFrames = 0, vMsTotal = 0, vMsPeor = 0, vPasoPeorMs = 0,
+  vCiclos = 0, vPasos = 0,
   guardaMs = 0,        -- guarda de admisión: peor paso reciente
                        -- acotado y con decaimiento (no el peor
                        -- de la sesión, que bloqueaba el solape
@@ -65,6 +71,8 @@ function GcSolape.reset()
   estado.pasoPeorMs, estado.ultimoMs, estado.ciclos = 0, 0, 0
   estado.trozoKB, estado.msPorKB = TROZO_KB, nil
   estado.guardaMs, estado.pasos = 0, 0
+  estado.vFrames, estado.vMsTotal, estado.vMsPeor = 0, 0, 0
+  estado.vPasoPeorMs, estado.vCiclos, estado.vPasos = 0, 0, 0
 end
 
 function GcSolape.ultimoMs() return estado.ultimoMs end
@@ -224,7 +232,11 @@ function GcSolape.ejecutarPresupuesto(budgetMs, gc, clock)
     local pasoMs = (clock() - pasoInicio) * 1000
     pasos = pasos + 1
     estado.pasos = estado.pasos + 1
+    estado.vPasos = estado.vPasos + 1
     if pasoMs > estado.pasoPeorMs then estado.pasoPeorMs = pasoMs end
+    if pasoMs > estado.vPasoPeorMs then
+      estado.vPasoPeorMs = pasoMs
+    end
     estado.guardaMs = math.max(estado.guardaMs * 0.99,
       math.min(pasoMs, GUARDA_MAX_MS))
     -- [gc-122755] Un paso atomico (>3 ms, peor 90,4 ms en la
@@ -250,7 +262,13 @@ function GcSolape.ejecutarPresupuesto(budgetMs, gc, clock)
         estado.trozoKB = math.max(1, math.floor(estado.trozoKB / 2))
       end
     end
-    if not ok then break end
+    if not ok then
+      -- [auditoria-vrequire] Error del colector contado y
+      -- nombrado en la linea, no tragado en silencio.
+      estado.errores = (estado.errores or 0) + 1
+      estado.ultimoError = tostring(fin)
+      break
+    end
     if fin then terminado = true break end
     if clock() >= limite - 0.00001 then break end -- épsilon float
   end
@@ -281,27 +299,45 @@ function GcSolape.ejecutar(opts)
   if budgetMs <= 0 then return 0, false end
   local gastadoMs, terminado =
     GcSolape.ejecutarPresupuesto(budgetMs, gc, clock)
-  if terminado then estado.ciclos = estado.ciclos + 1 end
+  if terminado then
+    estado.ciclos = estado.ciclos + 1
+    estado.vCiclos = estado.vCiclos + 1
+  end
   estado.frames = estado.frames + 1
+  estado.vFrames = estado.vFrames + 1
   estado.msTotal = estado.msTotal + gastadoMs
+  estado.vMsTotal = estado.vMsTotal + gastadoMs
   estado.ultimoMs = gastadoMs
   if gastadoMs > estado.msPeor then estado.msPeor = gastadoMs end
+  if gastadoMs > estado.vMsPeor then estado.vMsPeor = gastadoMs end
   return gastadoMs, terminado
 end
 
---- Línea de log en español (ritmo.log): gasto medio y peor paso.
---- [auditoria-logs] estado es acumulado de sesion y lineaLog NO
---- lo reinicia: gasto/peor/ciclos no son de ventana salvo que el
---- llamante llame reset() tras emitir (no verificado en staging).
+--- Línea de log en español (ritmo.log): gasto de LA VENTANA desde
+--- la linea anterior (contadores v*, reiniciados aqui, sin tocar
+--- la adaptacion trozoKB/msPorKB/guardaMs) y totales de sesion
+--- etiquetados. Antes gasto=msTotalSesion/fotogramasVentana
+--- crecia sin techo y peor/ciclos nunca bajaban.
 function GcSolape.lineaLog(fotogramas)
   local f = math.max(1, tonumber(fotogramas) or 1)
-  return string.format(
-    "[gc-solape] gasto=%.3f ms/f fotogramasConPresupuesto=%d"
-    .. " peorFotograma=%.2f ms peorPaso=%.2f ms ciclos=%d"
-    .. " trozoKB=%d guardaMs=%.2f pasos=%d",
-    estado.msTotal / f, estado.frames, estado.msPeor,
-    estado.pasoPeorMs, estado.ciclos,
-    estado.trozoKB, estado.guardaMs, estado.pasos)
+  local linea = string.format(
+    "[gc-solape] gastoVentana=%.3f ms/f"
+    .. " fotogramasConPresupuestoVentana=%d"
+    .. " peorFotogramaVentana=%.2f ms peorPasoVentana=%.2f ms"
+    .. " ciclosVentana=%d pasosVentana=%d"
+    .. " trozoKB=%d guardaMs=%.2f"
+    .. " gastoSesionMs=%.1f peorPasoSesion=%.2f ms ciclosSesion=%d"
+    .. " errores=%d%s",
+    estado.vMsTotal / f, estado.vFrames, estado.vMsPeor,
+    estado.vPasoPeorMs, estado.vCiclos, estado.vPasos,
+    estado.trozoKB, estado.guardaMs,
+    estado.msTotal, estado.pasoPeorMs, estado.ciclos,
+    estado.errores or 0,
+    estado.ultimoError
+      and (" ultimoError=" .. estado.ultimoError) or "")
+  estado.vFrames, estado.vMsTotal, estado.vMsPeor = 0, 0, 0
+  estado.vPasoPeorMs, estado.vCiclos, estado.vPasos = 0, 0, 0
+  return linea
 end
 
 return GcSolape
