@@ -583,11 +583,25 @@ function OverworldState:setMap(mapId, x, y, facing, opts)
   if self.player then
     self.player.cellX, self.player.cellY = x, y
     self.player.px, self.player.py = x * 16, y * 16
-    self.player.facing = facing or self.player.facing
+    -- facing arrives cardinal from warps/scripts (heading follows it);
+    -- a diagonal heading passed explicitly is honoured as heading.
+    if facing then self.player:setHeading(facing) end
     self.player.moving = false
     self.player.targetX, self.player.targetY = nil, nil
+    self.player.stepInfo, self.player.justLandedInfo = nil, nil
+    self.player.stepDiagonal = false
   else
     self.player = Player.new(Game.data, x, y, facing)
+  end
+  -- Boot restore of the saved heading (old saves have none: heading
+  -- stays the cardinal facing).  Only when it projects to the saved
+  -- facing, so a hand-edited save cannot face one way and head another.
+  if opts and opts.via == "boot" then
+    local ps = Game.save and Game.save.player
+    if ps and Collision.isHeading(ps.heading)
+       and Collision.cardinal(ps.heading) == self.player.facing then
+      self.player:setHeading(ps.heading)
+    end
   end
   self.player.slopeMap = self:onSlopeMap(mapId)
   -- boot only: the original persists the surf state.  wWalkBikeSurfState
@@ -1925,6 +1939,7 @@ function OverworldState:update(dt)
   if stepped and not scripted then
     self:onStepComplete()
   end
+  self:diagLogTick(stepped)
 
   self.camera:follow(self.player.px, self.player.py,
                      Game.renderer:worldViewSize())
@@ -1987,6 +2002,65 @@ function OverworldState:refreshStandingOnWarp()
   end
 end
 
+-- MOV. DIAGONALES contract: diagonal movement is opt-in by mod.  The
+-- mod registers "movement.diagonal" and returns its setting (SI by
+-- default in TERRARIUM); with no hook -- vanilla, other generations
+-- reusing this controller -- movement stays purely cardinal.  Camera
+-- rotation of the intention is the separate "movement.intent" hook
+-- (see Input:movementIntent).
+function OverworldState:diagonalEnabled()
+  if not Runtime.wantsHook("movement.diagonal") then return false end
+  return Runtime.call("movement.diagonal", function(v) return v end,
+    false, { player = self.player, map = self.map, input = Game.input }) == true
+end
+
+-- [diagonal-motor] window log: measures the visible result (drawn
+-- displacement deviation from the heading, cardinal steps intercalated
+-- under a diagonal intention), not internal identity.  The 3D model
+-- yaw deviation is the mod's half of this log; here yaw = heading.
+function OverworldState:diagLog()
+  if not self._diagLog then
+    self._diagLog = { frames = 0, intent = 0, diagSteps = 0, slide = 0,
+      cut = 0, blocked = 0, turned = 0, intercalado = 0, decomp = 0,
+      devMax = 0, speedSum = 0, speedN = 0, last = "-" }
+  end
+  return self._diagLog
+end
+
+function OverworldState:diagLogTick(stepped)
+  local p = self.player
+  if stepped and p and p.justLandedInfo then
+    local info = p.justLandedInfo
+    p.justLandedInfo = nil
+    if info.diagonal or info.slide
+       or Collision.isDiagonal(info.intentHeading) then
+      local log = self:diagLog()
+      if info.diagonal then log.diagSteps = log.diagSteps + 1 end
+      if info.cornerCut then log.cut = log.cut + 1 end
+      log.devMax = math.max(log.devMax, info.deviationDeg or 0)
+      if info.speedPxS then
+        log.speedSum = log.speedSum + info.speedPxS
+        log.speedN = log.speedN + 1
+      end
+      log.last = string.format("%s (%d,%d)->(%d,%d) frames=%d",
+        info.heading, info.fromX, info.fromY, info.toX, info.toY,
+        info.frames)
+    end
+  end
+  local log = self._diagLog
+  if not log or (log.intent == 0 and log.diagSteps == 0) then return end
+  log.frames = log.frames + 1
+  if log.frames < 300 then return end
+  Logger.info("[diagonal-motor] ventana=5s sondeosDiagonal=%d "
+    .. "pasosDiagonal=%d desliza=%d esquinaRecortada=%d bloqueado=%d "
+    .. "giros=%d cardinalIntercalado=%d descomposicionCardinal=%d "
+    .. "desviacionMaxGrados=%.1f velocidadMediaPxS=%.1f ultimo=%s",
+    log.intent, log.diagSteps, log.slide, log.cut, log.blocked,
+    log.turned, log.intercalado, log.decomp, log.devMax,
+    log.speedN > 0 and log.speedSum / log.speedN or 0, log.last)
+  self._diagLog = nil
+end
+
 function OverworldState:handleInput()
   local input = Game.input
   self.bumpCooldown = math.max(0, (self.bumpCooldown or 0) - 1)
@@ -2032,46 +2106,91 @@ function OverworldState:handleInput()
     return
   end
 
-  for _, dir in ipairs(INPUT_DIRS) do
-    if input:isDown(dir) then
-      local p = self.player
-      -- home/overworld.asm:236
-      if not p.moving and (p.facing == dir
-                           or (not p.turnArmed and p.turnTimer <= 0)) then
-        if p.facing ~= dir then
-          p.facing = dir
-          p.bumpFrames = nil
-        end
-        if self:checkEdgeExit(dir) then return end
-        if self:checkLedgeHop(dir) then return end
-        if self:checkBoulderPush(dir) then return end
+  -- One 8-direction intention (Input:movementIntent): stick sector or
+  -- combined d-pad, camera-rotated by the mod's movement.intent hook,
+  -- collapsed to cardinal when MOV. DIAGONALES is NO.  No first-pressed
+  -- cardinal wins any more, so a diagonal intention reaches tryMove as
+  -- a diagonal heading and commits ONE diagonal step.
+  local intent
+  if input.movementIntent then
+    intent = input:movementIntent(self:diagonalEnabled())
+  else
+    for _, dir in ipairs(INPUT_DIRS) do
+      if input:isDown(dir) then
+        intent = { heading = dir, dominant = dir, diagonal = false }
+        break
       end
-      local result = self.player:tryMove(dir, self.map, self.entities)
-      if result == "moved" then self:stopSurfingOntoLand() end
-      -- a collision while standing on a warp square fires the warp when the
-      -- extra check passes (CheckWarpsCollision: route-gate doorways, dock
-      -- entrances, ...), and only while BIT_STANDING_ON_WARP is set (issue
-      -- #230), which the map-edge path guards the same way.
-      -- home/overworld.asm:260
-      if result == "blocked" and self:canCollisionWarp()
-         and not self.player.surfing then
-        local w = Warp.onCollision(self.map, Game.data.field.warpCarpets,
-                                   self.player.cellX, self.player.cellY, dir)
-        if w then
-          self:takeWarp(w.def)
-          return result
-        end
-      end
-      -- CollisionCheckOnLand (home/overworld.asm): a sprite takes the same
-      -- .collision branch as an impassable tile (#960)
-      if result == "blocked" then
-        if (self.bumpCooldown or 0) <= 0 then
-          require("src.core.Sound").play(Game.data, "Collision")
-          self.bumpCooldown = 16
-        end
-      end
-      return result
     end
+  end
+  if intent then
+    local p = self.player
+    local heading, dominant = intent.heading, intent.dominant
+    local log = intent.diagonal and self:diagLog() or nil
+    if log then log.intent = log.intent + 1 end
+    -- Cardinal-only actions decompose at the border, in the original
+    -- order (edge -> ledge -> boulder), and only once the heading is
+    -- already held or no turn is owed, as the cardinal gate did.
+    if not p.moving and (p:currentHeading() == heading
+                         or (not p.turnArmed and p.turnTimer <= 0)) then
+      local horiz, vert = Collision.components(heading)
+      local comps = dominant == horiz and { horiz, vert } or { vert, horiz }
+      for _, comp in ipairs(comps) do
+        if comp and self:checkEdgeExit(comp) then
+          if log then log.decomp = log.decomp + 1 end
+          return
+        end
+      end
+      for _, comp in ipairs(comps) do
+        if comp and self:checkLedgeHop(comp) then
+          if log then log.decomp = log.decomp + 1 end
+          return
+        end
+      end
+      -- Boulder pushes stay cardinal-intent only: no diagonal shove.
+      if not intent.diagonal and self:checkBoulderPush(heading) then
+        return
+      end
+    end
+    local result, info = p:tryMove(heading, self.map, self.entities,
+                                   { dominant = dominant })
+    if log then
+      if result == "turned" then log.turned = log.turned + 1
+      elseif result == "blocked" then log.blocked = log.blocked + 1
+      elseif result == "moved" and type(info) == "table" then
+        if info.slide then log.slide = log.slide + 1
+        elseif not info.diagonal then
+          -- diagonal intention, cardinal step, no slide/decomposition:
+          -- the zigzag signature; must stay 0
+          log.intercalado = log.intercalado + 1
+        end
+      end
+    end
+    if result == "moved" then self:stopSurfingOntoLand() end
+    -- a collision while standing on a warp square fires the warp when the
+    -- extra check passes (CheckWarpsCollision: route-gate doorways, dock
+    -- entrances, ...), and only while BIT_STANDING_ON_WARP is set (issue
+    -- #230), which the map-edge path guards the same way.  Warp carpets
+    -- are cardinal: the projection (dominant) is what they read.
+    -- home/overworld.asm:260
+    if result == "blocked" and self:canCollisionWarp()
+       and not self.player.surfing then
+      local w = Warp.onCollision(self.map, Game.data.field.warpCarpets,
+                                 self.player.cellX, self.player.cellY,
+                                 dominant)
+      if w then
+        self:takeWarp(w.def)
+        return result
+      end
+    end
+    -- CollisionCheckOnLand (home/overworld.asm): a sprite takes the same
+    -- .collision branch as an impassable tile (#960)
+    if result == "blocked" then
+      if (self.bumpCooldown or 0) <= 0 then
+        require("src.core.Sound").play(Game.data, "Collision")
+        self.bumpCooldown = 16
+      end
+    end
+    return result
   end
 
   -- .noDirectionButtonsPressed (home/overworld.asm) is the only place that
@@ -2092,7 +2211,7 @@ function OverworldState:handleInput()
   if Game.save.onBike and not braking and not self.player.moving
      and self:onSlopeMap() then
     -- does -- home/overworld.asm:1817
-    self.player.facing = "down"
+    self.player:setHeading("down")
     if self:checkEdgeExit("down") then return end
     if self:checkLedgeHop("down") then return end
     if self:checkBoulderPush("down") then return end
@@ -2333,6 +2452,7 @@ function OverworldState:checkLedgeHop(dir)
           return false
         end
         require("src.core.Sound").play(Game.data, "Ledge")
+        p:setHeading(dir) -- the hop is cardinal; rotate to it
         p.ledgeHop = true -- BIT_LEDGE_OR_FISHING, no bike speedup mid-hop
         local hop = p:stepLength() * 2
         p.hopFrames, p.hopTotal = hop, hop -- jump arc (cosmetic)
@@ -2345,6 +2465,7 @@ function OverworldState:checkLedgeHop(dir)
       if not Collision.occupied(self.entities, lx, ly, p)
          and self.map:isWalkableCell(lx, ly) then
         require("src.core.Sound").play(Game.data, "Ledge")
+        p:setHeading(dir) -- the hop is cardinal; rotate to it
         p.ledgeHop = true -- BIT_LEDGE_OR_FISHING, no bike speedup mid-hop
         local hop = p:stepLength() * 2
         p.hopFrames, p.hopTotal = hop, hop -- jump arc (cosmetic)
@@ -2470,10 +2591,12 @@ function OverworldState:crossConnection(dir, conn)
   -- same translation for the follower and the cell it is chasing
   PikachuFollower.rebase(self, p.cellX - fromX, p.cellY - fromY)
   self.camera:follow(p.px, p.py)
-  p.facing = dir
+  p:setHeading(dir)
   p.targetX, p.targetY = x, y
   p.moving = true
   p.progress = 0
+  p.stepInfo, p.justLandedInfo = nil, nil
+  p.stepDiagonal = false
   -- fresh walk-cycle clock so the seam step always shows leg frames
   -- (mid-cycle stand phase would otherwise look like a slide)
   p.animClock = 0
@@ -2503,7 +2626,8 @@ end
 -- (SHIP_PORT's $32 dock exception), matching the asm.
 function OverworldState:facingIsShoreOrWater()
   if not self:tilesetHasWater() then return false end
-  local fx, fy = self.player:facingCell()
+  -- surf entry/dismount stays cardinal (projection cell)
+  local fx, fy = self.player:cardinalCell()
   if self.map:inBounds(fx, fy) then
     return self.map:isWaterCell(fx, fy)
   end
@@ -2518,7 +2642,7 @@ end
 -- connection (surf off Cinnabar's east coast water back onto the coast).
 function OverworldState:facingIsLandDismount()
   local p = self.player
-  local fx, fy = p:facingCell()
+  local fx, fy = p:cardinalCell()
   if self.map:inBounds(fx, fy) then
     return self.map:isWalkableCell(fx, fy)
        and Collision.canMove(self.map, self.entities, p, p.facing)
@@ -2866,7 +2990,10 @@ function OverworldState:interact()
   local fx, fy = p:facingCell()
 
   local npc = self:npcAtCell(fx, fy)
-  if not npc and self.map:isCounterCell(fx, fy) then
+  -- talk-through across a counter stays cardinal: with a diagonal
+  -- heading fx,fy is the diagonal cell and there is no counter line
+  if not npc and not Collision.isDiagonal(p:currentHeading())
+     and self.map:isCounterCell(fx, fy) then
     -- talk across counters (mart clerks, nurses); uses the tileset's
     -- counter tiles from tileset_headers.asm
     local fx2, fy2 = Collision.target(fx, fy, p.facing)
@@ -2945,7 +3072,7 @@ end
 -- original.  An entry carries `kind` (one of the five vanilla flavors),
 -- `text` (a data.text key) or `screen` (a state module to push).
 function OverworldState:tryBookshelf(fx, fy)
-  if self.player.facing ~= "up" then return false end
+  if self.player:currentHeading() ~= "up" then return false end
   if not self.map:inBounds(fx, fy) then return false end
   local shelves = FieldDefaults.field(Game.data, "bookshelves")
   local table_ = shelves and shelves[self.map.def.tileset]
@@ -3757,7 +3884,7 @@ end
 --   "ok"       -> facing a cuttable tree; caller may call tryCut(fx, fy)
 function OverworldState:useCutFieldMove()
   if not self:partyKnows("CUT") then return "no_badge" end
-  local fx, fy = self.player:facingCell()
+  local fx, fy = self.player:cardinalCell()
   if not self.map:inBounds(fx, fy) then return "nothing" end
   -- same tileset/tile gate as tryCut (UsedCut, engine/overworld/cut.asm):
   -- a tree BLOCK also contains fence/path cells, and facing those is
@@ -6119,15 +6246,17 @@ function OverworldState:updateScriptMoves()
       elseif mv.collide
              and not Collision.canMove(self.map, self.entities, e, mv.dir) then
         -- home/overworld.asm:1224
-        e.facing = mv.dir
+        if e.setHeading then e:setHeading(mv.dir) else e.facing = mv.dir end
         mv.remaining = 0
       else
-        e.facing = mv.dir
+        if e.setHeading then e:setHeading(mv.dir) else e.facing = mv.dir end
         local tx, ty = Collision.target(e.cellX, e.cellY, mv.dir)
         e.targetX, e.targetY = tx, ty
+        e.stepInfo, e.justLandedInfo = nil, nil
+        e.stepDiagonal = Collision.isDiagonal(mv.dir)
         -- a simulated d-pad press runs at the CURRENT walk/bike speed, not
         -- whatever the last real step left behind -- home/overworld.asm:276
-        if e.stepLength then e.stepFramesCur = e:stepLength() end
+        if e.stepLength then e.stepFramesCur = e:stepLength(mv.dir) end
         if e == self.player and self.spinnerSliding and self.spinnerLeft then
           if self.spinnerFirstTile then
             self.spinnerFirstTile = nil
@@ -7174,6 +7303,10 @@ function OverworldState:captureSave(save)
   save.player.x = self.player.cellX
   save.player.y = self.player.cellY
   save.player.facing = self.player.facing
+  -- heading rides along so a diagonal rotation survives save/load;
+  -- facing above stays cardinal, so old builds read this save fine
+  -- and old saves (no heading) load as heading = facing.
+  save.player.heading = self.player:currentHeading()
   -- wWalkBikeSurfState (ram/wram.asm) sits inside the wMainDataStart..
   -- wMainDataEnd range engine/menus/save.asm block-copies into sMainData,
   -- so the original saves and restores the surf state; setMap's boot path
