@@ -59,12 +59,13 @@ else
   check(type(shortErr) == "string" and not shortErr:find(";", 1, true),
     "loadError() is a short message with no path detail")
   check(type(NativeMesher.loadDetail()) == "string"
-    and NativeMesher.loadDetail():find("looked in", 1, true),
+    and NativeMesher.loadDetail():find("buscada en", 1, true),
     "loadDetail() keeps the full detail engine-side")
 end
 local api = NativeMesher.api
 for _, name in ipairs({
-  "available", "version", "loadError", "resolveChunk", "resolveFlat",
+  "available", "version", "identity", "loadError", "resolveChunk",
+  "resolveFlat",
   "meshTrees", "scanChunkBounds", "evalPoseBind", "skinPartVerts",
   "frustumCullAabbs", "packInstanceMatrices", "shuffleColumns",
 }) do
@@ -176,7 +177,7 @@ else
     "permissioned mod sees available() == false with no library")
   check(withName:find("v=nil", 1, true) ~= nil,
     "permissioned mod sees version() == nil with no library")
-  check(withName:find("e=libterrarium_mesher 0.3.0 not found", 1, true) ~= nil,
+  check(withName:find("e=libterrarium_mesher 0.3.0 no encontrada", 1, true) ~= nil,
     "permissioned mod gets the short loadError, no paths")
   check(withName:find("call=true q=nil", 1, true) ~= nil,
     "permissioned mod call fails soft (nil, err), not a permission error")

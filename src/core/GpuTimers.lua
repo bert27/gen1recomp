@@ -21,6 +21,7 @@
 local GpuTimers = {}
 local GL_TIMESTAMP, GL_QUERY_RESULT = 0x8E28, 0x8866
 local GL_QUERY_RESULT_AVAILABLE, GL_GPU_DISJOINT = 0x8867, 0x8FBB
+local GL_QUERY_COUNTER_BITS = 0x8864
 local POOL_QUERIES = 192 -- 96 pares en vuelo
 local MAX_FASES, MAX_POLL, REINTENTOS_MAX = 16, 64, 12
 -- Muestreo 1/10 + descarte de cabeza atascada: a ~10
@@ -49,6 +50,7 @@ local function nuevoEstado()
     descartadas = 0, disjuntas = 0, leidas = 0,
     fotograma = 0, polls = 0, descartadasCabeza = 0,
     erroresLectura = 0, ultimoErrorLectura = nil,
+    bitsContador = nil, marcasCero = 0, marcasPositivas = 0,
     ultimoDisponible = -1, -- crudo de la última cabeza (-1: sin leer)
   }
 end
@@ -138,6 +140,8 @@ local function inicializar()
       getUi64 = simbolo("glGetQueryObjectui64v" .. sufijo,
         "void (*)(unsigned int, unsigned int, unsigned long long *)"),
       getIntegerv = simbolo("glGetIntegerv", "void (*)(unsigned int, int *)"),
+      getQueryiv = simbolo("glGetQueryiv" .. sufijo,
+        "void (*)(unsigned int, unsigned int, int *)"),
     }
   end
   local gl = juego("")
@@ -162,6 +166,28 @@ local function inicializar()
   end
   for i = POOL_QUERIES - 1, 0, -1 do
     estado.pool[#estado.pool + 1] = tonumber(gl.bufId[i])
+  end
+  -- Bits del contador TIMESTAMP: con 0 el driver devuelve
+  -- siempre cero (sesion 213859: 0.00ms con leidas>0). Sin
+  -- simbolo no se inventa: bitsContador queda nil y la
+  -- ventana sin-medir de lineaLog cubre el caso.
+  if gl.getQueryiv then
+    local okBits, bits = pcall(function()
+      gl.getQueryiv(GL_TIMESTAMP, GL_QUERY_COUNTER_BITS,
+        gl.bufInt)
+      return tonumber(gl.bufInt[0])
+    end)
+    if okBits and bits then
+      estado.bitsContador = bits
+      if bits == 0 then
+        estado.motivo = "driver sin bits de contador TIMESTAMP "
+          .. "(GL_QUERY_COUNTER_BITS=0: las marcas serian "
+          .. "siempre cero, no se mide)"
+        estado.latcheado = true
+        estado.intentos = REINTENTOS_MAX
+        return false
+      end
+    end
   end
   estado.gl, estado.ext = gl, ext
   estado.listo = true
@@ -328,6 +354,13 @@ function GpuTimers.poll()
       if f then
         f.suma, f.n = f.suma + ms, f.n + 1
         if ms > f.max then f.max = ms end
+        if fin == ini then
+          estado.marcasCero = estado.marcasCero + 1
+          f.ceros = (f.ceros or 0) + 1
+        else
+          estado.marcasPositivas =
+            estado.marcasPositivas + 1
+        end
         validada = true
       end
     end
@@ -365,6 +398,9 @@ function GpuTimers.stats()
     ultimoErrorLectura = estado.ultimoErrorLectura,
     ultimoDisponible = estado.ultimoDisponible,
     intentos = estado.intentos, latcheado = estado.latcheado,
+    bitsContador = estado.bitsContador,
+    marcasCero = estado.marcasCero,
+    marcasPositivas = estado.marcasPositivas,
     edadCabeza = estado.pendientes[estado.cabeza]
       and (estado.fotograma
         - (estado.pendientes[estado.cabeza].fotograma or 0))
@@ -385,16 +421,28 @@ function GpuTimers.lineaLog()
           or ("cada-" .. REINTENTO_CADA_FOTOGRAMAS .. "-fotogramas"))
     end
   end
-  local partes = { "[gpu] estado=" .. estado.motivo }
+  local prev0 = estado._logPrevio or {}
+  local ceroVentana = estado.marcasCero - (prev0.marcasCero or 0)
+  local positivasVentana = estado.marcasPositivas
+    - (prev0.marcasPositivas or 0)
+  local sinMedir = ceroVentana > 0 and positivasVentana == 0
+  local partes = { "[gpu] estado=" .. (sinMedir
+    and ("sin-medir marcas-a-cero bitsContador="
+      .. tostring(estado.bitsContador)
+      .. " (leer no es medir: el driver devuelve cero)")
+    or estado.motivo) }
   for _, nombre in ipairs(estado.orden) do
     local f = estado.fases[nombre]
-    if f.n > 0 then
+    if f.n > 0 and (f.ceros or 0) < f.n then
       partes[#partes + 1] = ("%s=%.2fms(n=%d max=%.2f)"):format(
         nombre, f.suma / f.n, f.n, f.max)
+    elseif f.n > 0 then
+      partes[#partes + 1] = nombre
+        .. "=sin-dato(marcas-a-cero n=" .. f.n .. ")"
     else
       partes[#partes + 1] = nombre .. "=sin-dato"
     end
-    f.suma, f.n, f.max = 0, 0, 0
+    f.suma, f.n, f.max, f.ceros = 0, 0, 0, 0
   end
   local cabeza = estado.pendientes[estado.cabeza]
   -- [auditoria-logs] leidas/polls/descartadas/errores eran
@@ -409,7 +457,8 @@ function GpuTimers.lineaLog()
     .. "disjuntasVentana=%d "
     .. "edadCabeza=%d ultimoDisponible=%d "
     .. "erroresLecturaVentana=%d erroresLecturaTotal=%d "
-    .. "intentos=%d muestreo=1/%d "
+    .. "intentos=%d bitsContador=%s marcasCeroVentana=%d "
+    .. "marcasPositivasVentana=%d muestreo=1/%d "
     .. "(span GPU entre marcas, lectura diferida)")
     :format(delta("leidas"), estado.leidas, delta("polls"),
       math.max(0, #estado.pendientes - estado.cabeza + 1),
@@ -418,11 +467,15 @@ function GpuTimers.lineaLog()
       cabeza and (estado.fotograma
         - (cabeza.fotograma or 0)) or 0,
       estado.ultimoDisponible, delta("erroresLectura"),
-      estado.erroresLectura, estado.intentos, MUESTREO_CADA)
+      estado.erroresLectura, estado.intentos,
+      tostring(estado.bitsContador), ceroVentana,
+      positivasVentana, MUESTREO_CADA)
   estado._logPrevio = { leidas = estado.leidas,
     polls = estado.polls, descartadas = estado.descartadas,
     descartadasCabeza = estado.descartadasCabeza,
     disjuntas = estado.disjuntas,
+    marcasCero = estado.marcasCero,
+    marcasPositivas = estado.marcasPositivas,
     erroresLectura = estado.erroresLectura }
   if estado.erroresLectura > 0 then
     partes[#partes + 1] =

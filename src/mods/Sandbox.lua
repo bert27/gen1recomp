@@ -176,7 +176,16 @@ local function baseGlobals()
     assert = assert, error = error, ipairs = ipairs, next = next,
     pairs = pairs, pcall = pcall, xpcall = xpcall, select = select,
     tonumber = tonumber, tostring = tostring, type = type, unpack = unpack,
-    rawequal = rawequal, rawget = rawget, rawset = rawset, rawlen = rawlen,
+    rawequal = rawequal, rawget = rawget, rawset = rawset,
+    -- rawlen es Lua 5.2+: en LuaJIT es nil y la clave ni existia en
+    -- el entorno del mod (un mod que lo llamara moria en silencio
+    -- dentro de su pcall). Se da la semantica 5.1 equivalente.
+    rawlen = rawlen or function(v)
+      if type(v) ~= "table" and type(v) ~= "string" then
+        error("bad argument #1 to 'rawlen' (table or string expected)", 2)
+      end
+      return #v
+    end,
     setmetatable = setmetatable, getmetatable = getmetatable, print = print,
     collectgarbage = collectgarbage, _VERSION = _VERSION,
     coroutine = copy(coroutine), math = copy(math), string = copy(string),
