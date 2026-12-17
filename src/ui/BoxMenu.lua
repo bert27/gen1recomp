@@ -7,6 +7,7 @@ local Font = require("src.render.Font")
 local ListMenu = require("src.ui.ListMenu")
 local Menu = require("src.ui.Menu")
 local Party = require("src.pokemon.Party")
+local Pokemon = require("src.pokemon.Pokemon")
 local Stats = require("src.pokemon.Stats")
 local TextBox = require("src.render.TextBox")
 local Strings = require("src.core.Strings")
@@ -161,6 +162,14 @@ local function deposit(game)
           list.footer = Strings("BOX %d is full!", game.save.currentBox)
           return
         end
+        -- Depositar en el PC cura como en las generaciones clasicas:
+        -- HP y PP al maximo y estado limpio (Pokemon.heal, el mismo del
+        -- Centro Pokemon). Se cura antes de entrar en la caja para que
+        -- el guardado ya lleve el mon curado.
+        Stats.ensure(game.data.pokemon[mon.species], mon)
+        Pokemon.heal(mon)
+        print("[pc-caja] curado-al-depositar especie=" .. tostring(mon.species)
+          .. " hp=" .. tostring(mon.hp) .. "/" .. tostring(mon.stats.hp))
         table.remove(game.save.party, item.value)
         table.insert(active, mon)
         -- PIKAHAPPY_DEPOSITED (engine/pokemon/bills_pc.asm:247)

@@ -39,6 +39,11 @@ return function(game)
     Pokemon.new(game.data, "SPEAROW", 8),
     Pokemon.new(game.data, "RATTATA", 6),
   }
+  -- lead herido, envenenado y sin PP: al depositarlo debe curarse
+  local lead = game.save.party[1]
+  lead.hp = 1
+  lead.status = "PSN"
+  for _, mv in ipairs(lead.moves) do mv.pp = 0 end
   game.save.flags = game.save.flags or {}
   game.save.flags.EVENT_MET_BILL = true
 
@@ -110,6 +115,16 @@ return function(game)
   end, 120), "after deposit, back on Bill's PC menu")
   check(#game.save.party == 2, "party lost the deposited mon")
   check(#game.save.boxes[1] == 2, "box gained the deposited mon")
+  local stored = game.save.boxes[1][2]
+  check(stored == lead and stored.hp == stored.stats.hp,
+        "deposit heals HP to full")
+  check(stored.status == nil, "deposit clears status")
+  local ppFull = true
+  for _, mv in ipairs(stored.moves) do
+    local mdef = game.data.moves[mv.id]
+    if mdef and mv.pp ~= Pokemon.maxPP(mdef.pp, mv.ppUps) then ppFull = false end
+  end
+  check(ppFull, "deposit restores PP to full")
   U.shot(game, DIR .. "/bills_pc_5_menu_after_deposit.png")
 
   -- still inside the PC (not back on the overworld)
