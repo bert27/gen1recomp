@@ -21,11 +21,25 @@
 -- ============================================================================
 
 local Shadows = require("src.mods.DrawBatchSubmitShadows")
+local Characters = require("src.mods.DrawBatchSubmitCharacters")
+local ShadowDynamic = require(
+  "src.mods.DrawBatchSubmitShadowDynamic")
 
 local Submit = {}
 local deps = nil -- costura de tests: { graphics=, env= }
 local totals = { submits = 0, draws = 0, rejected = 0,
-  lastReason = nil }
+  lastReason = nil, porPase = {} }
+
+local function anotarPase(pase, draws)
+  local st = totals.porPase[pase]
+  if not st then
+    st = { submits = 0, draws = 0, rejected = 0 }
+    totals.porPase[pase] = st
+  end
+  st.submits = st.submits + 1
+  st.draws = st.draws + (draws or 0)
+  return st
+end
 
 local function graphics()
   if deps and deps.graphics then return deps.graphics end
@@ -60,7 +74,7 @@ local function isMesh(v)
 end
 
 -- Terreno/arboles: validar todo, luego dibujar en orden.
-local function submitSimple(g, lote)
+local function submitSimple(g, lote, pase)
   local items = lote.items
   if type(items) ~= "table" or #items < 1 then
     return reject("lote-vacio")
@@ -120,6 +134,7 @@ local function submitSimple(g, lote)
   end
   totals.submits = totals.submits + 1
   totals.draws = totals.draws + #items
+  anotarPase(pase or "terreno", #items)
   return true, { draws = #items, vertices = vertices }
 end
 
@@ -137,14 +152,48 @@ function Submit.submit(modId, pase, lote)
   if type(lote) ~= "table" or lote.version ~= 1 then
     return reject("version-no-soportada")
   end
-  if pase == "terreno" or pase == "arboles" then
-    return submitSimple(g, lote)
+  if pase == "terreno" or pase == "arboles"
+      or pase == "personajes-sprite" then
+    -- personajes-sprite: grupos fusionados de cartas ya
+    -- horneados en una malla, un rango por grupo/textura con
+    -- el estado del pase ya puesto por el mod; misma
+    -- semantica simple (restaurar textura/rango por item).
+    return submitSimple(g, lote, pase)
+  end
+  if pase == "personajes" then
+    local ok, res, parcial = Characters.submit(g, lote)
+    if not ok then
+      local st = anotarPase(pase, 0)
+      st.rejected = st.rejected + 1
+      totals.rejected = totals.rejected + 1
+      totals.lastReason = res
+      return false, res, parcial
+    end
+    totals.submits = totals.submits + 1
+    totals.draws = totals.draws + (res.draws or 0)
+    anotarPase(pase, res.draws)
+    return true, res
   end
   if pase == "sombras-estatica" then
     local ok, res = Shadows.submit(g, lote, deps)
     if not ok then return reject(res) end
     totals.submits = totals.submits + 1
     totals.draws = totals.draws + (res.draws or 0)
+    anotarPase(pase, res.draws)
+    return true, res
+  end
+  if pase == "sombras-dinamica-stadium" then
+    local ok, res, parcial = ShadowDynamic.submit(g, lote)
+    if not ok then
+      local st = anotarPase(pase, 0)
+      st.rejected = st.rejected + 1
+      totals.rejected = totals.rejected + 1
+      totals.lastReason = res
+      return false, res, parcial
+    end
+    totals.submits = totals.submits + 1
+    totals.draws = totals.draws + (res.draws or 0)
+    anotarPase(pase, res.draws)
     return true, res
   end
   return reject("pase-no-soportado")
@@ -153,14 +202,16 @@ end
 function Submit.stats()
   return { submits = totals.submits, draws = totals.draws,
     rejected = totals.rejected,
-    lastReason = totals.lastReason }
+    lastReason = totals.lastReason, porPase = totals.porPase }
 end
 
 function Submit._setDepsForTest(d)
   deps = d
   totals = { submits = 0, draws = 0, rejected = 0,
-    lastReason = nil }
+    lastReason = nil, porPase = {} }
   Shadows._setDepsForTest(d)
+  Characters._setDepsForTest(d)
+  ShadowDynamic._setDepsForTest(d)
 end
 
 return Submit

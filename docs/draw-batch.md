@@ -184,3 +184,58 @@ ejecuciones=… draws=… fusionados=… binds=… modelos=…
 fallbacks=…` para `ritmo.log` junto a `[gpu]`. La ganancia se
 mide en la sesión del Mac con esa línea y el span de dibujo de
 `[gpu]`, no se promete de antemano.
+
+## Personajes (segunda fase)
+
+Dos pases nuevos del mismo `submitDrawBatch`:
+
+- `personajes-sprite`: grupos de cartas sprite ya fusionados
+  en una malla, un item `rango` por grupo/textura con el
+  estado del pase ya puesto por el mod. Misma semántica
+  simple que terreno/árboles (restaura textura/rango por
+  item, `draws = #items`). Solo entra con coat/wet a cero en
+  todos los grupos; con nieve/lluvia el mod dibuja por grupo
+  en Lua como hoy y el log lo nombra (`motivoNativo=coat-wet-por-grupo`).
+- `personajes`: secuencia ordenada de items
+  `uniforme|textura|estado|dibujo` de un personaje Stadium,
+  ejecutada en bloque en ese orden exacto (la profundidad
+  depende de él: no se reordena ni se fusiona).
+  `lote = { version = 1, pase = "personajes", shader =,
+  instancias = nil|N, items = { ... } }`; `instancias`
+  aplica a todo `dibujo` sin el suyo (bandada instanciada).
+  Validación completa antes del primer item; uniforme que el
+  shader no tiene se omite y se cuenta en `omitidos`, como el
+  `sendUniform` del mod. Fallo a mitad: `false, motivo,
+  { drawn =, aplicados = }`; con `drawn = 0` el mod puede
+  repetir la secuencia por Lua (reenviar uniformes/estado es
+  idempotente), con `drawn > 0` no debe repetir el segmento.
+  La textura no se restaura: el mod anota en su caché las de
+  los items aplicados.
+
+Lo que no entra en el lote (barreras que el mod ejecuta en su
+sitio exacto entre segmentos): huesos/pose, combinador N64,
+especie/billboard y envoltura de textura, por sus cachés
+propias. La puerta sigue siendo la de la grabación del lote
+maestro/cola persistente: batalla, arena, ataques
+(battleFx), retrato y fuego de cola nunca graban ni
+reproducen, así que nunca llegan a este pase; los singles
+sin grabación siguen por el Lua exacto. Logs:
+`[lote-personajes] pase=… via=nativo|lua drawsNativo=…
+drawsLua=… segmentos=… barreras=… motivo=…` y
+`[lote-nativo] pase=personajes-sprite …`, más
+`drawsNativo/drawsLua/motivoNativo` en `[sprites-lote]`.
+
+## Casters Stadium sueltos (tercera fase)
+
+- `sombras-dinamica-stadium`: secuencia exacta de los casters
+  sueltos del pase dinámico de sombras del overworld (jugador,
+  seguidor, NPC y salvajes de especie única) como items de datos
+  (uniformes `modelMatrix`/huesos/`gait`/`skinEnabled` y dibujos
+  con textura), ejecutada en bloque por
+  `DrawBatchSubmitShadowDynamic.lua`. Validación completa antes
+  del primer draw; shader solo al cambiar, `lightVP` una vez por
+  shader, uniformes repetidos omitidos, textura restaurada tras
+  cada draw. Fallo a mitad devuelve `drawn>0` y el mod redibuja
+  exacto (el lienzo dinámico lequal+replace es idempotente).
+  Draws GPU los mismos que sueltos; baja el Lua→motor. Log del
+  mod: `[sombras-casters-lote] … drawsAntes=drawsDespues …`.
