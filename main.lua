@@ -972,7 +972,18 @@ function love.load(args)
   -- boot, so permissioned mods get it as mod.mesher.  No library / no FFI
   -- is fine -- mods keep their Lua mesher, the facade just answers
   -- available() == false.  See src/mods/NativeMesher.lua.
-  pcall(function() require("src.mods.NativeMesher").install() end)
+  -- Sin dylib, install() ya imprime su linea [mesher-nativo]
+  -- via=lua con motivo y re-sondeo; aqui solo se nombra el caso
+  -- peor, que ni el modulo cargue (antes se tragaba en silencio
+  -- y toda la sesion iba en Lua sin una linea en el arranque).
+  local okMesher, resultadoOErrorMesher = pcall(function()
+    return require("src.mods.NativeMesher").install() end)
+  if not okMesher then
+    print("[mesher-nativo] via=lua identidad=sin-cargar "
+      .. "motivo=modulo NativeMesher no cargo en arranque: "
+      .. tostring(resultadoOErrorMesher)
+      .. " latcheado-en-sesion sin re-sondeo (modulo roto)")
+  end
 
   -- Draw batches (mod.mesher:submitDrawBatch / drawBatch*): load
   -- after NativeMesher and before mods boot so the FFI capture in

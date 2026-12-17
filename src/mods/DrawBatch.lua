@@ -1,20 +1,18 @@
--- Lotes de dibujo del motor para mods con permiso "mesh": el mod
--- registra mallas/texturas/shader y draws; por fotograma UNA llamada
--- execute y el motor envia en bloque (love.graphics; LÖVE no expone
--- GL crudo). Compactacion en DrawBatchCompact (Rust/Lua, misma
--- semantica), registro en DrawBatchRegistry, contrato en
--- docs/draw-batch.md. Errores: validacion antes del primer draw
--- (nil,err = nada dibujado); fallo a mitad drawn>0,err,stats y NO
--- redibujar. POKEPORT_NO_DRAW_BATCH=1 apaga.
+-- Lotes de dibujo del motor para mods con permiso "mesh": por
+-- fotograma UNA llamada execute y el motor envia en bloque
+-- (love.graphics; LÖVE no expone GL crudo). Compactacion en
+-- DrawBatchCompact, registro en DrawBatchRegistry, ventana por
+-- via en DrawBatchWindowStats, contrato en docs/draw-batch.md.
+-- Errores: validacion antes del primer draw (nil,err = nada
+-- dibujado); fallo a mitad drawn>0,err,stats y NO redibujar.
 local Compact = require("src.mods.DrawBatchCompact")
 local Registry = require("src.mods.DrawBatchRegistry")
 local Uniforms = require("src.mods.DrawBatchUniforms")
+local WindowStats = require("src.mods.DrawBatchWindowStats")
 
 local DrawBatch = {}
-local deps = nil -- costura de tests: { graphics=, data=, env= }
-local totals = { executes = 0, draws = 0, coalesced = 0,
-  binds = 0, modelSends = 0, fallbacks = 0, lastError = nil,
-  lastVia = nil, lastReason = nil }
+local deps = nil -- costura de tests: { graphics=, data=, env=, clock= }
+local totals = WindowStats.nuevo()
 -- Ultima textura/rango por malla (debil); tocar fuera del lote exige
 -- drawBatchInvalidateTextures().
 local boundTex = setmetatable({}, { __mode = "k" })
@@ -25,28 +23,23 @@ local function graphics()
   if deps and deps.graphics then return deps.graphics end
   return love and love.graphics or nil
 end
-
 local function disabled()
   local env = deps and deps.env
   if env then return env.POKEPORT_NO_DRAW_BATCH == "1" end
   return os and os.getenv
-    and os.getenv("POKEPORT_NO_DRAW_BATCH") == "1"
-end
-
+    and os.getenv("POKEPORT_NO_DRAW_BATCH") == "1" end
 local function fail(err)
   totals.fallbacks = totals.fallbacks + 1
+  totals.errores = totals.errores + 1
   totals.lastError = err
   return nil, err
 end
-
 --- Sonda sin efectos: ok, via ("nativo"|"lua"), motivo.
 function DrawBatch.available()
   if disabled() then
-    return false, nil, "apagado por POKEPORT_NO_DRAW_BATCH=1"
-  end
+    return false, nil, "apagado por POKEPORT_NO_DRAW_BATCH=1" end
   if not graphics() then
-    return false, nil, "sin love.graphics (hilo sin GPU)"
-  end
+    return false, nil, "sin love.graphics (hilo sin GPU)" end
   local via, reason = Compact.path()
   return true, via, reason
 end
@@ -61,14 +54,16 @@ local function isObject(v, methods)
   return true
 end
 
+-- isReleased que lanza NO es "no liberado": es objeto roto y se
+-- nombra con causa en la prevalidacion (nada dibujado aun).
 local function released(v)
   if v and type(v.isReleased) == "function" then
     local ok, rel = pcall(v.isReleased, v)
-    return ok and rel == true
+    if not ok then return true, WindowStats.anotaPcall(totals, rel) end
+    return rel == true, nil
   end
-  return false
+  return false, nil
 end
-
 
 --- Registra un lote (ver DrawBatchRegistry). id | nil, err.
 function DrawBatch.register(modId, spec)
@@ -139,18 +134,29 @@ function DrawBatch.execute(modId, batchId, opts)
       overrideTexId = #b.textures
     end
   end
+  local t0 = WindowStats.relojMs(deps)
   local nDraws, stats = Compact.run(b, visible, overrideTexId)
   if not nDraws then return fail(tostring(stats)) end
   local s = Compact.scratch
   -- Prevalidacion completa: nada dibujado si algo esta liberado.
-  if released(b.shader) then return fail("shader liberado") end
+  local relShader, errShader = released(b.shader)
+  if relShader then
+    return fail("shader liberado"
+      .. (errShader and (": isReleased fallo: " .. errShader) or ""))
+  end
   for d = 1, nDraws do
     local i = s.entry[d]
-    if released(b.meshes[b.meshId[i]]) then
-      return fail("entrada " .. i .. ": malla liberada")
+    local relMesh, errMesh = released(b.meshes[b.meshId[i]])
+    if relMesh then
+      return fail("entrada " .. i .. ": malla liberada"
+        .. (errMesh and (": isReleased fallo: " .. errMesh) or ""))
     end
-    if s.texId[d] ~= 0 and released(b.textures[s.texId[d]]) then
-      return fail("entrada " .. i .. ": textura liberada")
+    if s.texId[d] ~= 0 then
+      local relTex, errTex = released(b.textures[s.texId[d]])
+      if relTex then
+        return fail("entrada " .. i .. ": textura liberada"
+          .. (errTex and (": isReleased fallo: " .. errTex) or ""))
+      end
     end
   end
   local prevShader = nil
@@ -158,12 +164,15 @@ function DrawBatch.execute(modId, batchId, opts)
     local cur = nil
     if g.getShader then
       local ok, got = pcall(g.getShader)
+      if not ok then WindowStats.anotaPcall(totals, got) end
       cur = ok and got or nil
     end
     prevShader = cur
-    if cur ~= b.shader
-        and not pcall(g.setShader, b.shader) then
-      return fail("setShader fallo en lote")
+    if cur ~= b.shader then
+      local okSet, errSet = pcall(g.setShader, b.shader)
+      if not okSet then
+        return fail("setShader fallo en lote: " .. WindowStats.anotaPcall(totals, errSet))
+      end
     end
   end
   local drawn, binds, modelSends = 0, 0, 0
@@ -178,8 +187,10 @@ function DrawBatch.execute(modId, batchId, opts)
     if s.texId[d] ~= 0 then
       local tex = b.textures[s.texId[d]]
       if boundTex[mesh] ~= tex then
-        if not pcall(mesh.setTexture, mesh, tex) then
-          midErr = "entrada " .. i .. ": setTexture fallo"
+        local okTex, errTex = pcall(mesh.setTexture, mesh, tex)
+        if not okTex then
+          midErr = "entrada " .. i .. ": setTexture fallo: "
+            .. WindowStats.anotaPcall(totals, errTex)
           break
         end
         boundTex[mesh] = tex
@@ -191,8 +202,7 @@ function DrawBatch.execute(modId, batchId, opts)
       local ok, err = pcall(b.shader.send, b.shader,
         modelName, "row", b.models[s.modelId[d]])
       if not ok then
-        midErr = "modelo entrada " .. i .. ": "
-          .. tostring(err)
+        midErr = "modelo entrada " .. i .. ": " .. WindowStats.anotaPcall(totals, err)
         break
       end
       modelSends = modelSends + 1
@@ -200,36 +210,52 @@ function DrawBatch.execute(modId, batchId, opts)
     end
     if boundFirst[mesh] ~= s.first[d]
         or boundCount[mesh] ~= s.count[d] then
-      local okRango -- sin pcall lanzaba a mitad sin restaurar
+      local okRango, errRango -- sin pcall lanzaba a mitad
       if s.count[d] > 0 then
-        okRango = pcall(mesh.setDrawRange, mesh,
+        okRango, errRango = pcall(mesh.setDrawRange, mesh,
           s.first[d], s.count[d])
       else
-        okRango = pcall(mesh.setDrawRange, mesh)
+        okRango, errRango = pcall(mesh.setDrawRange, mesh)
       end
       if not okRango then
-        midErr = "entrada " .. i .. ": setDrawRange fallo"
+        midErr = "entrada " .. i .. ": setDrawRange fallo: "
+          .. WindowStats.anotaPcall(totals, errRango)
         boundFirst[mesh], boundCount[mesh] = nil, nil
         break
       end
       boundFirst[mesh], boundCount[mesh] =
         s.first[d], s.count[d]
     end
-    local ok
+    local ok, errDraw
     if s.instances[d] > 0 then
-      ok = pcall(g.drawInstanced, mesh, s.instances[d])
+      ok, errDraw = pcall(g.drawInstanced, mesh, s.instances[d])
     else
-      ok = pcall(g.draw, mesh)
+      ok, errDraw = pcall(g.draw, mesh)
     end
     if not ok then
-      midErr = "entrada " .. i .. ": draw fallo"
+      midErr = "entrada " .. i .. ": draw fallo: "
+        .. WindowStats.anotaPcall(totals, errDraw)
       break
     end
     drawn = drawn + 1
   end
   if b.shader and g.setShader and prevShader ~= b.shader then
-    pcall(g.setShader, prevShader)
+    local okRes, errRes = pcall(g.setShader, prevShader)
+    if not okRes then WindowStats.anotaPcall(totals, errRes) end -- contado en ventana
   end
+  local msEjec = math.max(0, WindowStats.relojMs(deps) - t0)
+  stats.msEjecucion = msEjec
+  -- Via/ms con el mismo denominador que executes (prevalidacion
+  -- fallida no es ejecucion de ninguna via).
+  if stats.via == "nativo" then
+    totals.ejecNativo = totals.ejecNativo + 1
+    totals.msNativo = totals.msNativo + msEjec
+  else
+    totals.ejecLua = totals.ejecLua + 1
+    totals.msLua = totals.msLua + msEjec
+  end
+  if stats.falloNativo then totals.fallosNativos = totals.fallosNativos + 1 end
+  if stats.sinPacked then totals.sinPacked = totals.sinPacked + 1 end
   totals.executes = totals.executes + 1
   totals.draws = totals.draws + drawn
   totals.coalesced = totals.coalesced + stats.coalesced
@@ -242,42 +268,18 @@ function DrawBatch.execute(modId, batchId, opts)
   if midErr then
     totals.lastError = midErr
     if drawn == 0 then return fail(midErr) end
+    totals.errores = totals.errores + 1
     return drawn, midErr, stats
   end
   return drawn, stats
 end
-
 function DrawBatch.stats()
   local nBatches, nEntries = Registry.counts()
-  return { batches = nBatches, entries = nEntries,
-    executes = totals.executes, draws = totals.draws,
-    coalesced = totals.coalesced, binds = totals.binds,
-    modelSends = totals.modelSends, fallbacks = totals.fallbacks,
-    lastError = totals.lastError, lastVia = totals.lastVia,
-    lastReason = totals.lastReason }
+  return WindowStats.snapshot(totals, nBatches, nEntries)
 end
-
---- ritmo.log: ventana (deltas) + sesion; via= solo si ejecuto.
-local _logPrev = nil
 function DrawBatch.logLine()
-  local st = DrawBatch.stats()
-  local prev = _logPrev or { executes = 0, draws = 0, coalesced = 0,
-    binds = 0, modelSends = 0, fallbacks = 0 }
-  _logPrev = { executes = st.executes, draws = st.draws,
-    coalesced = st.coalesced, binds = st.binds,
-    modelSends = st.modelSends, fallbacks = st.fallbacks }
-  local ejecVentana = st.executes - prev.executes
-  return string.format("[lotes-dibujo] via=%s lotes=%d entradas=%d"
-    .. " ejecucionesVentana=%d drawsVentana=%d fusionadosVentana=%d"
-    .. " bindsVentana=%d modelosVentana=%d fallbacksVentana=%d"
-    .. " ejecucionesSesion=%d drawsSesion=%d%s%s",
-    ejecVentana > 0 and (st.lastVia or "sin-via")
-      or "sin-ejecutar-en-ventana", st.batches, st.entries,
-    ejecVentana, st.draws - prev.draws, st.coalesced - prev.coalesced,
-    st.binds - prev.binds, st.modelSends - prev.modelSends,
-    st.fallbacks - prev.fallbacks, st.executes, st.draws,
-    st.lastReason and (" motivo=" .. st.lastReason) or "",
-    st.lastError and (" ultimoError=" .. st.lastError) or "")
+  local nBatches, nEntries = Registry.counts()
+  return WindowStats.logLine(totals, nBatches, nEntries)
 end
 
 --- Arranque: sonda ffi/simbolo antes de los mods (sandbox).
@@ -289,10 +291,8 @@ end
 function DrawBatch._setDepsForTest(d)
   deps = d
   Registry._setDepsForTest(d)
-  totals = { executes = 0, draws = 0, coalesced = 0,
-    binds = 0, modelSends = 0, fallbacks = 0,
-    lastError = nil, lastVia = nil, lastReason = nil }
-  _logPrev = nil
+  totals = WindowStats.nuevo()
+  WindowStats.resetLog()
   DrawBatch.invalidateTextures()
   Uniforms._resetForTest()
 end

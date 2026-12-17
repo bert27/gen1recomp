@@ -31,12 +31,18 @@ local MAX_FASES, MAX_POLL, REINTENTOS_MAX = 16, 64, 12
 -- no se agota; una cabeza >30 fotogramas sin disponible
 -- se descarta contándola (descartadasCabeza).
 local MUESTREO_CADA = 10
+-- Reintentos espaciados por fotograma: antes beginPhase llamaba
+-- a inicializar() en cada fase ANTES del filtro 1/10 y los 12
+-- intentos se quemaban en pocos fotogramas si el contexto GL
+-- aun no existia; latcheado toda la sesion con motivo rancio.
+local REINTENTO_CADA_FOTOGRAMAS = 30
 local CABEZA_MAX_FOTOGRAMAS = 30
 local deps, estado = nil, nil -- deps: costura de tests
 local function nuevoEstado()
   return {
     listo = false, motivo = "sin inicializar", ext = false,
     gl = nil, ffi = nil, intentos = 0, pollDesdeIntento = 0,
+    ultimoIntentoFotograma = nil, latcheado = false,
     pool = {}, pendientes = {}, cabeza = 1,
     abiertas = {}, -- nombre -> id de marca inicial
     fases = {}, orden = {}, -- nombre -> ventana {suma,n,max}
@@ -49,6 +55,9 @@ end
 estado = nuevoEstado()
 function GpuTimers.reset()
   local gl, ffi, pool = estado.gl, estado.ffi, estado.pool
+  local intentos, latcheado, motivoPrevio =
+    estado.intentos, estado.latcheado, estado.motivo
+  local ultimoIntento = estado.ultimoIntentoFotograma
   -- Las queries pendientes/abiertas vuelven al pool: sin esto
   -- cada reset encogía el pool hasta agotar las marcas.
   for i = estado.cabeza, #estado.pendientes do
@@ -58,7 +67,10 @@ function GpuTimers.reset()
   for _, id in pairs(estado.abiertas) do pool[#pool + 1] = id end
   estado = nuevoEstado()
   estado.gl, estado.ffi, estado.pool = gl, ffi, pool
-  if gl then estado.listo, estado.motivo = true, "disponible" end
+  estado.intentos, estado.latcheado = intentos, latcheado
+  estado.ultimoIntentoFotograma = ultimoIntento
+  if gl then estado.listo, estado.motivo = true, "disponible"
+  elseif intentos > 0 then estado.motivo = motivoPrevio end
 end
 local function apagado()
   if deps and deps.apagado ~= nil then return deps.apagado end
@@ -78,12 +90,23 @@ local function inicializar()
     estado.listo, estado.motivo = true, "disponible (inyectado)"
     return true
   end
-  if estado.intentos >= REINTENTOS_MAX then return false end
+  if estado.intentos >= REINTENTOS_MAX then
+    estado.latcheado = true
+    return false
+  end
+  -- Puerta de espaciado: available()/lineaLog()/beginPhase no
+  -- queman intentos; solo se consume uno cada 30 fotogramas.
+  if estado.ultimoIntentoFotograma ~= nil
+      and (estado.fotograma - estado.ultimoIntentoFotograma)
+        < REINTENTO_CADA_FOTOGRAMAS then
+    return false
+  end
+  estado.ultimoIntentoFotograma = estado.fotograma
   estado.intentos = estado.intentos + 1
   local okFfi, ffi = pcall(require, "ffi")
   if not okFfi then
     estado.motivo = "sin FFI en este runtime"
-    estado.intentos = REINTENTOS_MAX
+    estado.intentos, estado.latcheado = REINTENTOS_MAX, true
     return false
   end
   estado.ffi = ffi
@@ -174,10 +197,10 @@ end
 --- (un error en el código envuelto no deja la fase colgada).
 function GpuTimers.beginPhase(nombre)
   if not nombreValido(nombre) then return end
-  if not estado.listo and not inicializar() then return end
-  -- Solo el fotograma muestreado abre fases; en los demás
-  -- endPhase no encuentra marca abierta y no hace nada.
+  -- Muestreo ANTES de inicializar: en fotogramas no muestreados
+  -- no se consume ningun intento de arranque.
   if estado.fotograma % MUESTREO_CADA ~= 0 then return end
+  if not estado.listo and not inicializar() then return end
   if not faseDe(nombre) then
     estado.descartadas = estado.descartadas + 1
     return
@@ -253,6 +276,7 @@ function GpuTimers.poll()
   if estado.ext and gl.getIntegerv then
     local ok, disjunto = pcall(leerInt, gl.getIntegerv,
       GL_GPU_DISJOINT, nil, gl.bufInt)
+    if not ok then anotaErrorLectura(disjunto) end
     if ok and disjunto and disjunto ~= 0 then
       -- Muestra disjunta (reloj GPU reiniciado): todo lo
       -- pendiente es sospechoso, se descarta entero.
@@ -266,9 +290,9 @@ function GpuTimers.poll()
       return 0
     end
   end
-  local leidasAhora = 0
+  local leidasAhora, procesadasAhora = 0, 0
   while estado.cabeza <= #estado.pendientes
-      and leidasAhora < MAX_POLL do
+      and procesadasAhora < MAX_POLL do
     local p = estado.pendientes[estado.cabeza]
     local okDisp, disp = pcall(leerInt, gl.getIv, p.fin,
       GL_QUERY_RESULT_AVAILABLE, gl.bufInt)
@@ -293,17 +317,23 @@ function GpuTimers.poll()
     estado.pool[#estado.pool + 1] = p.ini
     estado.pool[#estado.pool + 1] = p.fin
     estado.cabeza = estado.cabeza + 1
-    leidasAhora = leidasAhora + 1
-    estado.leidas = estado.leidas + 1
+    procesadasAhora = procesadasAhora + 1
+    -- leidas SOLO validadas: ambas lecturas ok, fin>=ini y
+    -- muestra plausible que entra en la ventana de su fase.
+    -- Antes subia aunque fallaran los leerU64 (verde parcial).
+    local validada = false
     if okIni and okFin and ini and fin and fin >= ini then
       local ms = tonumber(fin - ini) / 1000000
       local f = ms <= 250 and faseDe(p.nombre) or nil
       if f then
         f.suma, f.n = f.suma + ms, f.n + 1
         if ms > f.max then f.max = ms end
-      else
-        estado.descartadas = estado.descartadas + 1
+        validada = true
       end
+    end
+    if validada then
+      leidasAhora = leidasAhora + 1
+      estado.leidas = estado.leidas + 1
     else
       estado.descartadas = estado.descartadas + 1
     end
@@ -334,6 +364,7 @@ function GpuTimers.stats()
     erroresLectura = estado.erroresLectura,
     ultimoErrorLectura = estado.ultimoErrorLectura,
     ultimoDisponible = estado.ultimoDisponible,
+    intentos = estado.intentos, latcheado = estado.latcheado,
     edadCabeza = estado.pendientes[estado.cabeza]
       and (estado.fotograma
         - (estado.pendientes[estado.cabeza].fotograma or 0))
@@ -345,8 +376,13 @@ function GpuTimers.lineaLog()
   if not estado.listo then
     inicializar()
     if not estado.listo then
-      return "[gpu] estado=no-disponible motivo=" .. estado.motivo
-        .. " (sin gpuMs: la espera de present sigue sin partir)"
+      return ("[gpu] estado=no-disponible motivo=%s intentos=%d/%d"
+        .. " latcheado=%s re-sondeo=%s (sin gpuMs: la espera de"
+        .. " present sigue sin partir)"):format(estado.motivo,
+        estado.intentos, REINTENTOS_MAX,
+        estado.latcheado and "si" or "no",
+        estado.latcheado and "nunca-en-sesion"
+          or ("cada-" .. REINTENTO_CADA_FOTOGRAMAS .. "-fotogramas"))
     end
   end
   local partes = { "[gpu] estado=" .. estado.motivo }
@@ -373,7 +409,8 @@ function GpuTimers.lineaLog()
     .. "disjuntasVentana=%d "
     .. "edadCabeza=%d ultimoDisponible=%d "
     .. "erroresLecturaVentana=%d erroresLecturaTotal=%d "
-    .. "muestreo=1/%d (span GPU entre marcas, lectura diferida)")
+    .. "intentos=%d muestreo=1/%d "
+    .. "(span GPU entre marcas, lectura diferida)")
     :format(delta("leidas"), estado.leidas, delta("polls"),
       math.max(0, #estado.pendientes - estado.cabeza + 1),
       delta("descartadas"), delta("descartadasCabeza"),
@@ -381,7 +418,7 @@ function GpuTimers.lineaLog()
       cabeza and (estado.fotograma
         - (cabeza.fotograma or 0)) or 0,
       estado.ultimoDisponible, delta("erroresLectura"),
-      estado.erroresLectura, MUESTREO_CADA)
+      estado.erroresLectura, estado.intentos, MUESTREO_CADA)
   estado._logPrevio = { leidas = estado.leidas,
     polls = estado.polls, descartadas = estado.descartadas,
     descartadasCabeza = estado.descartadasCabeza,

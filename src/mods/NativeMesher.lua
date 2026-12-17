@@ -46,7 +46,11 @@ NativeMesher.VERSION = "0.3.0"
 -- when the function itself lives in the engine.  A lazy require would
 -- make the whole facade report "no ffi" exactly when a mod calls it.
 local ffiOk, ffi = pcall(require, "ffi")
-if not ffiOk or type(ffi) ~= "table" then ffi = nil end
+local ffiErr = nil
+if not ffiOk or type(ffi) ~= "table" then
+  ffiErr = ffiOk and "ffi no es tabla" or tostring(ffi)
+  ffi = nil
+end
 
 -- Where the library may sit, most specific first.  Mirrors ShaderFX's
 -- sourceDirs/libCandidates shape; the extra ".. /MacOS" step covers the
@@ -124,25 +128,54 @@ end
 local lib
 local libError
 local libPath -- ruta que cargo (solo diagnostico del motor)
+local libErrorAt = nil -- os.clock del ultimo fallo de carga
+local cdefDone, cdefErr = false, nil
+local installLogueado = nil -- ultima linea de arranque impresa
+-- Sonda de lotes declarada aqui para que _resetForTest la limpie
+-- (antes quedaba rancia tras un reset).
+local drawBatchFn, drawBatchReason, drawBatchSondaAt = nil, nil, nil
+-- Sin dylib no se latchea en silencio: ensureLib re-sondea cada
+-- 10 s (puede recompilarse/aparecer tras el arranque) y el log
+-- lo declara. Sin os.clock, latcheado declarado.
+local RESONDEO_S = 10
+local function ahoraS()
+  return os and os.clock and os.clock() or nil
+end
+local function textoResondeo()
+  if ahoraS() then return "re-sondeo=" .. RESONDEO_S .. "s" end
+  return "latcheado-en-sesion sin re-sondeo (sin reloj)"
+end
 
 -- Clears the memoized load result.  Tests only: lets one process retry a
 -- load after pointing TERRARIUM_MESHER_LIB at a fresh build.
 function NativeMesher._resetForTest()
-  lib, libError, libPath = nil, nil, nil
+  lib, libError, libPath, libErrorAt = nil, nil, nil, nil
+  drawBatchFn, drawBatchReason, drawBatchSondaAt = nil, nil, nil
+  installLogueado = nil
 end
 
 local function ensureLib()
   if lib then return lib end
-  if libError then return nil, libError end
-  local okFfi = ffi ~= nil
-  if not okFfi then
-    libError = "this build has no ffi, so the native mesher cannot load"
+  if libError then
+    local t = ahoraS()
+    if not t or not libErrorAt or (t - libErrorAt) < RESONDEO_S then
+      return nil, libError
+    end
+    libError, libErrorAt = nil, nil -- toca re-sondear
+  end
+  if ffi == nil then
+    libError = "sin ffi en este runtime ("
+      .. tostring(ffiErr or "sin detalle")
+      .. "): el mesher nativo no puede cargar"
+    libErrorAt = ahoraS()
     return nil, libError
   end
   -- CDEF: literal copy of native/terrarium_mesher/include/terrarium_mesher.h
   -- in bert27/pokemon3d.  If the C API changes, both change together and
   -- TM_VERSION goes up.
-  pcall(ffi.cdef, [[
+  if not cdefDone then
+    cdefDone = true
+    local okCdef, errCdef = pcall(ffi.cdef, [[
 typedef struct TmParams {
   uint32_t width;
   uint32_t height;
@@ -352,6 +385,8 @@ int32_t tm_draw_batch_compact(const TmDrawEntry *entries,
                               uint32_t out_cap,
                               uint32_t *stats_out);
 ]])
+    if not okCdef then cdefErr = tostring(errCdef) end
+  end
   -- NOTE: no ffiOf() here -- it is declared below, and ensureLib runs
   -- before that declaration executes; the module-level ffi upvalue is
   -- already in scope.
@@ -365,23 +400,35 @@ int32_t tm_draw_batch_compact(const TmDrawEntry *entries,
         local vok, ver = pcall(function() return ffi.string(loaded.tm_version()) end)
         if vok and ver == NativeMesher.VERSION then
           lib = loaded
-          libError = nil
+          libError, libErrorAt = nil, nil
           libPath = path
           return lib
         end
-        tried[#tried + 1] = path .. " (version "
-          .. tostring(ver) .. ", expected " .. NativeMesher.VERSION .. ")"
+        if vok then
+          tried[#tried + 1] = path .. " (version " .. tostring(ver)
+            .. ", esperada " .. NativeMesher.VERSION .. ")"
+        else
+          tried[#tried + 1] = path
+            .. " (sin simbolo tm_version o error: "
+            .. tostring(ver) .. ")"
+        end
       else
-        tried[#tried + 1] = path .. " (" .. tostring(loaded) .. ")"
+        tried[#tried + 1] = path .. " (no carga: "
+          .. tostring(loaded) .. ")"
       end
     else
-      tried[#tried + 1] = path
+      tried[#tried + 1] = path .. " (no existe o no legible)"
     end
   end
-  libError = "libterrarium_mesher " .. NativeMesher.VERSION .. " not found"
-  if #tried > 0 then
-    libError = libError .. "; looked in " .. table.concat(tried, ", ")
+  libError = "libterrarium_mesher " .. NativeMesher.VERSION
+    .. " no encontrada"
+  if cdefErr then
+    libError = libError .. "; cdef fallo: " .. cdefErr
   end
+  if #tried > 0 then
+    libError = libError .. "; buscada en " .. table.concat(tried, ", ")
+  end
+  libErrorAt = ahoraS()
   return nil, libError
 end
 
@@ -389,16 +436,34 @@ end
 -- true = the library is loaded and version-checked; false = no library, no
 -- FFI, or a version mismatch: the game goes on, mods keep their Lua mesher.
 function NativeMesher.install()
-  local ok = ensureLib()
+  local ok, err = ensureLib()
   if ok then
     -- Identidad en el log de arranque: version sola (0.3.0) no
     -- distingue una dylib vieja con la misma version y otra
     -- semantica de compactacion; buildId+ruta si.
-    print("[mesher-nativo] identidad="
+    local linea = "[mesher-nativo] via=nativo identidad="
       .. tostring(NativeMesher.identity())
-      .. " ruta=" .. tostring(libPath))
+      .. " ruta=" .. tostring(libPath)
+    if linea ~= installLogueado then
+      installLogueado = linea
+      print(linea)
+    end
+    return true, nil
   end
-  return ok ~= nil
+  -- Sin dylib NO hay silencio: una linea en espanol con el
+  -- motivo corto, el detalle de candidatos y el re-sondeo.
+  -- Una vez por causa (install puede repetirse).
+  local motivo = NativeMesher.loadError() or tostring(err)
+  local detalle = tostring(NativeMesher.loadDetail() or err)
+    :gsub("%s+", " "):sub(1, 600)
+  local linea = "[mesher-nativo] via=lua identidad=sin-cargar"
+    .. " motivo=" .. motivo
+    .. " detalle=" .. detalle
+  if linea ~= installLogueado then
+    installLogueado = linea
+    print(linea)
+  end
+  return false, motivo
 end
 
 --- Identidad de la dylib cargada: version + build id aditivo
@@ -437,9 +502,10 @@ end
 function NativeMesher.loadError()
   local _, err = ensureLib()
   if not err then return nil end
-  -- Short message only: the full detail names filesystem paths the
-  -- sandbox hides from mods, so it stays engine-side (loadDetail).
-  return err:match("^[^;]+")
+  -- Mensaje corto para el mod (sin rutas del sandbox) + si se
+  -- re-sondea o esta latcheado: el motivo del lote/mod que lo
+  -- copie ya dice si la via puede volver sola.
+  return err:match("^[^;]+") .. " " .. textoResondeo()
 end
 
 -- Full load failure, candidate paths included.  Engine-side diagnostics
@@ -551,11 +617,21 @@ local _tplCache = setmetatable({}, { __mode = "k" })
 local _boundsOut = nil
 
 -- Convierte una plantilla Lua (verts/indices/weights) a cdata plano reutilizable.
+-- Devuelve nil + motivo nombrando el campo que falta: sin esto
+-- meshTrees saltaba placements en silencio (arboles ausentes
+-- con log en verde).
 local function packTemplateFlat(ffi, tpl, useShadow, shadowProxy)
-  local tplV = useShadow and (shadowProxy and tpl.shadowVerts or tpl.verts) or tpl.verts
-  local tplI = useShadow and (shadowProxy and tpl.shadowIndices or tpl.solidIndices) or tpl.indices
+  local nombreV = useShadow and (shadowProxy and "shadowVerts" or "verts") or "verts"
+  local nombreI = useShadow and (shadowProxy and "shadowIndices" or "solidIndices") or "indices"
+  local tplV = tpl[nombreV]
+  local tplI = tpl[nombreI]
   local tplW = useShadow and (shadowProxy and tpl.shadowWeights or tpl.weights) or tpl.weights
-  if type(tplV) ~= "table" or type(tplI) ~= "table" then return nil end
+  if type(tplV) ~= "table" then
+    return nil, "plantilla-sin-" .. nombreV
+  end
+  if type(tplI) ~= "table" then
+    return nil, "plantilla-sin-" .. nombreI
+  end
   local slot = useShadow and (shadowProxy and "sp" or "so") or "m"
   local bySlot = _tplCache[tpl]
   if not bySlot then
@@ -591,14 +667,18 @@ end
 
 -- Transforma y empaqueta un bucket de árboles/suelo en Rust.
 -- Con `asStrings == true` devuelve `(vStr, iStr, nV, nI)`; si no, `(vByteData, iByteData, wide, nV, nI)`.
+-- Valores extra al final (compatibles): descartados, resumen de
+-- motivos "motivo:N,...". Los saltados se cuentan y se loguean
+-- una vez por causa; antes era exito con arboles de menos.
+local _meshTreesLogVistos = {}
 local function meshTrees(placements, useShadow, shadowProxy, asStrings)
   local okLib, err = checkLib()
   if not okLib then return nil, err end
   if type(placements) ~= "table" then return nil, "placements debe ser tabla" end
   local nP = #placements
   if nP == 0 then
-    if asStrings then return "", "", 0, 0 end
-    return nil, nil, false, 0, 0
+    if asStrings then return "", "", 0, 0, 0, nil end
+    return nil, nil, false, 0, 0, 0, nil
   end
   local ffi = ffiOf()
 
@@ -606,11 +686,27 @@ local function meshTrees(placements, useShadow, shadowProxy, asStrings)
   local plBuf = ffi.new("TmTreePlacement[?]", nP)
   local usedP = 0
   local totalV, totalI, totalTplV, totalTplI = 0, 0, 0, 0
+  local descartados, motivosDescartados = 0, {}
+  local function descarta(motivo)
+    descartados = descartados + 1
+    motivosDescartados[motivo] = (motivosDescartados[motivo] or 0) + 1
+  end
 
   for idx = 1, nP do
     local p = placements[idx]
-    local flat = p and p.tpl and packTemplateFlat(ffi, p.tpl, useShadow, shadowProxy)
-    if flat and flat.nV > 0 and flat.nI > 0 then
+    local flat, motivoFlat = nil, nil
+    if not p or not p.tpl then
+      motivoFlat = "placement-sin-plantilla"
+    else
+      flat, motivoFlat = packTemplateFlat(ffi, p.tpl, useShadow, shadowProxy)
+      if flat and (flat.nV <= 0 or flat.nI <= 0) then
+        motivoFlat = "plantilla-vacia_nV=" .. flat.nV
+          .. "_nI=" .. flat.nI
+        flat = nil
+      end
+    end
+    if not flat then descarta(motivoFlat or "plantilla-invalida") end
+    if flat then
       local tIdx = uniqMap[flat]
       if not tIdx then
         tIdx = #uniqList
@@ -639,9 +735,32 @@ local function meshTrees(placements, useShadow, shadowProxy, asStrings)
     end
   end
 
+  local resumenDescartados = nil
+  if descartados > 0 then
+    local claves = {}
+    for motivo in pairs(motivosDescartados) do
+      claves[#claves + 1] = motivo
+    end
+    table.sort(claves)
+    local partes = {}
+    for _, motivo in ipairs(claves) do
+      partes[#partes + 1] = motivo .. ":" .. motivosDescartados[motivo]
+      if not _meshTreesLogVistos[motivo] then
+        _meshTreesLogVistos[motivo] = true
+        print("[mesher-nativo] meshTrees placements-descartados="
+          .. motivosDescartados[motivo] .. " de=" .. nP
+          .. " motivo=" .. motivo
+          .. " (una vez por causa; conteo en cada retorno)")
+      end
+    end
+    resumenDescartados = table.concat(partes, ",")
+  end
+
   if usedP == 0 or totalV <= 0 or totalI <= 0 then
-    if asStrings then return "", "", 0, 0 end
-    return nil, nil, false, 0, 0
+    if asStrings then
+      return "", "", 0, 0, descartados, resumenDescartados
+    end
+    return nil, nil, false, 0, 0, descartados, resumenDescartados
   end
 
   local nTpls = #uniqList
@@ -692,9 +811,9 @@ local function meshTrees(placements, useShadow, shadowProxy, asStrings)
   end
 
   if asStrings then
-    return ffi.string(vObj, outNV[0] * 24), ffi.string(iObj, outNI[0] * elemBytes), outNV[0], outNI[0]
+    return ffi.string(vObj, outNV[0] * 24), ffi.string(iObj, outNI[0] * elemBytes), outNV[0], outNI[0], descartados, resumenDescartados
   end
-  return vObj, iObj, wide, outNV[0], outNI[0]
+  return vObj, iObj, wide, outNV[0], outNI[0], descartados, resumenDescartados
 end
 
 -- Escanea [x0, z0, x1, z1] sobre bytes de un chunk (96 B/quad) directamente en C.
@@ -2093,11 +2212,16 @@ end
 -- dejaria sin mesher entero a quien actualice el fork antes de
 -- recompilar la dylib.
 -- ---------------------------------------------------------------------------
-local drawBatchFn, drawBatchReason = nil, nil
 function NativeMesher.drawBatchCompactProbe()
-  if drawBatchFn ~= nil then
-    return drawBatchFn or nil, drawBatchReason
+  if drawBatchFn then return drawBatchFn, nil end
+  if drawBatchFn == false then
+    local t = ahoraS()
+    if not t or not drawBatchSondaAt
+        or (t - drawBatchSondaAt) < RESONDEO_S then
+      return nil, drawBatchReason
+    end
   end
+  drawBatchSondaAt = ahoraS()
   local okLib, err = checkLib()
   if not okLib then
     drawBatchFn, drawBatchReason = false,
@@ -2109,7 +2233,8 @@ function NativeMesher.drawBatchCompactProbe()
   end)
   if not ok or fn == nil then
     drawBatchFn, drawBatchReason = false,
-      "dylib sin tm_draw_batch_compact (anterior a lotes)"
+      "dylib sin tm_draw_batch_compact (anterior a lotes"
+      .. (ok and "" or (": " .. tostring(fn))) .. ")"
     return nil, drawBatchReason
   end
   drawBatchFn = function(batch, visible, overrideTexId, scratch)

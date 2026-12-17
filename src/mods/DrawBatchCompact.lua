@@ -32,22 +32,51 @@ Compact.FLAG_BIND_TEXTURE = 2
 local deps = nil -- costura de tests: { native=fn|nil, ffi= }
 local nativeState = nil -- nil sin probar, false sin simbolo, fn listo
 local nativeReason = "sin probar"
+local ultimaSonda = nil -- os.clock de la ultima sonda fallida
+local fallosNativos = 0 -- nativo que fallo y cayo a Lua (sesion)
+-- Sin simbolo no se latchea en silencio: se re-sondea cada 10 s
+-- (la dylib puede llegar tarde, ver ensureLib) y el motivo lo
+-- declara. Sin os.clock no hay re-sondeo y tambien se declara.
+local RESONDEO_S = 10
+local function ahora()
+  if deps and deps.clock then return deps.clock() end
+  return os and os.clock and os.clock() or nil
+end
+local function declararResondeo(motivo)
+  motivo = tostring(motivo or "sin motivo")
+  if ahora() then
+    return motivo .. " re-sondeo=" .. RESONDEO_S .. "s"
+  end
+  return motivo .. " latcheado-en-sesion sin re-sondeo (sin reloj)"
+end
 
 local function nativeFn()
   if deps and deps.native ~= nil then
     return deps.native, deps.native and "nativo (inyectado)"
-      or "sin nativo (inyectado)"
+      or "sin nativo (inyectado) latcheado-en-sesion (test)"
   end
-  if nativeState ~= nil then return nativeState, nativeReason end
+  if nativeState then return nativeState, nativeReason end
+  if nativeState == false then
+    local t = ahora()
+    if not t or not ultimaSonda
+        or (t - ultimaSonda) < RESONDEO_S then
+      return nativeState, nativeReason
+    end
+  end
+  ultimaSonda = ahora()
   local ok, NativeMesher = pcall(require, "src.mods.NativeMesher")
   if not ok or type(NativeMesher) ~= "table"
-      or type(NativeMesher.drawBatchCompact) ~= "function" then
-    nativeState, nativeReason = false,
-      "fork sin NativeMesher.drawBatchCompact"
+      or type(NativeMesher.drawBatchCompactProbe) ~= "function" then
+    nativeState, nativeReason = false, declararResondeo(
+      "fork sin NativeMesher.drawBatchCompactProbe"
+      .. (ok and "" or (": " .. tostring(NativeMesher))))
     return nativeState, nativeReason
   end
-  local fn, reason = NativeMesher.drawBatchCompactProbe()
-  nativeState, nativeReason = fn or false, reason
+  local okProbe, fn, reason =
+    pcall(NativeMesher.drawBatchCompactProbe)
+  if not okProbe then fn, reason = nil, fn end
+  nativeState = fn or false
+  nativeReason = fn and reason or declararResondeo(reason)
   return nativeState, nativeReason
 end
 
@@ -178,6 +207,13 @@ end
 --- dibujado es identico, solo cambia quien compacta.
 function Compact.run(batch, visible, overrideTexId)
   local fn, reason = nativeFn()
+  -- packed=nil con su motivo de registro (DrawBatchRegistry):
+  -- sin esto el log decia via=lua motivo=- con la sonda en verde.
+  local motivoPacked = nil
+  if not batch.packed then
+    motivoPacked = "sin empaquetado para Rust (packed=nil): "
+      .. tostring(batch.packedReason or "motivo no registrado")
+  end
   if fn and batch.packed then
     -- [auditoria-vrequire] El nativo que lanza no puede tumbar
     -- el execute: misma caida a Lua que el que devuelve error.
@@ -185,21 +221,34 @@ function Compact.run(batch, visible, overrideTexId)
       overrideTexId, scratch)
     if not okFn then draws, statsOrErr = nil, draws end
     if draws then return draws, statsOrErr end
+    fallosNativos = fallosNativos + 1
     local d, st = Compact.lua(batch, visible, overrideTexId)
     if d and st then
+      st.falloNativo, st.fallosNativos = true, fallosNativos
       st.motivo = "nativo fallo (" .. tostring(statsOrErr)
-        .. "); compactado en lua"
+        .. "); compactado en lua fallosNativos=" .. fallosNativos
+        .. " reintento=cada-ejecucion"
     end
     return d, st
   end
   local d, st = Compact.lua(batch, visible, overrideTexId)
-  if d and st and reason then st.motivo = reason end
+  if d and st then
+    if motivoPacked then st.sinPacked = true end
+    if fn and motivoPacked then
+      st.motivo = motivoPacked
+    elseif motivoPacked and reason then
+      st.motivo = reason .. "; " .. motivoPacked
+    elseif reason then
+      st.motivo = reason
+    end
+  end
   return d, st
 end
 
 function Compact._setDepsForTest(d)
   deps = d
   nativeState, nativeReason = nil, "sin probar"
+  ultimaSonda, fallosNativos = nil, 0
 end
 
 return Compact

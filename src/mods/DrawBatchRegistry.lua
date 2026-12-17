@@ -20,7 +20,11 @@ local Compact = require("src.mods.DrawBatchCompact")
 -- cadena de llamada pasando por el mod, lo deniega el sandbox
 -- y el empaquetado nativo quedaria muerto en silencio.
 local ffiOk, ffi = pcall(require, "ffi")
-if not ffiOk or type(ffi) ~= "table" then ffi = nil end
+local ffiErr = nil
+if not ffiOk or type(ffi) ~= "table" then
+  ffiErr = ffiOk and "ffi no es tabla" or tostring(ffi)
+  ffi = nil
+end
 
 local Registry = {}
 local batches, nextId = {}, 0
@@ -123,19 +127,39 @@ local function buildEntries(entries)
 end
 
 -- Empaqueta las entradas para Rust (32 B/entrada). Sin FFI o sin
--- love.data queda packed=nil y la compactacion va en Lua.
+-- love.data queda packed=nil y la compactacion va en Lua, pero
+-- SIEMPRE con motivo: packed=nil mudo dejaba el log en via=lua
+-- motivo=- aunque la sonda nativa estuviera en verde.
+local function causa(err)
+  return tostring(err):gsub("%s+", "_"):sub(1, 80)
+end
 local function packEntries(b)
   local data = (deps and deps.data)
     or (love and love.data) or nil
-  if not ffi or not data or not data.newByteData then
-    return nil
+  if not ffi then
+    return nil, "sin-ffi (" .. causa(ffiErr or "sin detalle") .. ")"
+  end
+  if not data or not data.newByteData then
+    return nil, "sin-love.data.newByteData"
   end
   local ok, bd = pcall(data.newByteData, b.n * 32)
-  if not ok or not bd or not bd.getFFIPointer then return nil end
+  if not ok then
+    return nil, "newByteData-entradas-fallo: " .. causa(bd)
+  end
+  if not bd then return nil, "newByteData-entradas-devolvio-nil" end
+  if not bd.getFFIPointer then
+    return nil, "ByteData-sin-getFFIPointer"
+  end
   local okPtr, ptr = pcall(bd.getFFIPointer, bd)
-  if not okPtr or not ptr then return nil end
+  if not okPtr then
+    return nil, "getFFIPointer-fallo: " .. causa(ptr)
+  end
+  if not ptr then return nil, "getFFIPointer-devolvio-nil" end
   local okOut, out = pcall(data.newByteData, b.n * 32)
-  if not okOut or not out then return nil end
+  if not okOut then
+    return nil, "newByteData-salida-fallo: " .. causa(out)
+  end
+  if not out then return nil, "newByteData-salida-devolvio-nil" end
   local u32 = ffi.cast("uint32_t *", ptr)
   for i = 1, b.n do
     local o = (i - 1) * 8
@@ -171,7 +195,7 @@ function Registry.register(modId, spec)
   b.name, b.modId = name, modId
   b.shader = spec.shader
   b.orderIndependent = spec.orderIndependent == true
-  b.packed = packEntries(b)
+  b.packed, b.packedReason = packEntries(b)
   b.generation = 1
   nextId = nextId + 1
   batches[nextId] = b
@@ -188,7 +212,7 @@ function Registry.update(modId, batchId, entries)
   if not nb then return nil, (err) end
   nb.name, nb.modId, nb.shader = b.name, b.modId, b.shader
   nb.orderIndependent = b.orderIndependent
-  nb.packed = packEntries(nb)
+  nb.packed, nb.packedReason = packEntries(nb)
   nb.generation = b.generation + 1
   batches[batchId] = nb
   return true
