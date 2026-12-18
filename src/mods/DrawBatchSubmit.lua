@@ -198,7 +198,7 @@ function Submit.submit(modId, pase, lote)
   if pase == "personajes" then
     local ok, res, parcial = Characters.submit(g, lote)
     if not ok then
-      local st = anotarPase(pase, 0)
+      local st = anotarPase(pase, parcial and parcial.drawn or 0)
       st.rejected = st.rejected + 1
       totals.rejected = totals.rejected + 1
       totals.lastReason = res
@@ -226,7 +226,7 @@ function Submit.submit(modId, pase, lote)
   if pase == "sombras-dinamica-stadium" then
     local ok, res, parcial = ShadowDynamic.submit(g, lote)
     if not ok then
-      local st = anotarPase(pase, 0)
+      local st = anotarPase(pase, parcial and parcial.drawn or 0)
       st.rejected = st.rejected + 1
       totals.rejected = totals.rejected + 1
       totals.lastReason = res

@@ -152,6 +152,7 @@ end
 
 local function applyTexture(item)
   local tex = item.texture
+  if item.filtro and not tex.setFilter then return false end
   if item.filtro and tex.setFilter then
     local igual = false
     if tex.getFilter then
@@ -163,6 +164,9 @@ local function applyTexture(item)
         item.filtro, item.filtro, item.aniso) then
       return false
     end
+  end
+  if (item.wrapS or item.wrapT) and not tex.setWrap then
+    return false
   end
   if (item.wrapS or item.wrapT) and tex.setWrap then
     local igual = false
@@ -209,17 +213,18 @@ function Characters.submit(g, lote)
   local sh = lote.shader
   local drawn, omitidos, vertices = 0, 0, 0
   for i, item in ipairs(lote.items) do
-    local ok = true
+    local ok, errItem = true, nil
     if item.tipo == "uniforme" then
       if item._omitir then
         omitidos = omitidos + 1
       elseif item.fila ~= nil then
-        ok = pcall(sh.send, sh, item.nombre, "row", item.fila)
+        ok, errItem = pcall(sh.send, sh, item.nombre, "row", item.fila)
       else
-        ok = pcall(sh.send, sh, item.nombre, item.valor)
+        ok, errItem = pcall(sh.send, sh, item.nombre, item.valor)
       end
     elseif item.tipo == "textura" then
       ok = applyTexture(item)
+      if not ok then errItem = "textura-no-aplicada" end
     elseif item.tipo == "estado" then
       local okCall, resState = pcall(applyState, g, item)
       ok = okCall and resState == true
@@ -234,9 +239,9 @@ function Characters.submit(g, lote)
       end
       local n = item.instancias or lote.instancias
       if n then
-        ok = pcall(g.drawInstanced, mesh, n)
+        ok, errItem = pcall(g.drawInstanced, mesh, n)
       else
-        ok = pcall(g.draw, mesh)
+        ok, errItem = pcall(g.draw, mesh)
       end
       if conRango and not pcall(mesh.setDrawRange, mesh) then
         ok = false
@@ -247,7 +252,9 @@ function Characters.submit(g, lote)
       end
     end
     if not ok then
-      return false, "item-" .. i .. "-fallo-en-lote",
+      -- Motivo con el error real, no solo el generico.
+      return false, "item-" .. i .. "-fallo-en-lote: "
+        .. tostring(errItem or "sin-detalle"),
         { drawn = drawn, aplicados = i - 1, omitidos = omitidos }
     end
   end

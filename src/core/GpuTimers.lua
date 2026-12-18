@@ -434,8 +434,10 @@ function GpuTimers.lineaLog()
   for _, nombre in ipairs(estado.orden) do
     local f = estado.fases[nombre]
     if f.n > 0 and (f.ceros or 0) < f.n then
-      partes[#partes + 1] = ("%s=%.2fms(n=%d max=%.2f)"):format(
-        nombre, f.suma / f.n, f.n, f.max)
+      -- La media incluye las marcas a cero: se nombran para
+      -- que un ms bajo no se lea como GPU rapida sin mas.
+      partes[#partes + 1] = ("%s=%.2fms(n=%d max=%.2f ceros=%d)"):format(
+        nombre, f.suma / f.n, f.n, f.max, f.ceros or 0)
     elseif f.n > 0 then
       partes[#partes + 1] = nombre
         .. "=sin-dato(marcas-a-cero n=" .. f.n .. ")"
