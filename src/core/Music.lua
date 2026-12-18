@@ -185,7 +185,14 @@ end
 
 local function newSource(file)
   local ok, src = pcall(love.audio.newSource, file, "stream")
-  if ok and src then return src end
+  if ok and src then
+    -- Music is not world audio: keep it relative to the listener so a
+    -- mono file is not spatialised against the overworld listener
+    -- position. Stereo files keep their channels untouched.
+    pcall(src.setRelative, src, true)
+    pcall(src.setPosition, src, 0, 0, 0)
+    return src
+  end
   return nil, ok and "no source" or tostring(src)
 end
 
