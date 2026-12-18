@@ -8,6 +8,7 @@
 -- Instanciados: ModeloFila0..2 con buffer del motor
 -- (tm_pack_instance_matrices), atributos soltados al salir.
 local Shadows = {}
+local Validate = require("src.mods.DrawBatchValidate")
 local deps = nil -- costura de tests: { graphics=, pack= }
 local instanceBuffer = nil -- { mesh=, data=, ptr=, capacidad= }
 local FORMAT = {
@@ -37,6 +38,9 @@ local function isShader(v)
     and type(v.send) == "function"
 end
 
+local function entero(v)
+  return type(v) == "number" and v >= 1
+    and v == math.floor(v) and v < math.huge end
 local function variantFor(shaders, item)
   if item.tipo == "instanciado" then
     return item.opaque and shaders.opacoInstanciado
@@ -45,19 +49,26 @@ local function variantFor(shaders, item)
   return item.opaque and shaders.opaco or shaders.descarte
 end
 
+local packCache, packCacheMotivo = nil, nil
 local function packFn()
   if deps and deps.pack then return deps.pack end
+  -- require+api por item instanciado era trabajo repetido.
+  if packCache then return packCache end
+  if packCacheMotivo then return nil, packCacheMotivo end
   local ok, NativeMesher = pcall(require,
     "src.mods.NativeMesher")
   if not ok then
-    return nil, "sin-NativeMesher: " .. tostring(NativeMesher)
+    packCacheMotivo = "sin-NativeMesher: " .. tostring(NativeMesher)
+    return nil, packCacheMotivo
   end
   if NativeMesher and NativeMesher.api
       and type(NativeMesher.api.packInstanceMatrices)
         == "function" then
-    return NativeMesher.api.packInstanceMatrices
+    packCache = NativeMesher.api.packInstanceMatrices
+    return packCache
   end
-  return nil, "packInstanceMatrices-no-expuesto"
+  packCacheMotivo = "packInstanceMatrices-no-expuesto"
+  return nil, packCacheMotivo
 end
 
 -- Buffer de instancias reutilizable (48 B por instancia).
@@ -88,7 +99,7 @@ local function bufferFor(g, n)
   return instanceBuffer
 end
 
-local function drawInstanced(g, item)
+local function drawInstanced(g, item, yaEra)
   local n = math.floor(tonumber(item.n) or 0)
   local buffer = bufferFor(g, n)
   local pack, packMotivo = packFn()
@@ -96,7 +107,7 @@ local function drawInstanced(g, item)
     return false, "sin-empaquetado-instancias: "
       .. tostring(packMotivo or "sin-buffer-instancias")
   end
-  if not item.opaque and item.texture then
+  if not item.opaque and item.texture and not yaEra then
     if not pcall(item.mesh.setTexture, item.mesh,
         item.texture) then
       return false, "setTexture-fallo-en-lote"
@@ -150,11 +161,12 @@ function Shadows.submit(g, lote)
     return false, "lightVP-invalida"
   end
   local vertices = 0
+  Validate.clearSeen()
   for i, item in ipairs(items) do
     if type(item) ~= "table" or not isMesh(item.mesh) then
       return false, "item-" .. i .. "-sin-malla"
     end
-    if released(item.mesh) then
+    if Validate.releasedOnce(item.mesh, released) then
       return false, "malla-liberada-en-lote"
     end
     if item.tipo ~= nil and item.tipo ~= "instanciado"
@@ -165,16 +177,13 @@ function Shadows.submit(g, lote)
     if not item.opaque and item.texture ~= nil
         and ((type(item.texture) ~= "userdata"
           and type(item.texture) ~= "table")
-          or released(item.texture)) then
+          or Validate.releasedOnce(item.texture, released)) then
       return false, "textura-invalida-en-lote"
     end
     if not isShader(variantFor(shaders, item)) then
       return false, "variante-shader-ausente"
     end
     if item.first ~= nil or item.count ~= nil then
-      local function entero(v)
-        return type(v) == "number" and v >= 1
-          and v == math.floor(v) and v < math.huge end
       if not entero(item.first) or not entero(item.count) then
         return false, "rango-invalido-en-lote"
       end
@@ -198,6 +207,7 @@ function Shadows.submit(g, lote)
     end
     vertices = vertices + (tonumber(item.vertices) or 0)
   end
+  Validate.clearSeen()
   local current, cambios, drawn = nil, 0, 0
   local lightSent, lastModel = {}, nil
   for _, item in ipairs(items) do
@@ -221,32 +231,36 @@ function Shadows.submit(g, lote)
     if item.tipo == "instanciado" then
       -- prevTex puede ser nil: touched distingue restaurar a
       -- nil de no haber tocado la textura (cache del mod).
-      local prevTex, touched = nil, false
+      local prevTex, touched, yaEra = nil, false, false
       if not item.opaque and item.texture
           and item.mesh.getTexture then
         local ok, cur = pcall(item.mesh.getTexture,
           item.mesh)
         if ok and cur ~= item.texture then
           prevTex, touched = cur, true
+        elseif ok then
+          yaEra = true
         end
       end
-      local ok, err = drawInstanced(g, item)
+      local ok, err = drawInstanced(g, item, yaEra)
       if touched then
         pcall(item.mesh.setTexture, item.mesh, prevTex)
       end
       if not ok then return false, err, { drawn = drawn } end
     else
-      local prevTex, touched = nil, false
+      local prevTex, touched, yaEra = nil, false, false
       if not item.opaque and item.texture then
         if item.mesh.getTexture then
           local ok, cur = pcall(item.mesh.getTexture,
             item.mesh)
           if ok and cur ~= item.texture then
             prevTex, touched = cur, true
+          elseif ok then
+            yaEra = true -- ya enlazada: no re-enlazar
           end
         end
-        if not pcall(item.mesh.setTexture, item.mesh,
-            item.texture) then
+        if not yaEra and not pcall(item.mesh.setTexture,
+            item.mesh, item.texture) then
           return false, "setTexture-fallo-en-lote",
           { drawn = drawn }
         end
@@ -294,6 +308,8 @@ end
 function Shadows._setDepsForTest(d)
   deps = d
   instanceBuffer = nil
+  packCache, packCacheMotivo = nil, nil
+  Validate.clearSeen()
 end
 
 return Shadows

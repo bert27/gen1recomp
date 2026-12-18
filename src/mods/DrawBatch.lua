@@ -1,11 +1,10 @@
--- Lotes de dibujo del motor para mods con permiso "mesh": por
--- fotograma UNA llamada execute y el motor envia en bloque
--- (love.graphics; LÖVE no expone GL crudo). Compactacion en
--- DrawBatchCompact, registro en DrawBatchRegistry, ventana por
--- via en DrawBatchWindowStats, contrato en docs/draw-batch.md.
--- Errores: validacion antes del primer draw (nil,err = nada
--- dibujado); fallo a mitad drawn>0,err,stats y NO redibujar.
+-- Lotes de dibujo para mods "mesh": UNA llamada execute por
+-- fotograma y el motor envia en bloque (love.graphics).
+-- Compactacion/registro/ventana en DrawBatchCompact/Registry/
+-- WindowStats, contrato en docs/draw-batch.md. Validacion antes
+-- del primer draw; fallo a mitad drawn>0 y NO redibujar.
 local Compact = require("src.mods.DrawBatchCompact")
+local Validate = require("src.mods.DrawBatchValidate")
 local Registry = require("src.mods.DrawBatchRegistry")
 local Uniforms = require("src.mods.DrawBatchUniforms")
 local WindowStats = require("src.mods.DrawBatchWindowStats")
@@ -13,20 +12,17 @@ local WindowStats = require("src.mods.DrawBatchWindowStats")
 local DrawBatch = {}
 local deps = nil -- costura de tests: { graphics=, data=, env=, clock= }
 local totals = WindowStats.nuevo()
--- Ultima textura/rango por malla (debil); tocar fuera del lote exige
+-- Ultima textura/rango por malla (debil); fuera del lote exige
 -- drawBatchInvalidateTextures().
 local boundTex = setmetatable({}, { __mode = "k" })
-local boundFirst = setmetatable({}, { __mode = "k" })
-local boundCount = setmetatable({}, { __mode = "k" })
+local boundFirst, boundCount = setmetatable({}, { __mode = "k" }),
+  setmetatable({}, { __mode = "k" })
+local seenMesh, seenTex, executeSeq = {}, {}, 0
 local function graphics()
   if deps and deps.graphics then return deps.graphics end
   return love and love.graphics or nil
 end
-local function disabled()
-  local env = deps and deps.env
-  if env then return env.POKEPORT_NO_DRAW_BATCH == "1" end
-  return os and os.getenv
-    and os.getenv("POKEPORT_NO_DRAW_BATCH") == "1" end
+local function disabled() return Validate.disabled(deps) end
 local function fail(err)
   totals.fallbacks = totals.fallbacks + 1
   totals.errores = totals.errores + 1
@@ -42,17 +38,13 @@ function DrawBatch.available()
   local via, reason = Compact.path()
   return true, via, reason
 end
-
 local function isObject(v, methods)
-  if type(v) ~= "userdata" and type(v) ~= "table" then
-    return false
-  end
+  if type(v) ~= "userdata" and type(v) ~= "table" then return false end
   for _, m in ipairs(methods) do
     if type(v[m]) ~= "function" then return false end
   end
   return true
 end
-
 -- isReleased que lanza NO es "no liberado": es objeto roto y se
 -- nombra con causa en la prevalidacion (nada dibujado aun).
 local function released(v)
@@ -82,9 +74,8 @@ function DrawBatch.release(modId, batchId)
 end
 
 function DrawBatch.invalidateTextures()
-  boundTex = setmetatable({}, { __mode = "k" })
-  boundFirst = setmetatable({}, { __mode = "k" })
-  boundCount = setmetatable({}, { __mode = "k" })
+  boundTex, boundFirst, boundCount = setmetatable({}, { __mode = "k" }),
+    setmetatable({}, { __mode = "k" }), setmetatable({}, { __mode = "k" })
   return true
 end
 
@@ -143,14 +134,22 @@ function DrawBatch.execute(modId, batchId, opts)
     return fail("shader liberado"
       .. (errShader and (": isReleased fallo: " .. errShader) or ""))
   end
+  -- isReleased una vez por malla/textura distinta (sellos por
+  -- execute): la misma malla en N rangos pagaba N pcall/fotograma.
+  executeSeq = executeSeq + 1
   for d = 1, nDraws do
     local i = s.entry[d]
-    local relMesh, errMesh = released(b.meshes[b.meshId[i]])
-    if relMesh then
-      return fail("entrada " .. i .. ": malla liberada"
-        .. (errMesh and (": isReleased fallo: " .. errMesh) or ""))
+    local meshId = b.meshId[i]
+    if seenMesh[meshId] ~= executeSeq then
+      seenMesh[meshId] = executeSeq
+      local relMesh, errMesh = released(b.meshes[meshId])
+      if relMesh then
+        return fail("entrada " .. i .. ": malla liberada"
+          .. (errMesh and (": isReleased fallo: " .. errMesh) or ""))
+      end
     end
-    if s.texId[d] ~= 0 then
+    if s.texId[d] ~= 0 and seenTex[s.texId[d]] ~= executeSeq then
+      seenTex[s.texId[d]] = executeSeq
       local relTex, errTex = released(b.textures[s.texId[d]])
       if relTex then
         return fail("entrada " .. i .. ": textura liberada"
@@ -289,6 +288,7 @@ end
 
 function DrawBatch._setDepsForTest(d)
   deps = d
+  Validate._resetForTest()
   Registry._setDepsForTest(d)
   Compact._setDepsForTest(d and d.compact or nil)
   totals = WindowStats.nuevo() -- sonda compact tambien se resetea

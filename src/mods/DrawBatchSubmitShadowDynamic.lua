@@ -20,6 +20,7 @@
 -- ============================================================================
 
 local Dynamic = {}
+local Validate = require("src.mods.DrawBatchValidate")
 local deps = nil -- costura de tests: { graphics= }
 
 local function released(v)
@@ -58,11 +59,12 @@ function Dynamic.submit(g, lote)
     return false, "lightVP-invalida"
   end
   local draws = 0
+  Validate.clearSeen()
   for i, item in ipairs(items) do
     if type(item) ~= "table" or not isShader(item.shader) then
       return false, "item-" .. i .. "-sin-shader"
     end
-    if released(item.shader) then
+    if Validate.releasedOnce(item.shader, released) then
       return false, "shader-liberado-en-lote"
     end
     if item.tipo == "uniforme" then
@@ -81,13 +83,13 @@ function Dynamic.submit(g, lote)
       if not isMesh(item.mesh) then
         return false, "item-" .. i .. "-sin-malla"
       end
-      if released(item.mesh) then
+      if Validate.releasedOnce(item.mesh, released) then
         return false, "malla-liberada-en-lote"
       end
       if item.texture ~= nil
           and ((type(item.texture) ~= "userdata"
             and type(item.texture) ~= "table")
-            or released(item.texture)
+            or Validate.releasedOnce(item.texture, released)
             or type(item.mesh.getTexture) ~= "function") then
         return false, "textura-invalida-en-lote"
       end
@@ -96,15 +98,18 @@ function Dynamic.submit(g, lote)
       return false, "item-" .. i .. "-tipo-no-soportado"
     end
   end
+  Validate.clearSeen()
   if lote.draws ~= nil and lote.draws ~= draws then
     return false, "draws-no-cuadran-en-lote"
   end
   local current, envios, evitados, drawn = nil, 0, 0, 0
-  local lightSent = {}
-  -- Ultimo valor enviado por shader+uniform: skinEnabled=1 y
-  -- gaitParams se repiten entre partes y reenviarlos no
-  -- cambia nada en la GPU.
-  local ultimoPorShader = {}
+  -- Scratch reutilizado: lightSent y ultimo valor por
+  -- shader+uniform (skinEnabled/gait se repiten entre partes).
+  for k in pairs(scratchLight) do scratchLight[k] = nil end
+  for _, ultimos in pairs(scratchUltimo) do
+    for k in pairs(ultimos) do ultimos[k] = nil end
+  end
+  local lightSent, ultimoPorShader = scratchLight, scratchUltimo
   for _, item in ipairs(items) do
     if item.shader ~= current then
       if not pcall(g.setShader, item.shader) then

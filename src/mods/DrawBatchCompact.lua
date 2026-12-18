@@ -16,8 +16,10 @@
 -- NO es GL crudo (docs/draw-batch.md): dibuja love.graphics
 -- en el hilo principal; desaparece el Lua del mod por draw.
 local Compact = {}
+local Validate = require("src.mods.DrawBatchValidate")
 
-Compact.MAX_ENTRIES = 8192
+Compact.MAX_ENTRIES = Validate.MAX_ENTRIES
+Compact.validar = Validate.validar
 -- Banderas del draw compactado (mismas que el struct Rust).
 Compact.FLAG_SEND_MODEL = 1
 Compact.FLAG_BIND_TEXTURE = 2
@@ -102,6 +104,13 @@ end
 -- agrupacion conserva el orden de primera aparicion de cada
 -- grupo y el orden interno: determinista y comparable en tests.
 local orderScratch = {}
+-- Grupos scratch reutilizados: antes cada execute orderIndependent
+-- (sombras estaticas, cada fotograma) asignaba una cadena clave
+-- por entrada mas una tabla por grupo y otra por items: basura
+-- GC por fotograma en el hilo que dibuja. Clave numerica exacta
+-- cuando los ids caben (registro: ids <= entradas <= 8192, clave
+-- < 2^53); ids u32 de un lote crudo caen a la cadena de siempre.
+local groupOf, groupItems, groupLen = {}, {}, {}
 local function buildOrder(batch, visible, overrideTexId)
   local n = 0
   if not batch.orderIndependent then
@@ -113,25 +122,36 @@ local function buildOrder(batch, visible, overrideTexId)
     end
     return n
   end
-  local groups, groupOf = {}, {}
+  for k in pairs(groupOf) do groupOf[k] = nil end
+  local nGroups = 0
   for i = 1, batch.n do
     if visibleAt(visible, i) then
       local tex = overrideTexId or batch.texId[i]
-      local key = tex .. ":" .. batch.meshId[i]
-        .. ":" .. batch.modelId[i]
+      local meshId, modelId = batch.meshId[i], batch.modelId[i]
+      local key
+      if tex < 16384 and meshId < 16384 and modelId < 16384 then
+        key = (tex * 16384 + meshId) * 16384 + modelId
+      else
+        key = tex .. ":" .. meshId .. ":" .. modelId
+      end
       local g = groupOf[key]
       if not g then
-        g = { items = {} }
+        nGroups = nGroups + 1
+        g = nGroups
         groupOf[key] = g
-        groups[#groups + 1] = g
+        if not groupItems[g] then groupItems[g] = {} end
+        groupLen[g] = 0
       end
-      g.items[#g.items + 1] = i
+      local len = groupLen[g] + 1
+      groupLen[g] = len
+      groupItems[g][len] = i
     end
   end
-  for _, g in ipairs(groups) do
-    for _, i in ipairs(g.items) do
+  for g = 1, nGroups do
+    local items = groupItems[g]
+    for j = 1, groupLen[g] do
       n = n + 1
-      orderScratch[n] = i
+      orderScratch[n] = items[j]
     end
   end
   return n
@@ -142,41 +162,7 @@ end
 --- nil (todas), cadena de bytes o tabla 1/0 por entrada.
 --- overrideTexId: textura efectiva para todas o nil.
 --- Devuelve nDraws, stats | nil, err (sin haber dibujado nada).
-local function validar(batch, visible, overrideTexId)
-  if type(batch) ~= "table" or type(batch.n) ~= "number"
-      or batch.n < 1 or batch.n > Compact.MAX_ENTRIES
-      or batch.n ~= math.floor(batch.n) then
-    return "lote: n fuera de 1.." .. Compact.MAX_ENTRIES end
-  if visible ~= nil then
-    local len = type(visible) == "string" and #visible
-      or type(visible) == "table" and #visible or -1
-    if len ~= batch.n then
-      return "visibilidad: " .. len .. " para " .. batch.n end
-  end
-  if overrideTexId ~= nil and (type(overrideTexId) ~= "number"
-      or overrideTexId < 1
-      or overrideTexId ~= math.floor(overrideTexId)) then
-    return "overrideTexId invalido" end
-  local function u32(v, min)
-    return type(v) == "number" and v >= min
-      and v <= 4294967295 and v == math.floor(v) end
-  for i = 1, batch.n do
-    if not u32(batch.meshId[i], 1) or not u32(batch.texId[i], 0)
-        or not u32(batch.first[i], 1)
-        or not u32(batch.count[i], 0)
-        or not u32(batch.instances[i], 0)
-        or not u32(batch.modelId[i], 0)
-        or (batch.count[i] > 0 and batch.first[i]
-          + batch.count[i] - 1 > 4294967295) then
-      return "entrada " .. i .. ": rango invalido" end
-  end
-  return nil
-end
-Compact.validar = validar
-
-function Compact.lua(batch, visible, overrideTexId)
-  local errV = validar(batch, visible, overrideTexId)
-  if errV then return nil, errV end
+local function luaValidado(batch, visible, overrideTexId)
   local nVisible = buildOrder(batch, visible, overrideTexId)
   local draws, coalesced, binds, modelSends = 0, 0, 0, 0
   local prevTex, prevModel = nil, nil
@@ -228,12 +214,17 @@ function Compact.lua(batch, visible, overrideTexId)
     coalesced = coalesced, binds = binds,
     modelSends = modelSends, via = "lua" }
 end
+function Compact.lua(batch, visible, overrideTexId)
+  local errV = Validate.execute(batch, visible, overrideTexId)
+  if errV then return nil, errV end
+  return luaValidado(batch, visible, overrideTexId)
+end
 
 --- Compacta por la via disponible. Si el nativo falla, cae a Lua
 --- en la misma llamada y lo nombra en stats.motivo: el resultado
 --- dibujado es identico, solo cambia quien compacta.
 function Compact.run(batch, visible, overrideTexId)
-  local errV = validar(batch, visible, overrideTexId)
+  local errV = Validate.execute(batch, visible, overrideTexId)
   if errV then return nil, errV end
   local fn, reason = nativeFn()
   -- packed=nil con su motivo de registro (DrawBatchRegistry):
@@ -268,7 +259,7 @@ function Compact.run(batch, visible, overrideTexId)
         "respuesta-nativa-rara draws=" .. tostring(draws)
     end
     fallosNativos = fallosNativos + 1
-    local d, st = Compact.lua(batch, visible, overrideTexId)
+    local d, st = luaValidado(batch, visible, overrideTexId)
     if d and st then
       st.falloNativo, st.fallosNativos = true, fallosNativos
       st.motivo = "nativo fallo (" .. tostring(statsOrErr)
@@ -277,7 +268,7 @@ function Compact.run(batch, visible, overrideTexId)
     end
     return d, st
   end
-  local d, st = Compact.lua(batch, visible, overrideTexId)
+  local d, st = luaValidado(batch, visible, overrideTexId)
   if d and st then
     if motivoPacked then st.sinPacked = true end
     if fn and motivoPacked then
@@ -293,6 +284,7 @@ end
 
 function Compact._setDepsForTest(d)
   deps = d
+  Validate._resetForTest()
   nativeState, nativeReason = nil, "sin probar"
   ultimaSonda, fallosNativos = nil, 0
 end

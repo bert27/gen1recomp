@@ -44,7 +44,9 @@
 -- ============================================================================
 
 local Characters = {}
+local Validate = require("src.mods.DrawBatchValidate")
 local deps = nil -- costura de tests: { graphics = }
+local scratchUniforme, scratchEstado, scratchTextura = {}, {}, {}
 
 local function graphics()
   if deps and deps.graphics then return deps.graphics end
@@ -94,15 +96,15 @@ local function shaderHasUniform(sh, nombre)
   return tiene
 end
 
+local function entero(v)
+  return type(v) == "number" and v >= 1
+    and v == math.floor(v) and v < math.huge end
 -- Valida todo y marca uniformes omitidos (sin tocar estado).
 local function validate(lote)
   local items = lote.items
   if type(items) ~= "table" or #items < 1 then
     return "lote-vacio"
   end
-  local function entero(v)
-    return type(v) == "number" and v >= 1
-      and v == math.floor(v) and v < math.huge end
   if lote.instancias ~= nil and not entero(lote.instancias) then
     return "instancias-invalidas"
   end
@@ -135,13 +137,13 @@ local function validate(lote)
       if not isMesh(item.mesh) then
         return "item-" .. i .. "-sin-malla"
       end
-      if released(item.mesh) then
+      if Validate.releasedOnce(item.mesh, released) then
         return "malla-liberada-en-lote"
       end
       if item.texture == nil
           or (type(item.texture) ~= "userdata"
             and type(item.texture) ~= "table")
-          or released(item.texture) then
+          or Validate.releasedOnce(item.texture, released) then
         return "textura-liberada-en-lote"
       end
     elseif item.tipo == "estado" then
@@ -153,7 +155,7 @@ local function validate(lote)
       if not isMesh(item.mesh) then
         return "item-" .. i .. "-sin-malla"
       end
-      if released(item.mesh) then
+      if Validate.releasedOnce(item.mesh, released) then
         return "malla-liberada-en-lote"
       end
       if item.first ~= nil and not entero(item.first) then
@@ -233,7 +235,9 @@ end
 --- -> false, motivo, { drawn, aplicados } (aplicados = items
 ---    ya ejecutados antes del fallo; 0 si fue validacion).
 function Characters.submit(g, lote)
+  Validate.clearSeen()
   local motivo, draws = validate(lote)
+  Validate.clearSeen()
   if motivo then
     return false, motivo, { drawn = 0, aplicados = 0 }
   end
@@ -245,7 +249,13 @@ function Characters.submit(g, lote)
   -- textura ya aplicada a la misma malla no se reenvian.
   -- No cruza segmentos: una barrera del mod (huesos,
   -- combinador, envoltura) puede tocar ese estado.
-  local ultimoUniforme, ultimoEstado, ultimaTextura = {}, {}, {}
+  -- Scratch reutilizado entre segmentos (antes 3 tablas +
+  -- una por textura/estado en cada submit, ~31 segmentos/f).
+  for k in pairs(scratchUniforme) do scratchUniforme[k] = nil end
+  for k in pairs(scratchEstado) do scratchEstado[k] = nil end
+  for k in pairs(scratchTextura) do scratchTextura[k] = nil end
+  local ultimoUniforme, ultimoEstado, ultimaTextura =
+    scratchUniforme, scratchEstado, scratchTextura
   for i, item in ipairs(lote.items) do
     local ok, errItem = true, nil
     if item.tipo == "uniforme" then
@@ -274,10 +284,10 @@ function Characters.submit(g, lote)
         ok = applyTexture(item)
         if not ok then errItem = "textura-no-aplicada" end
         if ok then
-          ultimaTextura[item.mesh] = {
-            texture = item.texture, filtro = item.filtro,
-            aniso = item.aniso, wrapS = item.wrapS,
-            wrapT = item.wrapT }
+          local e = ultimaTextura[item.mesh] or {}
+          e.texture, e.filtro, e.aniso = item.texture, item.filtro, item.aniso
+          e.wrapS, e.wrapT = item.wrapS, item.wrapT
+          ultimaTextura[item.mesh] = e
         end
       end
     elseif item.tipo == "estado" then
@@ -289,8 +299,9 @@ function Characters.submit(g, lote)
         local okCall, resState = pcall(applyState, g, item)
         ok = okCall and resState == true
         if ok then
-          ultimoEstado[item.nombre] =
-            { a = item.a, b = item.b }
+          local e = ultimoEstado[item.nombre] or {}
+          e.a, e.b = item.a, item.b
+          ultimoEstado[item.nombre] = e
         end
       end
     elseif item.tipo == "dibujo" then

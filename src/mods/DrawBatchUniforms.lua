@@ -11,6 +11,24 @@
 
 local Uniforms = {}
 local cache = setmetatable({}, { __mode = "k" })
+-- hasUniform por shader+nombre cacheado (mismo criterio que
+-- personajes): el programa no cambia tras compilar y antes se
+-- pagaba un pcall por uniforme en cada execute.
+local hasCache = setmetatable({}, { __mode = "k" })
+local function shaderHasUniform(shader, nombre)
+  local porNombre = hasCache[shader]
+  if not porNombre then
+    porNombre = {}; hasCache[shader] = porNombre
+  end
+  local tiene = porNombre[nombre]
+  if tiene == nil then
+    local ok, res = pcall(shader.hasUniform, shader, nombre)
+    if not ok then return nil end -- error no se congela
+    tiene = res and true or false
+    porNombre[nombre] = tiene
+  end
+  return tiene
+end
 
 function Uniforms.send(shader, uniforms)
   if not uniforms then return true end
@@ -26,11 +44,9 @@ function Uniforms.send(shader, uniforms)
     if type(u) ~= "table" or type(u.name) ~= "string" then
       return nil, "uniforme " .. i .. " invalido"
     end
-    if shader.hasUniform then
-      local ok, has = pcall(shader.hasUniform, shader, u.name)
-      if ok and not has then
-        return nil, "uniforme ausente en el shader: " .. u.name
-      end
+    if shader.hasUniform
+        and shaderHasUniform(shader, u.name) == false then
+      return nil, "uniforme ausente en el shader: " .. u.name
     end
     local value = u.row
     if value == nil then value = u.texture end
@@ -84,6 +100,7 @@ end
 
 function Uniforms._resetForTest()
   cache = setmetatable({}, { __mode = "k" })
+  hasCache = setmetatable({}, { __mode = "k" })
 end
 
 return Uniforms

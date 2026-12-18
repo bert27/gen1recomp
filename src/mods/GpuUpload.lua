@@ -109,8 +109,13 @@ local function ensureState()
   return state
 end
 
+local envDisabled = nil -- entorno inmutable en el proceso
 local function disabled()
-  return os.getenv and os.getenv("POKEPORT_NO_GPU_UPLOAD") ~= nil
+  if envDisabled == nil then
+    envDisabled = os.getenv
+      and os.getenv("POKEPORT_NO_GPU_UPLOAD") ~= nil or false
+  end
+  return envDisabled
 end
 
 function GpuUpload.available()
@@ -771,6 +776,19 @@ function GpuUpload.pump(budgetMs)
   local deadline = start + math.max(0, tonumber(budgetMs) or 0) / 1000
   local finished = 0
   local pasosEstePump = 0
+  -- Ordenar UNA vez por pump con el mismo `now`: antes cada
+  -- trabajo que terminaba reordenaba la cola entera con un
+  -- comparador que llamaba clock() en cada comparacion (orden
+  -- inconsistente ademas) y table.remove(queue,1) desplazaba
+  -- O(n) por trabajo. Cabeza local + compactacion al salir;
+  -- nadie encola durante el pump (hilo principal, stepJob
+  -- interno), la preempcion de arriba ya dejo la cola cerrada.
+  local queueHead, queueLen = 1, #st.queue
+  if queueLen > 1 then
+    local ahora = clock()
+    table.sort(st.queue, function(a, b)
+      return jobLess(a, b, ahora) end)
+  end
   while true do
     -- [mesher-present] No empezar un paso que no cabe: antes el
     -- deadline solo se miraba DESPUES del paso, asi un paso
@@ -784,9 +802,10 @@ function GpuUpload.pump(budgetMs)
       break
     end
     if not st.current then
-      table.sort(st.queue, function(a, b) return jobLess(a, b, clock()) end)
-      local job = table.remove(st.queue, 1)
+      local job = st.queue[queueHead]
       if not job then break end
+      st.queue[queueHead] = nil
+      queueHead = queueHead + 1
       if job.cancelled or job.epoch ~= (st.epochs[job.modId] or 0) then
         job.status = "cancelled"
         st.cancelled = st.cancelled + 1
@@ -835,7 +854,12 @@ function GpuUpload.pump(budgetMs)
       if done then finished = finished + 1 end
     end
     if clock() >= deadline then break end
-    if not st.current and #st.queue == 0 then break end
+    if not st.current and queueHead > queueLen then break end
+  end
+  if queueHead > 1 then
+    local resto = {}
+    for i = queueHead, queueLen do resto[#resto + 1] = st.queue[i] end
+    st.queue = resto
   end
   local spentMs = (clock() - start) * 1000
   st.msTotal = st.msTotal + spentMs
@@ -918,6 +942,7 @@ function GpuUpload._setDepsForTest(d) deps = d end
 function GpuUpload._resetForTest()
   state = nil
   deps = nil
+  envDisabled = nil
 end
 
 return GpuUpload

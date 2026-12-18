@@ -1307,12 +1307,13 @@ function FramePacing.gcSolape(opts)
   if type(gc) == "function" then tuneGc(gc) end
   local cap = tonumber(opts.cap) or 0
   local hz = tonumber(opts.hz)
-  local periodoMs = 1000 / 60
-  if cap > 0 then
-    periodoMs = 1000 / cap
-  elseif hz and hz > 0 then
-    periodoMs = 1000 / hz
-  end
+  -- Periodo que manda = mayor de cap y panel (presupuestoSegundos,
+  -- como slack/missedFrame): cap120 en panel60 presenta cada
+  -- 16,7 ms, no cada 8,3; con 1000/cap la ventana de solape se
+  -- cerraba a mitad de periodo y GC/bombeo perdian el hueco real
+  -- (la deuda caia en el colector automatico dentro del trabajo).
+  -- cap60/panel120 y DISPLAY no cambian: ya daban 16,7 y 1/hz.
+  local periodoMs = presupuestoSegundos(cap, hz) * 1000
   local deuda = false
   if type(gc) == "function" and state.heapAtCycleEndKB then
     local ok, count = pcall(gc, "count")
@@ -1384,12 +1385,13 @@ function FramePacing.presupuestoPumpSolape(opts)
   end
   local cap = tonumber(opts.cap) or 0
   local hz = tonumber(opts.hz)
-  local periodoMs = 1000 / 60
-  if cap > 0 then
-    periodoMs = 1000 / cap
-  elseif hz and hz > 0 then
-    periodoMs = 1000 / hz
-  end
+  -- Periodo que manda = mayor de cap y panel (presupuestoSegundos,
+  -- como slack/missedFrame): cap120 en panel60 presenta cada
+  -- 16,7 ms, no cada 8,3; con 1000/cap la ventana de solape se
+  -- cerraba a mitad de periodo y GC/bombeo perdian el hueco real
+  -- (la deuda caia en el colector automatico dentro del trabajo).
+  -- cap60/panel120 y DISPLAY no cambian: ya daban 16,7 y 1/hz.
+  local periodoMs = presupuestoSegundos(cap, hz) * 1000
   local deuda = false
   local gc = opts.gc or collectgarbage
   if type(gc) == "function" and state.heapAtCycleEndKB then

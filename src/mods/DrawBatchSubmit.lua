@@ -20,6 +20,7 @@
 -- Pase sombras-estatica: DrawBatchSubmitShadows.lua.
 -- ============================================================================
 
+local Validate = require("src.mods.DrawBatchValidate")
 local Shadows = require("src.mods.DrawBatchSubmitShadows")
 local Characters = require("src.mods.DrawBatchSubmitCharacters")
 local ShadowDynamic = require(
@@ -46,11 +47,11 @@ local function graphics()
   return love and love.graphics or nil
 end
 
-local function disabled()
-  local env = deps and deps.env
-  if env then return env.POKEPORT_NO_DRAW_BATCH == "1" end
-  return os and os.getenv
-    and os.getenv("POKEPORT_NO_DRAW_BATCH") == "1"
+local released -- definida abajo; releasedOnce la usa
+local function disabled() return Validate.disabled(deps) end
+local function entero(v, min)
+  return type(v) == "number" and v >= min
+    and v == math.floor(v) and v < math.huge
 end
 
 local function reject(reason)
@@ -59,7 +60,7 @@ local function reject(reason)
   return false, reason
 end
 
-local function released(v)
+released = function(v)
   if (type(v) == "userdata" or type(v) == "table")
       and type(v.isReleased) == "function" then
     local ok, rel = pcall(v.isReleased, v)
@@ -78,48 +79,57 @@ local function mesh_getTexture(item)
   return item.mesh and item.mesh.getTexture or nil
 end
 
--- Terreno/arboles: validar todo, luego dibujar en orden.
+-- Terreno/arboles/personajes-sprite: validar todo (unica
+-- validacion de items: el mod ya no la duplica), luego
+-- dibujar en orden.
 local function submitSimple(g, lote, pase)
   local items = lote.items
   if type(items) ~= "table" or #items < 1 then
     return reject("lote-vacio")
   end
   local vertices = 0
+  Validate.clearSeen()
   for i, item in ipairs(items) do
     if type(item) ~= "table" or not isMesh(item.mesh) then
-      return reject("item-" .. i .. "-sin-malla")
+      Validate.clearSeen(); return reject("item-" .. i .. "-sin-malla")
     end
-    if released(item.mesh) then
-      return reject("malla-liberada-en-lote")
+    if Validate.releasedOnce(item.mesh, released) then
+      Validate.clearSeen(); return reject("malla-liberada-en-lote")
     end
     if item.texture ~= nil
         and ((type(item.texture) ~= "userdata"
           and type(item.texture) ~= "table")
-          or released(item.texture)
+          or Validate.releasedOnce(item.texture, released)
           or type(mesh_getTexture(item)) ~= "function") then
-      return reject("textura-invalida-en-lote")
-    end
-    local function entero(v, min)
-      return type(v) == "number" and v >= min
-        and v == math.floor(v) and v < math.huge
+      Validate.clearSeen(); return reject("textura-invalida-en-lote")
     end
     if item.first ~= nil and not entero(item.first, 1) then
-      return reject("rango-invalido-en-lote")
+      Validate.clearSeen(); return reject("rango-invalido-en-lote")
     end
     if item.count ~= nil and not entero(item.count, 1) then
-      return reject("rango-vacio-en-lote")
+      Validate.clearSeen(); return reject("rango-vacio-en-lote")
     end
     if item.vertices ~= nil
         and not entero(item.vertices, 0) then
-      return reject("vertices-invalidos-en-lote")
+      Validate.clearSeen(); return reject("vertices-invalidos-en-lote")
     end
     vertices = vertices + (item.vertices or 0)
   end
+  Validate.clearSeen()
   local drawn = 0
+  -- Textura que dejo el item anterior en su malla (restaurada):
+  -- si el siguiente item repite malla, cur ya se sabe sin
+  -- getTexture. Nada del mod corre entre items del lote.
+  local lastMesh, lastTex, lastTexKnown = nil, nil, false
   for _, item in ipairs(items) do
     local mesh, prevTex, touched = item.mesh, nil, false
     if item.texture ~= nil then
-      local ok, cur = pcall(mesh.getTexture, mesh)
+      local ok, cur = true, nil
+      if mesh == lastMesh and lastTexKnown then
+        cur = lastTex
+      else
+        ok, cur = pcall(mesh.getTexture, mesh)
+      end
       if not ok then
         totals.rejected = totals.rejected + 1
         totals.lastReason = "getTexture-fallo-en-lote: "
@@ -148,7 +158,12 @@ local function submitSimple(g, lote, pase)
       end
     end
     local ok = pcall(g.draw, mesh)
-    local okRango = pcall(mesh.setDrawRange, mesh)
+    -- Restaurar rango solo si se puso: sin first/count el
+    -- setDrawRange() era una llamada por item sin efecto.
+    local okRango = true
+    if item.first ~= nil or item.count ~= nil then
+      okRango = pcall(mesh.setDrawRange, mesh)
+    end
     local okTex = true
     if touched then
       okTex = pcall(mesh.setTexture, mesh, prevTex)
@@ -166,6 +181,12 @@ local function submitSimple(g, lote, pase)
       return false, totals.lastReason, { drawn = drawn }
     end
     drawn = drawn + 1
+    lastMesh = mesh
+    if item.texture ~= nil then
+      lastTex, lastTexKnown = touched and prevTex or item.texture, true
+    else
+      lastTexKnown = false
+    end
   end
   totals.submits = totals.submits + 1
   totals.draws = totals.draws + #items
@@ -248,6 +269,8 @@ end
 
 function Submit._setDepsForTest(d)
   deps = d
+  Validate._resetForTest()
+  Validate.clearSeen()
   totals = { submits = 0, draws = 0, rejected = 0,
     lastReason = nil, porPase = {} }
   Shadows._setDepsForTest(d)

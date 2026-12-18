@@ -88,7 +88,16 @@ function GpuTimers.reset()
     end
   end
   for _, e in ipairs(estado.pila) do
-    if e.id then pool[#pool + 1] = e.id end
+    if e.id then
+      -- Query elapsed ACTIVA: sin endQuery el id no puede volver
+      -- al pool (beginQuery con el mismo target/id daria
+      -- GL_INVALID_OPERATION y la fase quedaria sin medir). Si
+      -- ni cerrar se puede, el id se descarta, no se recicla.
+      if estado.gl and estado.gl.endQuery
+          and pcall(estado.gl.endQuery, GL_TIME_ELAPSED) then
+        pool[#pool + 1] = e.id
+      end
+    end
     if e.ini then pool[#pool + 1] = e.ini end
   end
   local modo, bitsC, bitsE =
@@ -275,7 +284,9 @@ local function cierraSegmento()
     local id = cima.id
     cima.id = nil
     if not pcall(estado.gl.endQuery, GL_TIME_ELAPSED) then
-      estado.pool[#estado.pool + 1] = id
+      -- La query sigue activa: reciclar su id romperia el
+      -- siguiente beginQuery. Se descarta el id (pool -1) y se
+      -- cuenta; nunca se reusa una query sin cerrar.
       estado.descartadas = estado.descartadas + 1
       return
     end
@@ -383,6 +394,27 @@ end
 --- Lee los resultados ya disponibles (sin bloquear nunca) y
 --- acumula la ventana. Llamar una vez por fotograma tras
 --- present: lo leído es de fotogramas anteriores, por diseño.
+-- Pila que llega abierta a poll() es fuga: ninguna fase legitima
+-- cruza present (update/dibujo/flush/subida cierran antes; la
+-- subida tras present abre DESPUES de poll y cierra antes del
+-- siguiente). Un begin sin end (retorno temprano/error entre
+-- ambos) dejaba la query elapsed activa para siempre y el
+-- siguiente begin la suspendia como segmento gigante. Aqui se
+-- cierra descartando el segmento y contandolo, nunca en silencio.
+local function cerrarPilaFugada()
+  while #estado.pila > 0 do
+    local cima = estado.pila[#estado.pila]
+    estado.pila[#estado.pila] = nil
+    if cima.id and estado.gl and estado.gl.endQuery
+        and pcall(estado.gl.endQuery, GL_TIME_ELAPSED) then
+      estado.pool[#estado.pool + 1] = cima.id
+    end
+    if cima.ini then
+      estado.pool[#estado.pool + 1] = cima.ini
+    end
+    estado.descartadas = estado.descartadas + 1
+  end
+end
 function GpuTimers.poll()
   -- Denominador real de la media: fotogramas muestreados de
   -- la ventana. Una fase rara (proxy solo con vecino frio)
@@ -403,6 +435,7 @@ function GpuTimers.poll()
     end
     return 0
   end
+  cerrarPilaFugada()
   local gl = estado.gl
   if estado.ext and gl.getIntegerv then
     local ok, disjunto = pcall(leerInt, gl.getIntegerv,
@@ -445,9 +478,14 @@ function GpuTimers.poll()
       estado.descartadasCabeza =
         estado.descartadasCabeza + 1
     else
-    local okIni, ini = pcall(leerU64, gl, p.ini)
+    -- Elapsed: ini=fin=id, una sola lectura basta (antes se
+    -- leia la misma query dos veces y se pisaba el resultado).
+    local okIni, ini = true, 0
+    if not p.elapsed then
+      okIni, ini = pcall(leerU64, gl, p.ini)
+      if not okIni then anotaErrorLectura(ini) end
+    end
     local okFin, fin = pcall(leerU64, gl, p.fin)
-    if not okIni then anotaErrorLectura(ini) end
     if not okFin then anotaErrorLectura(fin) end
     estado.pool[#estado.pool + 1] = p.ini
     if not p.elapsed then
@@ -459,7 +497,6 @@ function GpuTimers.poll()
     -- muestra plausible que entra en la ventana de su fase.
     -- Antes subia aunque fallaran los leerU64 (verde parcial).
     local validada = false
-    if p.elapsed then okIni, ini = true, 0 end -- ini=fin=id
     if okIni and okFin and ini and fin and fin >= ini then
       local ms = tonumber(fin - ini) / 1000000
       local f = ms <= 250 and faseDe(p.nombre) or nil
