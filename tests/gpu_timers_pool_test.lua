@@ -39,22 +39,26 @@ local function glFalso(disponible)
   }
 end
 
-local FASES = { "sombras", "terreno", "arboles",
-  "personajes", "hierba", "agua", "update", "dibujo",
-  "flush", "subida" }
+local FASES = { "sombras", "terreno", "edificios", "proxy",
+  "arboles", "personajes", "hierba", "agua", "update",
+  "dibujo", "flush", "subida" }
 local function fotograma()
-  for _, f in ipairs(FASES) do GpuTimers.beginPhase(f) end
-  for _, f in ipairs(FASES) do GpuTimers.endPhase(f) end
+  -- Como en juego: fases secuenciales o anidadas LIFO, nunca
+  -- todas abiertas a la vez cerrando en orden de apertura.
+  for _, f in ipairs(FASES) do
+    GpuTimers.beginPhase(f)
+    GpuTimers.endPhase(f)
+  end
   GpuTimers.poll()
 end
 
 -- 1. Disponible: muestreo 1/10, en 100 fotogramas entran
---    ~10 hornadas x 10 fases y se leen; pool no se agota.
+--    ~10 hornadas x 12 fases y se leen; pool no se agota.
 GpuTimers._setDepsForTest({ gl = glFalso(true) })
 for _ = 1, 100 do fotograma() end
 local st = GpuTimers.stats()
-check("muestreo: leidas ~100 (10 hornadas x 10 fases)",
-  st.leidas >= 90 and st.leidas <= 110)
+check("muestreo: leidas ~120 (10 hornadas x 12 fases)",
+  st.leidas >= 108 and st.leidas <= 132)
 check("muestreo: sin descartes por pool lleno",
   st.descartadas == 0 and st.descartadasCabeza == 0)
 local linea = GpuTimers.lineaLog()
@@ -64,8 +68,12 @@ check("[gpu] trae leidas/polls/edad/ultimoDisponible",
     and linea:find("edadCabeza=", 1, true) ~= nil
     and linea:find("ultimoDisponible=1", 1, true) ~= nil
     and linea:find("muestreo=1/10", 1, true) ~= nil)
-check("[gpu] fase con ms y n>0",
-  linea:find("sombras=%d+%.%d+ms%(n=%d+") ~= nil)
+check("[gpu] desglose edificios/proxy con ms/f y seg>0",
+  linea:find("edificios=%d+%.%d+ms/f%(fotogramas=%d+ seg=%d+")
+    ~= nil
+    and linea:find("proxy=%d+%.%d+ms/f%(fotogramas=%d+ seg=%d+")
+      ~= nil
+    and linea:find("sin doble conteo", 1, true) ~= nil)
 
 -- 2. Nunca disponible (el atasco del Mac): la cabeza vieja
 --    se descarta contándola, la cola no se bloquea para
@@ -123,8 +131,10 @@ local function correFfi(disponibleTras, fotogramas)
   local gl = glFfiVoid(disponibleTras)
   GpuTimers._setDepsForTest({ gl = gl })
   for _ = 1, fotogramas do
-    for _, f in ipairs(FASES) do GpuTimers.beginPhase(f) end
-    for _, f in ipairs(FASES) do GpuTimers.endPhase(f) end
+    for _, f in ipairs(FASES) do
+      GpuTimers.beginPhase(f)
+      GpuTimers.endPhase(f)
+    end
     gl.avanza()
     GpuTimers.poll()
   end
@@ -132,14 +142,15 @@ local function correFfi(disponibleTras, fotogramas)
 end
 st = correFfi(2, 300)
 check("ffi void: leidas>0 con GPU que publica a los 2f",
-  st.leidas >= 240)
+  st.leidas >= 288)
 check("ffi void: ultimoDisponible=1 y sin errores de lectura",
   st.ultimoDisponible == 1 and st.erroresLectura == 0)
 check("ffi void: sin descartes de cabeza",
   st.descartadasCabeza == 0)
 linea = GpuTimers.lineaLog()
-check("ffi void: [gpu] ms por fase, sin sin-dato",
-  linea:find("sombras=%d+%.%d+ms%(n=%d+") ~= nil
+check("ffi void: [gpu] ms/f por fase, sin sin-dato",
+  linea:find("sombras=%d+%.%d+ms/f%(fotogramas=%d+ seg=%d+")
+    ~= nil
     and linea:find("sin-dato", 1, true) == nil)
 st = correFfi(1000000, 300)
 check("ffi void nunca disponible: ultimoDisponible=0",
@@ -185,13 +196,54 @@ check("elapsed: modo y lecturas de segmentos",
 check("elapsed: sombras exclusiva 3ms",
   st.fases.sombras ~= nil
     and math.abs(st.fases.sombras.mediaMs - 3) < 0.001)
-check("elapsed: dibujo 2+1ms en 2 segmentos",
+check("elapsed: dibujo 2+1ms en 2 segmentos = 3ms/f",
   st.fases.dibujo ~= nil and st.fases.dibujo.n == 2
-    and math.abs(st.fases.dibujo.mediaMs - 1.5) < 0.001)
+    and math.abs(st.fases.dibujo.mediaMs - 3) < 0.001)
 linea = GpuTimers.lineaLog()
-check("elapsed: [gpu] nombra modo=elapsed y ms reales",
+check("elapsed: [gpu] nombra modo=elapsed y ms/f reales",
   linea:find("modo=elapsed", 1, true) ~= nil
-    and linea:find("sombras=3.00ms", 1, true) ~= nil)
+    and linea:find("sombras=3.00ms/f", 1, true) ~= nil
+    and linea:find("edificios=sin-dato", 1, true) ~= nil
+    and linea:find("proxy=sin-dato", 1, true) ~= nil)
+
+-- 3c. Timestamp tambien exclusivo: terreno 2ms + edificios
+-- 3ms + proxy 1ms + terreno 1ms: sin doble conteo.
+-- Y proxy raro: 6ms en 1 de 10 fotogramas muestreados
+-- sale 0.60ms/f, no 6ms/f.
+local function glTimestampManual()
+  local reloj, marcas = 0, {}
+  local gl = { ext = false, bufInt = { [0] = 0 },
+    bufU64 = { [0] = 0 } }
+  function gl.counter(id) marcas[id] = reloj end
+  function gl.getIv() return 1 end
+  function gl.getUi64(id) return marcas[id] or 0 end
+  function gl.avanza(ms) reloj = reloj + ms * 1000000 end
+  return gl
+end
+local glt = glTimestampManual()
+GpuTimers._setDepsForTest({ gl = glt })
+GpuTimers.beginPhase("terreno") glt.avanza(2)
+GpuTimers.beginPhase("edificios") glt.avanza(3)
+GpuTimers.beginPhase("proxy") glt.avanza(1)
+GpuTimers.endPhase("proxy")
+GpuTimers.endPhase("edificios") glt.avanza(1)
+GpuTimers.endPhase("terreno")
+GpuTimers.poll()
+st = GpuTimers.stats()
+check("timestamp: terreno exclusivo 2+1=3ms/f",
+  st.fases.terreno ~= nil
+    and math.abs(st.fases.terreno.mediaMs - 3) < 0.001)
+check("timestamp: edificios exclusivo 3ms/f, proxy 1",
+  st.fases.edificios ~= nil
+    and math.abs(st.fases.edificios.mediaMs - 3) < 0.001
+    and st.fases.proxy ~= nil
+    and math.abs(st.fases.proxy.mediaMs - 1) < 0.001)
+-- 9 fotogramas muestreados mas sin proxy (poll cada 10):
+-- denominador ventana 10, proxy 1ms total -> 0.10ms/f.
+for _ = 1, 90 do GpuTimers.poll() end
+linea = GpuTimers.lineaLog()
+check("proxy raro: media por fotograma muestreado",
+  linea:find("proxy=0.10ms/f%(fotogramas=10 seg=1") ~= nil)
 
 -- 4. Ritmo: sesión jugada previa se guarda en
 --    ritmo-anterior.log; un proceso trivial cap 30 no la
