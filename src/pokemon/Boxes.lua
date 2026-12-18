@@ -27,13 +27,44 @@ function Boxes.active(save)
   return Boxes.ensure(save)[save.currentBox]
 end
 
+-- Depositar en el PC cura como en las generaciones clásicas: HP y
+-- PP al máximo y estado limpio (Pokemon.heal, el mismo del Centro
+-- Pokémon). Vive AQUÍ, en la fuente canónica de depósito, para que
+-- cure todo camino que entra en caja (PC manual, captura enviada a
+-- caja, intercambio) y no solo el menú que se acordó de hacerlo.
+-- También al retirar: el mon guardado no conserva daño (box_struct
+-- no guarda HP/estado), así un mon herido de una partida vieja sale
+-- curado. Requiere perezoso para no crear ciclo de carga.
+function Boxes.healStored(mon)
+  if not mon or mon.isEgg then return mon end
+  local okStats, Stats = pcall(require, "src.pokemon.Stats")
+  local okData, Data = pcall(require, "src.core.Data")
+  if okStats and okData and Data.pokemon and Data.pokemon[mon.species] then
+    Stats.ensure(Data.pokemon[mon.species], mon)
+  end
+  local okPokemon, Pokemon = pcall(require, "src.pokemon.Pokemon")
+  if okPokemon and Pokemon.heal then Pokemon.heal(mon) end
+  print("[pc-caja] curado especie=" .. tostring(mon.species)
+    .. " hp=" .. tostring(mon.hp)
+    .. "/" .. tostring(mon.stats and mon.stats.hp))
+  return mon
+end
+
+function Boxes.depositTo(save, mon, boxIndex)
+  local boxes = Boxes.ensure(save)
+  local box = boxes[boxIndex]
+  if not box or #box >= Boxes.CAPACITY then return nil end
+  Boxes.healStored(mon)
+  table.insert(box, mon)
+  return boxIndex
+end
+
 function Boxes.deposit(save, mon)
   local boxes = Boxes.ensure(save)
   for off = 0, Boxes.COUNT - 1 do
     local i = ((save.currentBox - 1 + off) % Boxes.COUNT) + 1
     if #boxes[i] < Boxes.CAPACITY then
-      table.insert(boxes[i], mon)
-      return i
+      return Boxes.depositTo(save, mon, i)
     end
   end
   return nil

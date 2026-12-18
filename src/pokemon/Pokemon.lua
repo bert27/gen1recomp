@@ -92,11 +92,15 @@ end
 -- Pokémon Center / blackout heal (engine/events/heal_party.asm
 -- HealParty): full HP, status cleared, and every move's PP restored to
 function Pokemon.heal(mon)
-  mon.hp = mon.stats.hp
+  if not mon then return end
+  -- Un mon de caja importado puede no traer bloque de stats ni
+  -- movimientos: curar lo que haya, sin nil-indexar (antes petaba
+  -- y el depósito entero se caía con él).
+  if mon.stats and mon.stats.hp then mon.hp = mon.stats.hp end
   mon.status = nil
   local moves = require("src.core.Data").moves
   if moves then
-    for _, mv in ipairs(mon.moves) do
+    for _, mv in ipairs(mon.moves or {}) do
       local mdef = moves[mv.id]
       if mdef then
         mv.pp = Pokemon.maxPP(mdef.pp, mv.ppUps)

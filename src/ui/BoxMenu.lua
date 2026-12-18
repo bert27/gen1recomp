@@ -7,7 +7,6 @@ local Font = require("src.render.Font")
 local ListMenu = require("src.ui.ListMenu")
 local Menu = require("src.ui.Menu")
 local Party = require("src.pokemon.Party")
-local Pokemon = require("src.pokemon.Pokemon")
 local Stats = require("src.pokemon.Stats")
 local TextBox = require("src.render.TextBox")
 local Strings = require("src.core.Strings")
@@ -112,6 +111,7 @@ local function withdraw(game)
         -- nil-indexes it (#304, same family as #233).  Already-shaped mons
         -- (everything the engine itself put in a box) pass through.
         Stats.ensure(game.data.pokemon[mon.species], mon)
+        Boxes.healStored(mon)
         table.remove(box, item.value)
         table.insert(game.save.party, mon)
         local name = monName(game, mon)
@@ -162,16 +162,11 @@ local function deposit(game)
           list.footer = Strings("BOX %d is full!", game.save.currentBox)
           return
         end
-        -- Depositar en el PC cura como en las generaciones clasicas:
-        -- HP y PP al maximo y estado limpio (Pokemon.heal, el mismo del
-        -- Centro Pokemon). Se cura antes de entrar en la caja para que
-        -- el guardado ya lleve el mon curado.
-        Stats.ensure(game.data.pokemon[mon.species], mon)
-        Pokemon.heal(mon)
-        print("[pc-caja] curado-al-depositar especie=" .. tostring(mon.species)
-          .. " hp=" .. tostring(mon.hp) .. "/" .. tostring(mon.stats.hp))
+        -- Depositar cura en la fuente canónica (Boxes.depositTo ->
+        -- healStored: HP/PP al máximo, estado limpio), igual que la
+        -- captura enviada a caja y el PC moderno.
         table.remove(game.save.party, item.value)
-        table.insert(active, mon)
+        Boxes.depositTo(game.save, mon, game.save.currentBox)
         -- PIKAHAPPY_DEPOSITED (engine/pokemon/bills_pc.asm:247)
         require("src.world.PikachuFollower")
           .modifyHappiness(game.save, "DEPOSITED", mon)
