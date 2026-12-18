@@ -22,6 +22,13 @@
 local Dynamic = {}
 local Validate = require("src.mods.DrawBatchValidate")
 local deps = nil -- costura de tests: { graphics= }
+-- Scratch reutilizado entre envios (sin basura por fotograma): que
+-- shaders ya recibieron lightVP y ultimo valor por shader+uniforme.
+-- Sin estas tablas el lote moria en pairs(nil) en cada pase y los
+-- casters caian a Lua sueltos (log 20261218_225932: pasesLua=todos,
+-- motivo rechazado-por-motor en DrawBatchSubmitShadowDynamic:108).
+local lightSentScratch = {}
+local lastValueScratch = {}
 
 local function released(v)
   if (type(v) == "userdata" or type(v) == "table")
@@ -105,11 +112,11 @@ function Dynamic.submit(g, lote)
   local current, envios, evitados, drawn = nil, 0, 0, 0
   -- Scratch reutilizado: lightSent y ultimo valor por
   -- shader+uniform (skinEnabled/gait se repiten entre partes).
-  for k in pairs(scratchLight) do scratchLight[k] = nil end
-  for _, ultimos in pairs(scratchUltimo) do
+  for k in pairs(lightSentScratch) do lightSentScratch[k] = nil end
+  for _, ultimos in pairs(lastValueScratch) do
     for k in pairs(ultimos) do ultimos[k] = nil end
   end
-  local lightSent, ultimoPorShader = scratchLight, scratchUltimo
+  local lightSent, ultimoPorShader = lightSentScratch, lastValueScratch
   for _, item in ipairs(items) do
     if item.shader ~= current then
       if not pcall(g.setShader, item.shader) then
