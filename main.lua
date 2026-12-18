@@ -707,7 +707,19 @@ local function returnToLauncher(opts)
   quitToLauncher = true
   local handoff = { tab = opts.tab, invite = opts.invite, request = opts.request }
   local okEncode, body = pcall(require("src.core.SaveSerializer").encode, handoff)
-  pcall(love.filesystem.write, RELAUNCH_MARKER, okEncode and body or "return {}\n")
+  -- [falsos-verdes] Si el marcador no se escribe, el arranque
+  -- siguiente entra directo al juego en vez de al launcher y nada
+  -- lo decia. write devuelve false+motivo sin lanzar: se comprueba.
+  local okWrite, resWrite = pcall(love.filesystem.write, RELAUNCH_MARKER,
+    okEncode and body or "return {}\n")
+  if not okWrite or resWrite == false then
+    print("[relaunch] marcador=no-escrito motivo=" .. tostring(resWrite)
+      .. " el proximo arranque puede entrar directo al juego")
+  end
+  if not okEncode then
+    print("[relaunch] handoff=no-codificado motivo=" .. tostring(body)
+      .. " se escribe marcador vacio")
+  end
 
   SessionLifecycle.endGameSession(Game)
   Game = nil
@@ -966,7 +978,12 @@ function love.load(args)
   -- Hang gen1tls on love.system before mods boot.  Android already has tls*
   -- from JNI; this is the desktop half.  No DLL / no FFI is fine -- ws://
   -- rooms still work, wss:// just won't.
-  pcall(function() require("src.net.Gen1Tls").install() end)
+  local okTls, errTls = pcall(function()
+    require("src.net.Gen1Tls").install() end)
+  if not okTls then
+    print("[tls] via=sin-tls motivo=" .. tostring(errTls)
+      .. " wss:// no funcionara esta sesion")
+  end
 
   -- Load the TERRARIUM native mesher (libterrarium_mesher) before mods
   -- boot, so permissioned mods get it as mod.mesher.  No library / no FFI
@@ -1033,7 +1050,12 @@ function love.load(args)
     end
   end
   love.graphics.setDefaultFilter("nearest", "nearest")
-  pcall(function() require("src.core.GamepadMap").initGamepadMappings() end)
+  local okPad, errPad = pcall(function()
+    require("src.core.GamepadMap").initGamepadMappings() end)
+  if not okPad then
+    print("[gamepad] mapeos=no motivo=" .. tostring(errPad)
+      .. " el mando puede quedar con el mapeo por defecto")
+  end
   -- NX: handheld 720p / docked 1080p. Runs for every boot path (launcher,
   -- editor, scripted); no-op on desktop/mobile.
   NxDisplay.sync()

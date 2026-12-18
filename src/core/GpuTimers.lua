@@ -607,6 +607,7 @@ function GpuTimers.lineaLog()
       nombresLog[#nombresLog + 1] = nombre
     end
   end
+  local sumaFasesMsF = 0
   for _, nombre in ipairs(nombresLog) do
     local f = estado.fases[nombre]
     if f and f.n > 0 and (f.ceros or 0) < f.n then
@@ -618,6 +619,7 @@ function GpuTimers.lineaLog()
       local denom = math.max(1,
         estado.fotogramasMuestreadosVentana or 0,
         f.fotogramas or 0)
+      sumaFasesMsF = sumaFasesMsF + f.suma / denom
       partes[#partes + 1] =
         ("%s=%.2fms/f(fotogramas=%d seg=%d maxSeg=%.2f ceros=%d)")
         :format(nombre, f.suma / denom, denom, f.n, f.max,
@@ -648,9 +650,14 @@ function GpuTimers.lineaLog()
     .. "erroresLecturaVentana=%d erroresLecturaTotal=%d "
     .. "intentos=%d modo=%s bitsContador=%s bitsElapsed=%s marcasCeroVentana=%d "
     .. "marcasPositivasVentana=%d muestreo=1/%d "
-    .. "fotogramasMuestreados=%d "
-    .. "(ms/fotograma muestreado, fases exclusivas sin "
-    .. "doble conteo, lectura diferida)")
+    .. "fotogramasMuestreados=%d sumaFases=%.2fms/f "
+     -- [falsos-verdes] Demostrado en sesion 141922: la suma de
+     -- fases (43,8-47,5) doblaba el intervalo (24,8-27,0); el span
+     -- elapsed incluye huecos de envio/cola en este driver y NO es
+     -- GPU ocupada exclusiva. La linea ya no afirma lo contrario.
+    .. "(ms/fotograma muestreado, span elapsed incluye huecos "
+    .. "de envio/cola, no es GPU ocupada ni exclusivo, "
+    .. "lectura diferida)")
     :format(delta("leidas"), estado.leidas, delta("polls"),
       math.max(0, #estado.pendientes - estado.cabeza + 1),
       delta("descartadas"), delta("descartadasCabeza"),
@@ -662,7 +669,7 @@ function GpuTimers.lineaLog()
       tostring(estado.modo), tostring(estado.bitsContador),
       tostring(estado.bitsElapsed), ceroVentana,
       positivasVentana, MUESTREO_CADA,
-      estado.fotogramasMuestreadosVentana or 0)
+      estado.fotogramasMuestreadosVentana or 0, sumaFasesMsF)
   estado._logPrevio = { leidas = estado.leidas,
     polls = estado.polls, descartadas = estado.descartadas,
     descartadasCabeza = estado.descartadasCabeza,

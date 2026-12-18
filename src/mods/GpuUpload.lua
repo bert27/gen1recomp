@@ -600,13 +600,27 @@ local function stepJob(job)
     local count = spec.index and spec.index.count
       or spec.quadIndices and (math.floor(spec.nVerts / 4) * 6)
       or spec.nVerts
-    pcall(job.mesh.setDrawRange, job.mesh, 1, count)
+    -- [falsos-verdes] Si setDrawRange falla, la malla dibuja el
+    -- rango entero del pool (vertices de otro trabajo) y el job se
+    -- daba por ok. Fallo = job fallido con motivo, como el resto.
+    local okRange, errRange = pcall(job.mesh.setDrawRange, job.mesh, 1, count)
+    if not okRange then failJob(job, errRange); return true end
   end
   if job.mesh.flush and not job.flushHecho then
     -- Flush como paso propio: si el presupuesto se agoto en el
     -- paso anterior, pump para antes del flush y este cae en la
     -- holgura tras present, no pegado al setVertexMap atomico.
-    pcall(job.mesh.flush, job.mesh)
+    local okFlush, errFlush = pcall(job.mesh.flush, job.mesh)
+    if not okFlush then
+      -- No marcar hecho ni ok: se re-sondea en el siguiente pump y
+      -- se nombra una vez por job.
+      if not job.flushWarned then
+        job.flushWarned = true
+        print("[gpu-upload] flush=no motivo=" .. tostring(errFlush)
+          .. " se re-sondea")
+      end
+      return false
+    end
     job.flushHecho = true
     return false
   end

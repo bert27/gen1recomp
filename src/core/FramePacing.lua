@@ -453,9 +453,15 @@ local function logLine(line)
             or previo:find("resumen fotogramas=", 1, true)
             or lineas > 10
           if jugada then
-            local okWrite = pcall(love.filesystem.write,
+            -- [falsos-verdes] pcall ok no es escritura ok:
+            -- love.filesystem.write devuelve false+motivo sin lanzar.
+            local okWrite, resWrite = pcall(love.filesystem.write,
               "logs/ritmo-anterior.log", previo)
-            anteriorGuardado = okWrite == true
+            anteriorGuardado = okWrite and resWrite ~= false
+            if not anteriorGuardado then
+              print("[ritmo] sesion-anterior=no-guardada motivo="
+                .. tostring(resWrite))
+            end
           end
         end
       end
@@ -479,16 +485,35 @@ local function logLine(line)
     -- El recorte a LOG_MAX_LINES se hace por lotes: al pasar
     -- de LOG_MAX_LINES+60 se reescribe una vez recortado, no
     -- en cada línea.
-    if primera and love.filesystem.write then
-      love.filesystem.write("logs/ritmo.log",
+    -- [falsos-verdes] Todo write se comprueba: si la primera
+    -- escritura (truncado) devuelve false, antes se latcheaba
+    -- logStarted y los append siguientes se pegaban al ritmo.log de
+    -- la sesion anterior mezclando sesiones sin una linea de aviso.
+    local function writeBuffer()
+      local okW, resW = pcall(love.filesystem.write, "logs/ritmo.log",
         table.concat(state.logBuffer, "\n") .. "\n")
+      if not okW or resW == false then
+        if not state.logWriteWarned then
+          state.logWriteWarned = true
+          print("[ritmo] escritura=no motivo=" .. tostring(resW)
+            .. " (ritmo.log puede ser de la sesion anterior)")
+        end
+        return false
+      end
+      return true
+    end
+    if primera and love.filesystem.write then
+      if not writeBuffer() then
+        -- No latchear: la siguiente linea reintenta el truncado.
+        state.logStarted = false
+        state.logBuffer = nil
+      end
     elseif #state.logBuffer > LOG_MAX_LINES + 60
         and love.filesystem.write then
       while #state.logBuffer > LOG_MAX_LINES do
         table.remove(state.logBuffer, 2) -- el marcador no se cae
       end
-      love.filesystem.write("logs/ritmo.log",
-        table.concat(state.logBuffer, "\n") .. "\n")
+      writeBuffer()
     elseif love.filesystem.append then
       local okAppend, resAppend = pcall(
         love.filesystem.append, "logs/ritmo.log", line .. "\n")
@@ -497,15 +522,13 @@ local function logLine(line)
         while #state.logBuffer > LOG_MAX_LINES do
           table.remove(state.logBuffer, 2)
         end
-        love.filesystem.write("logs/ritmo.log",
-          table.concat(state.logBuffer, "\n") .. "\n")
+        writeBuffer()
       end
     elseif love.filesystem.write then
       while #state.logBuffer > LOG_MAX_LINES do
         table.remove(state.logBuffer, 2)
       end
-      love.filesystem.write("logs/ritmo.log",
-        table.concat(state.logBuffer, "\n") .. "\n")
+      writeBuffer()
     end
   end)
 end
