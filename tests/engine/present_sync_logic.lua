@@ -62,16 +62,21 @@ FrameCap.apply(30)
 T.check(not PresentSync.hardwarePacesCap(30),
   "30 on 60Hz still needs software pacing")
 
--- Warmup must not skip FrameCap on a guessed panel rate.
+-- Warmup skips FrameCap on every nest: the probe grades raw present
+-- cadence, and a limiter sleep phased against vblank manufactures the
+-- jitter that fails it closed (PresentProbe/FramePacing headers). On
+-- Android/UWP the sleep also keeps the composed queue from filling, so
+-- back-pressure never engages. The panel rate here is measured, not
+-- guessed; an unknown rate still returns false above.
 PresentProbe._testSetState({ osLinux = false, ready = true, clearGated = true,
   needsSoftwareCap = false, nest = "android" })
 FrameCap.apply(60)
-T.check(not PresentSync.hardwarePacesCap(60),
-  "Android still probing does not skip FrameCap via hardwarePacesCap")
+T.check(PresentSync.hardwarePacesCap(60),
+  "Android still probing skips FrameCap for probe isolation")
 PresentProbe._testSetState({ nest = "uwp", clearGated = true,
   needsSoftwareCap = false })
-T.check(not PresentSync.hardwarePacesCap(60),
-  "UWP still probing does not skip FrameCap via hardwarePacesCap")
+T.check(PresentSync.hardwarePacesCap(60),
+  "UWP still probing skips FrameCap for probe isolation")
 
 measure(144)
 PresentProbe._testSetState({ osLinux = false, ready = true, gated = true,

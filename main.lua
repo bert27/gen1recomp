@@ -397,6 +397,19 @@ local driverCo  -- optional frame-driver (POKEPORT_DRIVER=file.lua): a
                 -- coroutine that receives `Game` and yields once per
                 -- frame; used headless (xvfb) for scripted screenshots
 
+-- Single creation point for the frame driver. A scripted run whose ROM
+-- cache is missing reaches the importer first: the driver must start
+-- there too (it receives the Importer, then the Game once bootGame
+-- runs), or a headless run can neither observe the importer nor quit.
+-- Keeping an existing coroutine preserves that Importer -> Game handoff.
+local function startDriver()
+  if driverCo then return end
+  local driverPath = os.getenv("POKEPORT_DRIVER")
+  if driverPath then
+    driverCo = coroutine.create(assert(loadfile(driverPath))())
+  end
+end
+
 -- --speed N / POKEPORT_SPEED=N: run the logic clock N times faster without
 -- touching audio (src/core/GameSpeed.lua).  Overrides the saved option so a
 -- bot or screenshot run is not at the mercy of the player's last choice.
@@ -830,11 +843,7 @@ function bootGame(version, cartId, opts)
       autopilot = require("tests.autopilot")
     end
   end
-  local driverPath = os.getenv("POKEPORT_DRIVER")
-  if driverPath then
-    local fn = assert(loadfile(driverPath))()
-    driverCo = coroutine.create(fn)
-  end
+  startDriver()
   -- After the two above are known: a scripted run drives the multiplier
   -- from love.update's loop, so the in-engine one must stay at 1 or the
   -- two would compound (10x10 = 100 steps per observation).
@@ -1128,6 +1137,7 @@ function love.load(args)
         bootGame(version or scriptedVersion, nil, scriptedOpts)
       end)
       if importPath then Importer:startPath(importPath) end
+      startDriver()
       return
     end
     local scriptedCart = os.getenv("POKEPORT_CART")
@@ -1187,10 +1197,7 @@ function love.load(args)
     invite = type(handoff.invite) == "string" and handoff.invite or nil,
   })
   if Importer.ignoreReturningPointer then Importer:ignoreReturningPointer() end
-  local driverPath = os.getenv("POKEPORT_DRIVER")
-  if driverPath then
-    driverCo = coroutine.create(assert(loadfile(driverPath))())
-  end
+  startDriver()
   if type(handoff.request) == "table" then startLaunchRequest(handoff.request) end
 end
 

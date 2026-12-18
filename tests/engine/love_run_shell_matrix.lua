@@ -25,6 +25,9 @@ local SHELLS = {
   -- shell 4: FramePacing loop (no post-present 1 ms sleep, software
   -- sleep anchored to present return, bounded GC slice in slack).
   { file = "shell4", shell = 4 },
+  -- shell 5: reused plan/slack option tables (no per-frame allocation),
+  -- PresentSync.gated() scalar and FramePacing.missedFrame budget.
+  { file = "shell5", shell = 5 },
 }
 
 local function readFile(path)
