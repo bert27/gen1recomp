@@ -89,6 +89,16 @@ local function freshState()
     nextId = 0, seq = 0, current = nil,
     done = 0, failed = 0, cancelled = 0, slices = 0,
     preemptions = 0,
+    -- [mesher-present] Trozo aprendido GLOBAL (antes por trabajo:
+    -- cada job nuevo empezaba en 64 KiB, doblaba en ~3 trozos
+    -- baratos hasta 512 KiB y repetia el atomico de sincronizacion
+    -- de 28-64 ms de la sesion 20261218_105955; el aprendizaje se
+    -- perdia al terminar el trabajo). Techo aprendido tras un
+    -- trozo caro y prediccion EMA para no empezar un paso que no
+    -- cabe en el presupuesto restante.
+    sliceBytes = SLICE_BYTES, sliceTecho = SLICE_BYTES_MAX,
+    sliceMsEma = nil, pasosDiferidos = 0, conversiones = 0,
+    baratosDesdeTecho = 0,
     bytes = 0, msTotal = 0, msWorstSlice = 0, slackMsTotal = 0,
     pool = {}, poolBytes = 0, poolHits = 0, poolMisses = 0,
     indexCache = {}, -- dtype -> { data=ByteData, filledQuads=n }
@@ -452,7 +462,11 @@ local function stepJob(job)
       end
       return false
     end
-    -- String -> ByteData una sola vez, dentro del presupuesto.
+    -- String -> ByteData una sola vez, como paso PROPIO: antes la
+    -- conversion del bloque entero y el setVertices del trozo
+    -- caian en el mismo paso atomico y el presupuesto no podia
+    -- parar entre ambos. El bucle de pump sigue en el mismo
+    -- presupuesto si queda hueco: no se pierde un fotograma.
     if type(block.data) == "string" then
       local ok, bd = pcall(d.newByteData, block.data)
       if not ok or not bd then
@@ -461,10 +475,12 @@ local function stepJob(job)
       end
       block.data = bd
       block.owned = true
+      st.conversiones = st.conversiones + 1
+      return false
     end
     local remaining = block.nVerts - job.blockDone
     local sliceVerts = math.max(1,
-      math.floor((job.sliceBytes or SLICE_BYTES) / spec.stride))
+      math.floor((st.sliceBytes or SLICE_BYTES) / spec.stride))
     local take = math.min(sliceVerts, remaining)
     local byteOff = block.byteOffset + job.blockDone * spec.stride
     local bytes = take * spec.stride
@@ -510,6 +526,8 @@ local function stepJob(job)
         return true
       end
       idx.data, idx.owned = bd, true
+      st.conversiones = st.conversiones + 1
+      return false -- conversion y setVertexMap, pasos separados
     end
     local view, releaseView = idx.data, false
     if idx.byteOffset > 0 or idx.bytes < (blockSize(idx.data) or 0) then
@@ -579,7 +597,14 @@ local function stepJob(job)
       or spec.nVerts
     pcall(job.mesh.setDrawRange, job.mesh, 1, count)
   end
-  if job.mesh.flush then pcall(job.mesh.flush, job.mesh) end
+  if job.mesh.flush and not job.flushHecho then
+    -- Flush como paso propio: si el presupuesto se agoto en el
+    -- paso anterior, pump para antes del flush y este cae en la
+    -- holgura tras present, no pegado al setVertexMap atomico.
+    pcall(job.mesh.flush, job.mesh)
+    job.flushHecho = true
+    return false
+  end
   job.status = "ok"
   job.resultMesh = job.mesh
   job.mesh = nil
@@ -652,7 +677,20 @@ function GpuUpload.poll(modId, handle)
   if handle.status == "ok" then
     local mesh = handle.resultMesh
     handle.resultMesh = nil -- consumo unico, como MeshWorker.poll
-    return { status = "ok", mesh = mesh, bytes = handle.spec.bytes }
+    -- [mesher-present] Conteos sin tabla: el mod contaba indices
+    -- con mesh:getVertexMap(), que copia el mapa entero a una
+    -- tabla Lua por malla (deuda GC de la sesion 105955: hasta
+    -- 121924 KB y paso GC peor de 42,71 ms) solo para hacer #mapa.
+    -- El motor sabe el count que paso a setVertexMap y los
+    -- vertices validados; el mod los contrasta con lo esperado
+    -- y solo cae a getVertexMap con un fork viejo sin estos
+    -- campos (motivo en su log, re-sondeo en cada subida).
+    local spec = handle.spec
+    return { status = "ok", mesh = mesh, bytes = spec.bytes,
+      nVerts = spec.nVerts,
+      nIndices = spec.index and spec.index.count
+        or (spec.quadIndices
+          and math.floor(spec.nVerts / 4) * 6 or nil) }
   elseif handle.status == "error" then
     return { status = "error", err = handle.err }
   elseif handle.status == "cancelled" then
@@ -732,7 +770,19 @@ function GpuUpload.pump(budgetMs)
   local start = clock()
   local deadline = start + math.max(0, tonumber(budgetMs) or 0) / 1000
   local finished = 0
+  local pasosEstePump = 0
   while true do
+    -- [mesher-present] No empezar un paso que no cabe: antes el
+    -- deadline solo se miraba DESPUES del paso, asi un paso
+    -- empezado a epsilon del limite pagaba su atomico entero
+    -- (presupuesto visible 2 ms, resumes de 28-64 ms). Con la
+    -- prediccion EMA del paso, el exceso queda acotado al primer
+    -- paso del pump (sin el no avanzaria nunca lo visible).
+    if pasosEstePump > 0 and st.sliceMsEma
+        and clock() + st.sliceMsEma / 1000 > deadline then
+      st.pasosDiferidos = st.pasosDiferidos + 1
+      break
+    end
     if not st.current then
       table.sort(st.queue, function(a, b) return jobLess(a, b, clock()) end)
       local job = table.remove(st.queue, 1)
@@ -751,17 +801,35 @@ function GpuUpload.pump(budgetMs)
       local done = stepJob(st.current)
       local sliceMs = (clock() - sliceStart) * 1000
       st.slices = st.slices + 1
-      -- Trozo adaptativo: si subir 64 KiB sale casi gratis (memcpy +
-      -- glBufferSubData sin sincronizar), trozos mayores ahorran
-      -- DataViews y flushes; si un trozo duele, se encoge. El exceso
-      -- sobre el presupuesto sigue acotado a un trozo.
-      if st.current then
-        local cur = st.current.sliceBytes or SLICE_BYTES
-        if sliceMs < 0.25 and cur < SLICE_BYTES_MAX then
-          st.current.sliceBytes = math.min(SLICE_BYTES_MAX, cur * 2)
-        elseif sliceMs > 2 and cur > 16 * 1024 then
-          st.current.sliceBytes = math.max(16 * 1024, math.floor(cur / 2))
+      pasosEstePump = pasosEstePump + 1
+      st.sliceMsEma = st.sliceMsEma
+        and st.sliceMsEma + (sliceMs - st.sliceMsEma) * 0.3
+        or sliceMs
+      -- Trozo adaptativo GLOBAL con techo aprendido: si subir sale
+      -- casi gratis, trozos mayores ahorran DataViews; si un trozo
+      -- duele (>2 ms: sincronizacion con la cola GPU llena), el
+      -- trozo cae a un cuarto y el techo a la mitad, y el techo
+      -- solo se re-sondea de 16 KiB en 16 KiB con trozos baratos.
+      -- Antes era por trabajo y sin techo: cada mapa repetia la
+      -- subida a 512 KiB y el mismo atomico.
+      local cur = st.sliceBytes or SLICE_BYTES
+      if sliceMs < 0.25 then
+        -- Re-sondeo del techo lento (1 de cada 32 trozos
+        -- baratos): subirlo en cada trozo barato volvia a cruzar
+        -- el muro de sincronizacion en el mismo trabajo.
+        st.baratosDesdeTecho = (st.baratosDesdeTecho or 0) + 1
+        if st.baratosDesdeTecho >= 32 then
+          st.baratosDesdeTecho = 0
+          st.sliceTecho = math.min(SLICE_BYTES_MAX,
+            (st.sliceTecho or SLICE_BYTES_MAX) + 16 * 1024)
         end
+        if cur < st.sliceTecho then
+          st.sliceBytes = math.min(st.sliceTecho, cur * 2)
+        end
+      elseif sliceMs > 2 and cur > 16 * 1024 then
+        st.baratosDesdeTecho = 0
+        st.sliceTecho = math.max(16 * 1024, math.floor(cur / 2))
+        st.sliceBytes = math.max(16 * 1024, math.floor(cur / 4))
       end
       if sliceMs > st.msWorstSlice then st.msWorstSlice = sliceMs end
       if done then finished = finished + 1 end
@@ -818,6 +886,11 @@ function GpuUpload.stats(modId)
     poolHits = st and st.poolHits or 0,
     poolMisses = st and st.poolMisses or 0,
     preemptions = st and st.preemptions or 0,
+    sliceBytes = st and st.sliceBytes or SLICE_BYTES,
+    sliceTecho = st and st.sliceTecho or SLICE_BYTES_MAX,
+    sliceMsEma = st and st.sliceMsEma or 0,
+    pasosDiferidos = st and st.pasosDiferidos or 0,
+    conversiones = st and st.conversiones or 0,
     queuedVisible = 0, queuedNeighbor = 0, queuedPrefetch = 0,
   }
   if st then
