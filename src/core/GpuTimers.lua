@@ -553,7 +553,7 @@ function GpuTimers.stats()
       fotogramas = f.fotogramas or 0,
       fotogramasMuestreados =
         estado.fotogramasMuestreadosVentana or 0,
-      maxMs = f.max, maxSegMs = f.max }
+      maxMs = f.max, maxSegMs = f.max, ceros = f.ceros or 0 }
   end
   return { disponible = estado.listo, motivo = estado.motivo,
     fases = fases, pendientes = #estado.pendientes - estado.cabeza + 1,

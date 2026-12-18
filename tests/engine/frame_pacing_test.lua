@@ -269,6 +269,8 @@ restoStats = FramePacing.stats().resto
 eq(restoStats.perdidosATiempo, 1,
   "resto: vblank perdido llegando a tiempo (fase 12,65 < 16,7)")
 eq(restoStats.perdidosTarde, 0, "resto: sigue ninguno llegando tarde")
+eq(restoStats.lostPresentFrames, 1,
+  "vblanks: a tiempo se agrega como present/GPU/compositor")
 
 -- Llegando tarde: fase por encima del presupuesto e intervalo de dos
 -- presupuestos cuenta como perdido tarde, no a tiempo.
@@ -287,6 +289,51 @@ FramePacing.noteRestoPresent(200.0534, 200.0544)
 restoStats = FramePacing.stats().resto
 eq(restoStats.perdidosTarde, 1, "resto: vblank perdido llegando tarde")
 eq(restoStats.perdidosATiempo, 0, "resto: ninguno a tiempo llegando tarde")
+eq(restoStats.lostWorkFrames, 1,
+  "vblanks: tarde con update+dibujo sobre presupuesto = trabajo")
+eq(restoStats.lostWaitFrames, 0,
+  "vblanks: trabajo no se cuenta como espera antes")
+local vblankLine = FramePacing.stats().vblankLine
+check(vblankLine ~= nil
+  and vblankLine:find("[vblanks]", 1, true) ~= nil
+  and vblankLine:find("causa(trabajo=1f/1v", 1, true) ~= nil
+  and vblankLine:find("gpuEscenaSpan=sin-dato", 1, true) ~= nil,
+  "vblanks: una línea agregada con causa y GPU sin dato nombrada")
+
+-- Llegando tarde con trabajo dentro del presupuesto: la fase se
+-- perdió antes de update (sleep/eventos/GC/tras present), no en
+-- trabajo ni en present. Sin esta separación todo era "tarde".
+FramePacing.reset()
+FramePacing.noteWork(0.010)
+FramePacing.noteRestoUpdate(200, 200.005, true)
+FramePacing.noteRestoDraw(200.005, 200.010)
+FramePacing.noteRestoPresent(200.010, 200.011)
+FramePacing.plan({
+  paced = true, visible = true, cap = 60, hz = 60, vsyncOn = true,
+  gated = true, now = 200.011, presentEnd = 200.011,
+})
+FramePacing.noteRestoUpdate(200.021, 200.026, true)
+FramePacing.noteRestoDraw(200.026, 200.031)
+FramePacing.noteRestoPresent(200.031, 200.0444)
+restoStats = FramePacing.stats().resto
+eq(restoStats.lostWaitFrames, 1,
+  "vblanks: tarde con trabajo dentro = espera antes")
+eq(restoStats.lostWorkFrames, 0,
+  "vblanks: espera antes no culpa al trabajo")
+eq(restoStats.lostPresentFrames, 0,
+  "vblanks: espera antes no culpa a present/GPU")
+check(FramePacing.stats().vblankLine:find(
+  "esperaAntes=1f/1v", 1, true) ~= nil,
+  "vblanks: la línea agregada nombra esperaAntes")
+
+-- Clasificador directo: present solo si se llegó a tiempo;
+-- sin pérdida no hay causa que inventar.
+local cause, lost = FramePacing.classifyLostVblank(33.4, 12, 16.7, 10)
+eq(cause, "present", "vblanks: a tiempo = present/GPU/compositor")
+eq(lost, 1, "vblanks: dos presupuestos = un vblank perdido")
+cause, lost = FramePacing.classifyLostVblank(16.7, 12, 16.7, 10)
+eq(cause, nil, "vblanks: sin pérdida no hay causa")
+eq(lost, 0, "vblanks: sin pérdida cero vblanks")
 
 -- Fuera de juego (lanzador) no se cuenta y la cadena se corta: el
 -- hueco hasta el primer fotograma de juego no es resto.
