@@ -115,7 +115,12 @@ function ManagerState.resolveToggle(mods, id, want, enabledSet)
     if not root then r.alsoEnable[#r.alsoEnable + 1] = mid end
     local m = mods[mid]
     if not m then return end
-    if m.game_version and not Semver.satisfies(Version.engine, m.game_version) then
+    -- Mismo criterio que Loader:_validateManifest: el placeholder dev
+    -- 0.0.0-dev no es una afirmacion de compatibilidad; sin esto el
+    -- manager bloqueaba en el checkout mods que el loader si carga.
+    if m.game_version
+        and not Version.engine:match("^0%.0%.0%-")
+        and not Semver.satisfies(Version.engine, m.game_version) then
       r.badVersion[#r.badVersion + 1] =
         { id = mid, need = m.game_version, got = Version.engine, engine = true }
     end

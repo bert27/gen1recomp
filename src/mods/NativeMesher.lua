@@ -616,6 +616,18 @@ local function checkLib()
   return okLib
 end
 
+-- Simbolos aditivos (misma VERSION 0.3.0, dylib mas vieja): acceder a un
+-- simbolo ausente por FFI lanza error, no devuelve nil. Sin sonda, el
+-- contrato nil/false+motivo se rompia con una excepcion al mod en vez de
+-- degradar a su camino Lua (tm_draw_batch_compact ya se sondeaba asi).
+local function simbolo(lib, nombre)
+  local ok, fn = pcall(function() return lib[nombre] end)
+  if ok and fn ~= nil then return fn end
+  return nil, "dylib sin " .. nombre
+    .. " (anterior a ese simbolo, misma version "
+    .. NativeMesher.VERSION .. ")"
+end
+
 -- Caché débil de plantillas de árboles aplanadas (se construye una sola vez por variante).
 local _tplCache = setmetatable({}, { __mode = "k" })
 local _boundsOut = nil
@@ -832,6 +844,8 @@ end
 local function scanChunkBounds(bytes, nQuads, pad, offsetBytes)
   local okLib, err = checkLib()
   if not okLib then return nil, err end
+  local _, symErr = simbolo(okLib, "tm_scan_chunk_bounds")
+  if symErr then return nil, symErr end
   if not enteroPos(nQuads) then
     return nil, "nQuads inválido"
   end
@@ -972,6 +986,8 @@ end
 local function evalPoseBind(model, animIndex, frameA, frameB, alpha, moveBreak, rotBreak, outDrawFlat, outPivotFlat)
   local okLib, err = checkLib()
   if not okLib then return false, err end
+  local _, symErr = simbolo(okLib, "tm_eval_pose_bind")
+  if symErr then return false, symErr end
   if type(model) ~= "table" or type(outDrawFlat) ~= "table" or type(outPivotFlat) ~= "table" then
     return false, "argumentos inválidos"
   end
@@ -1076,6 +1092,8 @@ end
 local function skinPartVerts(prim, matsFlat, pivotsFlat, hidden, root, skipNorm, vptr, outVisible)
   local okLib, err = checkLib()
   if not okLib then return false, err end
+  local _, symErr = simbolo(okLib, "tm_skin_part_verts")
+  if symErr then return false, symErr end
   if type(prim) ~= "table" or type(matsFlat) ~= "table"
       or type(pivotsFlat) ~= "table" or vptr == nil then
     return false, "argumentos inválidos"
@@ -1145,6 +1163,8 @@ local _cullBoxBuf = nil
 local function frustumCullAabbs(chunks, planes, box, ox, oy, oz, margin, yMin, outFlags)
   local okLib, err = checkLib()
   if not okLib then return false, err end
+  local _, symErr = simbolo(okLib, "tm_frustum_cull_aabbs")
+  if symErr then return false, symErr end
   local nc = type(chunks) == "table" and #chunks or 0
   if nc == 0 then return true end
   local ffi = ffiOf()
@@ -1198,6 +1218,8 @@ local _packMatBuf, _packMatCap = nil, 0
 local function packInstanceMatrices(matrices, vertsPtr, n)
   local okLib, err = checkLib()
   if not okLib then return false, err end
+  local _, symErr = simbolo(okLib, "tm_pack_instance_matrices")
+  if symErr then return false, symErr end
   local count = n or (type(matrices) == "table" and #matrices or 0)
   if type(matrices) ~= "table" or not enteroPos(count)
       or vertsPtr == nil then
@@ -2108,6 +2130,12 @@ local function resolveFlat(flat, rect, opts)
         heights[ci], beds[ci] = R.f32(), R.f32()
         local sh, cl = R.i32(), R.f32()
         R.u16()
+        if proto > nProto then
+          error("TSF1 proto fuera de rango: " .. proto, 0)
+        end
+        if run > nRun then
+          error("TSF1 run fuera de rango: " .. run, 0)
+        end
         if proto > 0 then S.shapeAt[k] = protos[proto] end
         if run > 0 then S.runs[k] = runs[run] end
         if tile >= 0 then S.tileAt[k] = tile end
@@ -2121,14 +2149,20 @@ local function resolveFlat(flat, rect, opts)
         if spanTile >= 0 then spans[k] = spanTile end
       end
     end
+    if spanProto > nProto then
+      error("TSF1 spanProto fuera de rango: " .. spanProto, 0)
+    end
     if ver == 2 then
       local trailer = flat:sub(R.pos())
-      if trailer:sub(1, 4) ~= "TSX1" then
-        error("TSF1 v2 sin trailer TSX1", 0)
+      if trailer:sub(1, 4) ~= "TSX1" or #trailer < 14 then
+        error("TSF1 v2 sin trailer TSX1 completo", 0)
       end
       -- totalLen del trailer: tras magic+ver+flags+identidad
       local idLen = trailer:byte(9) + trailer:byte(10) * 256
       local tp = 11 + idLen
+      if tp + 3 > #trailer then
+        error("TSX1 identidad truncada", 0)
+      end
       local total = trailer:byte(tp) + trailer:byte(tp + 1) * 256
         + trailer:byte(tp + 2) * 65536 + trailer:byte(tp + 3) * 16777216
       if total ~= #trailer then
@@ -2220,6 +2254,8 @@ local MAX_SHUFFLE_BYTES = 64 * 1024 * 1024
 local function shuffleColumns(data, stride, inverse)
   local okLib, why = checkLib()
   if not okLib then return nil, why end
+  local _, symErr = simbolo(okLib, "tm_shuffle_columns")
+  if symErr then return nil, symErr end
   if type(data) ~= "string" then return nil, "shuffleColumns: cadena esperada" end
   if #data > MAX_SHUFFLE_BYTES then return nil, "shuffleColumns: marco enorme" end
   stride = math.floor(tonumber(stride) or 0)

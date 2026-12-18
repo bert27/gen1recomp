@@ -219,6 +219,11 @@ end
 Importers.fs = persistFs
 
 local function decode(bytes, chunkName)
+  -- Un manifiesto de pack es dato, no codigo: bytecode LuaJIT puede
+  -- escapar de un entorno vacio (mismo criterio que Sandbox.evalData).
+  if type(bytes) == "string" and bytes:sub(1, 1) == "\27" then
+    return nil, "pack data must be Lua source, not bytecode"
+  end
   local loader = loadstring or load
   local chunk, err = loader(bytes, "@" .. chunkName)
   if not chunk then return nil, err end

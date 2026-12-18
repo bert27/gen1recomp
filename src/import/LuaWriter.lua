@@ -46,7 +46,10 @@ local function sortedKeys(value)
   local keys = {}
   for key in pairs(value) do keys[#keys + 1] = key end
   table.sort(keys, function(a, b)
-    if type(a) == type(b) then return a < b end
+    if type(a) == type(b) then
+      if type(a) == "boolean" then return (a and 1 or 0) < (b and 1 or 0) end
+      return a < b
+    end
     return type(a) == "number"
   end)
   return keys
@@ -55,12 +58,31 @@ end
 local function encode(value, indent, seen)
   local kind = type(value)
   if value == nil then return "nil" end
-  if kind == "boolean" or kind == "number" then return tostring(value) end
+  if kind == "number" then
+    -- "inf"/"nan" al releer con load() son globales nil: el valor se
+    -- perdia en silencio (o explotaba con -nan). Fallar al escribir.
+    if value ~= value or value == math.huge or value == -math.huge then
+      error("cannot serialize non-finite number")
+    end
+    return tostring(value)
+  end
+  if kind == "boolean" then return tostring(value) end
   if kind == "string" then return quote(value) end
   if kind ~= "table" then
     error("cannot serialize " .. kind)
   end
   if seen[value] then error("cannot serialize a cyclic table") end
+  if indent > 256 then error("cannot serialize table nested deeper than 256") end
+  for key in pairs(value) do
+    local tk = type(key)
+    if tk ~= "string" and tk ~= "number" and tk ~= "boolean" then
+      error("cannot serialize " .. tk .. " table key")
+    end
+    if tk == "number" and (key ~= key or key == math.huge
+        or key == -math.huge) then
+      error("cannot serialize non-finite number table key")
+    end
+  end
   seen[value] = true
 
   local pad = string.rep("  ", indent)

@@ -637,7 +637,9 @@ function Loader:_discover()
   local roots = { "mods" }
   for _, root in ipairs(roots) do
     if self.fs.getInfo(root) then
-      for _, name in ipairs(self.fs.getDirectoryItems(root)) do
+      local names = self.fs.getDirectoryItems(root) or {}
+      table.sort(names) -- id duplicado: gana siempre la misma carpeta
+      for _, name in ipairs(names) do
         local path = root .. "/" .. name
         local info = self.fs.getInfo(path)
         -- a dev-linked mod dir (ln -s) reports type "symlink" even with
