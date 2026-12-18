@@ -1489,8 +1489,11 @@ end
 -- Persist options.lua only (Options menu / hotkeys 2-5).  Keeps settings
 -- across New Game without touching the progress save.
 function Game:writeOptions()
-  if not (self.save and self.save.options) then return end
-  SaveData.saveLiveOptions(self.save)
+  if not (self.save and self.save.options) then return nil end
+  -- [falsos-verdes] Devolver el resultado real: SaveData ya
+  -- verifica la escritura y devuelve nil si no aterrizo; antes
+  -- se descartaba y el llamante daba las opciones por guardadas.
+  return SaveData.saveLiveOptions(self.save)
 end
 
 -- sounds menus and the overworld play first and most often

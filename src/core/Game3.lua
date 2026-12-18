@@ -374,9 +374,14 @@ function Game3:adoptSave(session, seedBuckets)
 end
 
 function Game3:writeOptions()
-  if type(self.options) ~= "table" then return end
+  if type(self.options) ~= "table" then return nil end
   local write = SaveData.saveSessionOptions or SaveData.saveOptions
-  if write then pcall(write, self.options) end
+  if not write then return nil, "sin SaveData.saveSessionOptions/saveOptions" end
+  -- [falsos-verdes] Devolver el resultado real en vez de
+  -- tragarlo con pcall suelto.
+  local ok, res = pcall(write, self.options)
+  if not ok then return nil, res end
+  return res
 end
 Game3.persistOptions = Game3.writeOptions
 

@@ -2216,6 +2216,15 @@ COVERAGE["src.world.WorldAPI"] = {
 
 local spriteOverrides = { front = {}, back = {} }
 local imageCache = {}
+-- [falsos-verdes] imageCache/iconCache=false eran permanentes:
+-- un sprite/icono que fallaba una vez (assets aun sin montar,
+-- GPU ocupada) quedaba vanilla toda la sesion. Cache negativa
+-- con caducidad y re-sondeo; el motivo ya iba por warnOnce.
+local imageRetryAt, iconRetryAt = {}, {}
+local NEG_RETRY_SECONDS = 5
+local function negClock()
+  return love and love.timer and love.timer.getTime and love.timer.getTime() or os.clock()
+end
 local wrappedModules = setmetatable({}, { __mode = "k" })
 local reloadRegistered = setmetatable({}, { __mode = "k" })
 
@@ -2237,12 +2246,20 @@ end
 
 local function centredEntry(path)
   local hit = imageCache[path]
-  if hit ~= nil then return hit or nil end
+  if hit ~= nil then
+    if hit ~= false then return hit end
+    if negClock() < (imageRetryAt[path] or 0) then return nil end
+    imageCache[path] = nil -- caduco: re-sondear
+  end
   local data = readImageData(path)
   if not (data and love.graphics and love.graphics.newImage) then
     warnOnce("sprite." .. tostring(path),
-      "[gen3] sprite override %s could not be loaded", tostring(path))
+      "[gen3] sprite override %s could not be loaded (%s); re-sondeo en %ds",
+      tostring(path),
+      data and "sin love.graphics.newImage" or "sin ImageData en Assets/newImageData",
+      NEG_RETRY_SECONDS)
     imageCache[path] = false
+    imageRetryAt[path] = negClock() + NEG_RETRY_SECONDS
     return nil
   end
   local w, h = data:getDimensions()
@@ -2256,10 +2273,19 @@ local function centredEntry(path)
     local dy = math.floor((64 - ch) / 2)
     out:paste(data, dx, dy, sx, sy, cw, ch)
   end
-  local image = love.graphics.newImage(out)
+  local okImg, image = pcall(love.graphics.newImage, out)
+  if not okImg or not image then
+    warnOnce("sprite.gpu." .. tostring(path),
+      "[gen3] sprite override %s no subio a GPU: %s; re-sondeo en %ds",
+      tostring(path), tostring(image), NEG_RETRY_SECONDS)
+    imageCache[path] = false
+    imageRetryAt[path] = negClock() + NEG_RETRY_SECONDS
+    return nil
+  end
   if image.setFilter then image:setFilter("nearest", "nearest") end
   hit = { image = image, w = 64, h = 64, path = path }
   imageCache[path] = hit
+  imageRetryAt[path] = nil
   return hit
 end
 
@@ -2308,19 +2334,35 @@ end
 
 local function iconEntry(path)
   local hit = iconCache[path]
-  if hit ~= nil then return hit or nil end
+  if hit ~= nil then
+    if hit ~= false then return hit end
+    if negClock() < (iconRetryAt[path] or 0) then return nil end
+    iconCache[path] = nil -- caduco: re-sondear
+  end
   local data = readImageData(path)
   if not (data and love.graphics and love.graphics.newImage) then
     warnOnce("icon." .. tostring(path),
-      "[gen3] icon override %s could not be loaded", tostring(path))
+      "[gen3] icon override %s could not be loaded (%s); re-sondeo en %ds",
+      tostring(path),
+      data and "sin love.graphics.newImage" or "sin ImageData en Assets/newImageData",
+      NEG_RETRY_SECONDS)
     iconCache[path] = false
+    iconRetryAt[path] = negClock() + NEG_RETRY_SECONDS
     return nil
   end
   local iw, ih = data:getDimensions()
   local w = math.min(iw, 32)
   local h = (ih >= w * 2) and math.floor(ih / 2) or ih
   local frames = math.max(1, math.floor(ih / h))
-  local image = love.graphics.newImage(data)
+  local okImg, image = pcall(love.graphics.newImage, data)
+  if not okImg or not image then
+    warnOnce("icon.gpu." .. tostring(path),
+      "[gen3] icon override %s no subio a GPU: %s; re-sondeo en %ds",
+      tostring(path), tostring(image), NEG_RETRY_SECONDS)
+    iconCache[path] = false
+    iconRetryAt[path] = negClock() + NEG_RETRY_SECONDS
+    return nil
+  end
   if image.setFilter then image:setFilter("nearest", "nearest") end
   local quads = {}
   for f = 0, frames - 1 do quads[f] = love.graphics.newQuad(0, f * h, w, h, iw, ih) end
@@ -2328,6 +2370,7 @@ local function iconEntry(path)
   hit = { image = image, w = w, h = h, sheetH = ih, frames = frames, quads = quads,
           path = path }
   iconCache[path] = hit
+  iconRetryAt[path] = nil
   return hit
 end
 
@@ -2531,6 +2574,7 @@ function Gen3Compat.applyMerged(game)
   if game then lastGame = game end
   imageCache = {}
   iconCache = {}
+  imageRetryAt, iconRetryAt = {}, {}
   for key in pairs(recordCache) do recordCache[key] = nil end
   local okM, Moves = pcall(rawRequire, "src.core.game3.battle.moves")
   if okM and type(Moves) == "table" and type(Moves.onReload) == "function"

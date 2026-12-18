@@ -605,7 +605,11 @@ local function maybeLogStats()
   -- nombra gpuMs por fase o el motivo de no-disponible.
   local gpu = gpuTimers()
   if gpu and gpu.lineaLog then
-    local linea = gpu.lineaLog()
+    -- Intervalo present medio (EMA) de la misma ventana: la
+    -- guardia de suma de GpuTimers lo usa para nombrar si el
+    -- span de fases no puede ser exclusivo en este driver.
+    local linea = gpu.lineaLog(state.intervalEma
+      and state.intervalEma * 1000 or nil)
     if linea then logLine(linea) end
   end
 end

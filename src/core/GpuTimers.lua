@@ -6,11 +6,21 @@
 -- GL_TIMESTAMP = 0, latcheado sin medir. El driver OpenGL de
 -- Apple no da marcas absolutas pero sí GL_TIME_ELAPSED
 -- (glBeginQuery/glEndQuery): si TIMESTAMP bits=0 se cambia a
--- elapsed, misma lectura diferida. En AMBOS modos una pila
--- suspende la fase exterior (cierra su segmento) y la reanuda
--- al salir la interior: cada fase suma su tiempo EXCLUSIVO,
--- sin doble conteo (terreno no incluye edificios ni proxy;
--- dibujo no incluye las fases del mod) y sin perder segmentos.
+-- elapsed, misma lectura diferida.
+-- [falsos-verdes] Rotacion (present-gpu 3.1): en cada
+-- fotograma muestreado solo se abre la query de UNA fase,
+-- rotando por ORDEN_LOG; las demas begin/end mantienen la
+-- pila sin query. Antes ~10 queries elapsed anidadas con
+-- suspender/reanudar sumaban el doble del intervalo en este
+-- driver (141922): el span carga huecos de envio/cola y la
+-- atribucion migraba de fase. Con una sola query activa el
+-- span de la fase del turno no compite con las demas marcas.
+-- Cuando el turno es personajes se emite antes una sonda
+-- vacia (personajes-vacio, begin/end sin draws): si marca
+-- >1 ms, el span carga backlog de entrada, no draws.
+-- La media divide por fotogramasMuestreados/#ORDEN_LOG (cada
+-- fase tiene turno 1 de cada 12 muestreados), no por todos
+-- los muestreados, que la infravaloraria 12 veces.
 -- Marcas GL_TIMESTAMP (glQueryCounter) al entrar/salir de cada
 -- segmento: el resultado se lee SOLO con
 -- GL_QUERY_RESULT_AVAILABLE, en poll() tras present; leer sin
@@ -75,6 +85,7 @@ local function nuevoEstado()
     erroresLectura = 0, ultimoErrorLectura = nil,
     bitsContador = nil, marcasCero = 0, marcasPositivas = 0,
     modo = nil, bitsElapsed = nil, pila = {}, -- elapsed
+    emptyProbes = 0,
     ultimoDisponible = -1, -- crudo de la última cabeza (-1: sin leer)
   }
 end
@@ -283,7 +294,7 @@ end
 -- abierto mientras corre la interior: tiempo exclusivo.
 local function cierraSegmento()
   local cima = estado.pila[#estado.pila]
-  if not cima then return end
+  if not cima or cima.noQuery then return end
   if estado.modo == "elapsed" then
     if not cima.id then return end
     local id = cima.id
@@ -315,7 +326,7 @@ local function cierraSegmento()
 end
 local function abreSegmento()
   local cima = estado.pila[#estado.pila]
-  if not cima or cima.id or cima.ini then return end
+  if not cima or cima.noQuery or cima.id or cima.ini then return end
   if estado.modo == "elapsed" then
     local id = table.remove(estado.pool)
     if not id then
@@ -335,9 +346,57 @@ local function abreSegmento()
     estado.descartadas = estado.descartadas + 1
   end
 end
---- Marca el inicio de una fase. Anidar fases distintas es
---- válido y exclusivo: la exterior se suspende y se reanuda
---- al salir la interior, en elapsed y en timestamp.
+-- Fase con turno en este fotograma muestreado.
+local function phaseOfTurn()
+  local idx = math.floor(estado.fotograma / MUESTREO_CADA)
+    % #ORDEN_LOG + 1
+  return ORDEN_LOG[idx]
+end
+
+-- Sonda vacia: begin/end sin draws justo antes de personajes.
+-- Mide el backlog/espera de entrada que el span de personajes
+-- cargaria sin haber dibujado nada.
+local function emptyProbe()
+  if not faseDe("personajes-vacio") then
+    estado.descartadas = estado.descartadas + 1
+    return
+  end
+  if estado.modo == "elapsed" then
+    local id = table.remove(estado.pool)
+    if not id then
+      estado.descartadas = estado.descartadas + 1
+      return
+    end
+    if not pcall(estado.gl.beginQuery, GL_TIME_ELAPSED, id) then
+      estado.pool[#estado.pool + 1] = id
+      estado.descartadas = estado.descartadas + 1
+      return
+    end
+    if not pcall(estado.gl.endQuery, GL_TIME_ELAPSED) then
+      estado.descartadas = estado.descartadas + 1
+      return
+    end
+    estado.pendientes[#estado.pendientes + 1] =
+      { nombre = "personajes-vacio", ini = id, fin = id,
+        elapsed = true, fotograma = estado.fotograma }
+  else
+    local ini = marca()
+    local fin = ini and marca() or nil
+    if not fin then
+      if ini then estado.pool[#estado.pool + 1] = ini end
+      estado.descartadas = estado.descartadas + 1
+      return
+    end
+    estado.pendientes[#estado.pendientes + 1] =
+      { nombre = "personajes-vacio", ini = ini, fin = fin,
+        fotograma = estado.fotograma }
+  end
+  estado.emptyProbes = estado.emptyProbes + 1
+end
+
+--- Marca el inicio de una fase. Solo la fase del turno abre
+--- query en el fotograma muestreado; las demas mantienen la
+--- pila sin query para que el cierre LIFO siga alineado.
 function GpuTimers.beginPhase(nombre)
   if not nombreValido(nombre) then return end
   -- Muestreo ANTES de inicializar: en fotogramas no muestreados
@@ -348,6 +407,11 @@ function GpuTimers.beginPhase(nombre)
     estado.descartadas = estado.descartadas + 1
     return
   end
+  if nombre ~= phaseOfTurn() then
+    estado.pila[#estado.pila + 1] = { nombre = nombre, noQuery = true }
+    return
+  end
+  if nombre == "personajes" then emptyProbe() end
   cierraSegmento() -- suspende la exterior, si la hay
   estado.pila[#estado.pila + 1] = { nombre = nombre }
   abreSegmento()
@@ -544,9 +608,10 @@ function GpuTimers.stats()
   local fases = {}
   for _, nombre in ipairs(estado.orden) do
     local f = estado.fases[nombre]
+    -- Denominador de rotacion: cada fase tiene turno 1 de cada
+    -- #ORDEN_LOG fotogramas muestreados.
     local denom = math.max(1,
-      estado.fotogramasMuestreadosVentana or 0,
-      f.fotogramas or 0)
+      (estado.fotogramasMuestreadosVentana or 0) / #ORDEN_LOG)
     fases[nombre] = {
       mediaMs = f.n > 0 and f.suma / denom or nil,
       n = f.n, segmentos = f.n,
@@ -568,6 +633,8 @@ function GpuTimers.stats()
     modo = estado.modo, bitsElapsed = estado.bitsElapsed,
     marcasCero = estado.marcasCero,
     marcasPositivas = estado.marcasPositivas,
+    emptyProbes = estado.emptyProbes,
+    phaseOfTurn = phaseOfTurn(),
     edadCabeza = estado.pendientes[estado.cabeza]
       and (estado.fotograma
         - (estado.pendientes[estado.cabeza].fotograma or 0))
@@ -575,7 +642,7 @@ function GpuTimers.stats()
 end
 --- Línea [gpu] para ritmo.log y reinicia la ventana. Sin
 --- muestras de una fase sale sin-dato, nunca 0 inventado.
-function GpuTimers.lineaLog()
+function GpuTimers.lineaLog(intervaloPresentMs)
   if not estado.listo then
     inicializar()
     if not estado.listo then
@@ -601,6 +668,9 @@ function GpuTimers.lineaLog()
   local nombresLog = {}
   for _, nombre in ipairs(ORDEN_LOG) do
     nombresLog[#nombresLog + 1] = nombre
+    if nombre == "personajes" and estado.fases["personajes-vacio"] then
+      nombresLog[#nombresLog + 1] = "personajes-vacio"
+    end
   end
   for _, nombre in ipairs(estado.orden) do
     if not EN_ORDEN_LOG[nombre] then
@@ -617,12 +687,15 @@ function GpuTimers.lineaLog()
       -- marcas a cero se nombran para que un ms bajo no se
       -- lea como GPU rapida sin mas.
       local denom = math.max(1,
-        estado.fotogramasMuestreadosVentana or 0,
-        f.fotogramas or 0)
-      sumaFasesMsF = sumaFasesMsF + f.suma / denom
+        (estado.fotogramasMuestreadosVentana or 0) / #ORDEN_LOG)
+      -- La sonda vacia es diagnostico de backlog, no una fase
+      -- del fotograma: no suma en sumaFases.
+      if nombre ~= "personajes-vacio" then
+        sumaFasesMsF = sumaFasesMsF + f.suma / denom
+      end
       partes[#partes + 1] =
-        ("%s=%.2fms/f(fotogramas=%d seg=%d maxSeg=%.2f ceros=%d)")
-        :format(nombre, f.suma / denom, denom, f.n, f.max,
+        ("%s=%.2fms/f(muestras=%d seg=%d maxSeg=%.2f ceros=%d)")
+        :format(nombre, f.suma / denom, f.fotogramas or 0, f.n, f.max,
           f.ceros or 0)
     elseif f and f.n > 0 then
       partes[#partes + 1] = nombre
@@ -651,6 +724,8 @@ function GpuTimers.lineaLog()
     .. "intentos=%d modo=%s bitsContador=%s bitsElapsed=%s marcasCeroVentana=%d "
     .. "marcasPositivasVentana=%d muestreo=1/%d "
     .. "fotogramasMuestreados=%d sumaFases=%.2fms/f "
+    .. "rotacion=1-fase/%d-muestreados sondasVaciasVentana=%d "
+    .. "intervaloPresent=%s veredicto=%s "
      -- [falsos-verdes] Demostrado en sesion 141922: la suma de
      -- fases (43,8-47,5) doblaba el intervalo (24,8-27,0); el span
      -- elapsed incluye huecos de envio/cola en este driver y NO es
@@ -669,13 +744,22 @@ function GpuTimers.lineaLog()
       tostring(estado.modo), tostring(estado.bitsContador),
       tostring(estado.bitsElapsed), ceroVentana,
       positivasVentana, MUESTREO_CADA,
-      estado.fotogramasMuestreadosVentana or 0, sumaFasesMsF)
+      estado.fotogramasMuestreadosVentana or 0, sumaFasesMsF,
+      #ORDEN_LOG,
+      estado.emptyProbes - (prev.emptyProbes or 0),
+      intervaloPresentMs
+        and ("%.2fms/f"):format(intervaloPresentMs) or "sin-dato",
+      (not intervaloPresentMs) and "sin-intervalo-present"
+        or (sumaFasesMsF > 1.2 * intervaloPresentMs
+          and "span-no-exclusivo-en-driver-no-ordenar-cuellos"
+          or "suma-dentro-del-intervalo"))
   estado._logPrevio = { leidas = estado.leidas,
     polls = estado.polls, descartadas = estado.descartadas,
     descartadasCabeza = estado.descartadasCabeza,
     disjuntas = estado.disjuntas,
     marcasCero = estado.marcasCero,
     marcasPositivas = estado.marcasPositivas,
+    emptyProbes = estado.emptyProbes,
     erroresLectura = estado.erroresLectura }
   estado.fotogramasMuestreadosVentana = 0
   if estado.erroresLectura > 0 then
