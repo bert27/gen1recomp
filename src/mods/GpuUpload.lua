@@ -741,10 +741,23 @@ end
 --- menos un trozo si hay trabajo: sin eso, un presupuesto ridiculo
 --- dejaria lo visible sin subir para siempre. Devuelve ms gastados y
 --- trabajos terminados en esta llamada.
-function GpuUpload.pump(budgetMs)
+-- opts.estricto (bombeo en solape antes de present): si el
+-- trozo medio ya medido no cabe en el presupuesto, no se
+-- empieza ni el primer trozo. Sin esto el primer trozo corre
+-- siempre (progreso garantizado) y un trozo atómico de
+-- sincronización con la cola GPU llena (12-34 ms en el
+-- episodio proxy) empujaba present un vblank entero. El
+-- progreso sigue garantizado fuera del solape: pumpSlack
+-- tras present y uploadNow llaman sin estricto.
+function GpuUpload.pump(budgetMs, opts)
   if not GpuUpload.hasWork() then return 0, 0 end
   if not GpuUpload.available() then return 0, 0 end
   local st = ensureState()
+  if opts and opts.estricto and st.sliceMsEma
+      and st.sliceMsEma > math.max(0, tonumber(budgetMs) or 0) then
+    st.pasosDiferidos = st.pasosDiferidos + 1
+    return 0, 0
+  end
   -- Preempción por clase: la cola ordena por clase/prioridad
   -- (jobLess), pero el trabajo en curso nunca cedía: un visible
   -- enviado mientras un prefetch grande estaba a medias esperaba

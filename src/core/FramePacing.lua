@@ -440,17 +440,47 @@ local function logLine(line)
           and "; sesión anterior en ritmo-anterior.log" or "")
         .. ") ---"
     end
+    local primera = #state.logBuffer == 1
     state.logBuffer[#state.logBuffer + 1] = line
-    while #state.logBuffer > LOG_MAX_LINES do
-      table.remove(state.logBuffer, 2) -- el marcador no se cae
-    end
-    if love.filesystem.write then
+    -- Escritura incremental: reescribir el buffer entero (hasta
+    -- 240 líneas) en cada logLine era 4 reescrituras completas
+    -- en el mismo fotograma cada 300 (resto + resumen +
+    -- gc-solape + gpu), dentro del wrapper de present/plan y
+    -- empujando el fotograma siguiente. La primera línea
+    -- trunca con write (marcador + línea, como siempre); las
+    -- demás van por append de una línea, con fallback a la
+    -- reescritura entera si append falla o devuelve falso
+    -- (el fallo [cap-1718] no vuelve: append roto = write).
+    -- El recorte a LOG_MAX_LINES se hace por lotes: al pasar
+    -- de LOG_MAX_LINES+60 se reescribe una vez recortado, no
+    -- en cada línea.
+    if primera and love.filesystem.write then
       love.filesystem.write("logs/ritmo.log",
         table.concat(state.logBuffer, "\n") .. "\n")
-    else
-      -- Sin write no se puede truncar: append como antes, y la
-      -- mezcla de sesiones queda como límite nombrado.
-      love.filesystem.append("logs/ritmo.log", line .. "\n")
+    elseif #state.logBuffer > LOG_MAX_LINES + 60
+        and love.filesystem.write then
+      while #state.logBuffer > LOG_MAX_LINES do
+        table.remove(state.logBuffer, 2) -- el marcador no se cae
+      end
+      love.filesystem.write("logs/ritmo.log",
+        table.concat(state.logBuffer, "\n") .. "\n")
+    elseif love.filesystem.append then
+      local okAppend, resAppend = pcall(
+        love.filesystem.append, "logs/ritmo.log", line .. "\n")
+      if (not okAppend or resAppend == false)
+          and love.filesystem.write then
+        while #state.logBuffer > LOG_MAX_LINES do
+          table.remove(state.logBuffer, 2)
+        end
+        love.filesystem.write("logs/ritmo.log",
+          table.concat(state.logBuffer, "\n") .. "\n")
+      end
+    elseif love.filesystem.write then
+      while #state.logBuffer > LOG_MAX_LINES do
+        table.remove(state.logBuffer, 2)
+      end
+      love.filesystem.write("logs/ritmo.log",
+        table.concat(state.logBuffer, "\n") .. "\n")
     end
   end)
 end

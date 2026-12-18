@@ -1942,6 +1942,9 @@ do
     return a, b
   end
   local solapeCap, solapeHz, solapeGpuUpload
+  -- Tabla constante: pump estricto en solape sin asignar por
+  -- fotograma (ver GpuUpload.pump).
+  local pumpSolapeOpts = { estricto = true }
   function love.draw(...)
     FrameProfiler.push("draw")
     local restoInicio = restoClock()
@@ -2000,7 +2003,8 @@ do
         })
         if pumpMs > 0 then
           GpuTimers.beginPhase("subida")
-          gastadoPumpMs = solapeGpuUpload.pump(pumpMs) or 0
+          gastadoPumpMs = solapeGpuUpload.pump(pumpMs,
+            pumpSolapeOpts) or 0
           GpuTimers.endPhase("subida")
         end
       else

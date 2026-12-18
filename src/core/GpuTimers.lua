@@ -33,7 +33,12 @@ local GL_QUERY_RESULT_AVAILABLE, GL_GPU_DISJOINT = 0x8867, 0x8FBB
 local GL_QUERY_COUNTER_BITS = 0x8864
 local GL_TIME_ELAPSED = 0x88BF
 local POOL_QUERIES = 384 -- segmentos edificios/proxy incluidos
-local MAX_FASES, MAX_POLL, REINTENTOS_MAX = 16, 128, 12
+-- MAX_POLL acota las lecturas por poll() tras present: una
+-- hornada muestreada son ~20 segmentos; 128 solo se alcanzaba
+-- al descartar una cabeza atascada y leer todo el atraso de
+-- golpe en el fotograma que ya va tarde. 32 reparte el atraso
+-- entre polls (el log se retrasa un fotograma, nada visible).
+local MAX_FASES, MAX_POLL, REINTENTOS_MAX = 16, 32, 12
 -- Orden fijo del desglose en [gpu]: las seis fases que Yols
 -- pide ver siempre (sin-dato si no corrieron en la ventana),
 -- luego el resto registrado en su orden de llegada.

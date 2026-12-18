@@ -226,10 +226,20 @@ end
 -- el primer paso, con trozo mínimo: no pagar nunca deja la
 -- deuda al colector automático dentro del trabajo, peor).
 -- La guarda de admisión del solape usa el peor paso reciente
--- acotado a 3 ms y decayendo con pasos baratos, no el peor de
--- la sesión: con guarda monotónica de 5,42 ms el solape exigía
--- restante >= 6,22 ms y casi nunca entraba en régimen.
-local GUARDA_MAX_MS = 3.0
+-- acotado y decayendo con pasos baratos, no el peor de la
+-- sesión: con guarda monotónica de 5,42 ms el solape exigía
+-- restante >= 6,22 ms y casi nunca entraba en régimen. Pero el
+-- techo de 3 ms dejaba la guarda por debajo del paso atómico
+-- real (9-12 ms en casi todas las ventanas de la sesión
+-- 20261218_141922): tras un atómico, el solape volvía a
+-- entrar con restante de 3,8 ms y el siguiente atómico
+-- empujaba present un vblank entero. Techo 6 ms: tras un
+-- atómico solo entra con restante >= 6,8 ms (ventana ancha o
+-- dos periodos) y el decaimiento por paso barato lo reabre
+-- en pocos fotogramas; en ventana estrecha la deuda espera,
+-- que es justo para lo que la guarda existe.
+local GUARDA_MAX_MS = 6.0 -- techo de la guarda de admisión
+local ATOMICO_MS = 3.0 -- paso atómico: fuera de la EMA y enfriando
 function GcSolape.ejecutarPresupuesto(budgetMs, gc, clock)
   if not budgetMs or budgetMs <= 0 then return 0, false, 0 end
   local inicio = clock()
@@ -267,7 +277,7 @@ function GcSolape.ejecutarPresupuesto(budgetMs, gc, clock)
     -- pasos siguientes, justo cuando mas deuda hay. Fuera de
     -- la EMA, trozo a 1 y guarda acotada como siempre; la
     -- prediccion vuelve a mandar con el coste normal medido.
-    if pasoMs > GUARDA_MAX_MS then
+    if pasoMs > ATOMICO_MS then
       -- [picos-gc] Paso atomico: antes el trozo volvia a
       -- 128 KB en ~7 pasos baratos dentro del mismo
       -- fotograma y el siguiente tramo atomico se pagaba

@@ -45,138 +45,34 @@
 
 local Characters = {}
 local Validate = require("src.mods.DrawBatchValidate")
+local CharactersValidate = require("src.mods.DrawBatchCharactersValidate")
+local validate = CharactersValidate.validate
 local deps = nil -- costura de tests: { graphics = }
-local scratchUniforme, scratchEstado, scratchTextura = {}, {}, {}
+local scratchUniforme, scratchEstado = {}, {}
+-- Clave debil: reutilizar la entrada no retiene mallas liberadas.
+local scratchTextura = setmetatable({}, { __mode = "k" })
+-- Generacion del segmento en curso: las entradas de estado/textura
+-- del scratch se reutilizan entre segmentos (antes se limpiaban las
+-- claves y cada segmento asignaba una tabla por malla/estado).
+local scratchGen = 0
+
+-- Igualdad de valor de uniforme: la grabacion copia cada vector en
+-- su propia tabla, asi que la identidad nunca dedupaba vec2/vec4
+-- repetidos dentro del segmento y se reenviaban igual.
+local function valorUniformeIgual(a, b)
+  if a == b then return true end
+  if type(a) ~= "table" or type(b) ~= "table" or #a ~= #b then
+    return false
+  end
+  for i = 1, #a do
+    if a[i] ~= b[i] then return false end
+  end
+  return true
+end
 
 local function graphics()
   if deps and deps.graphics then return deps.graphics end
   return love and love.graphics or nil
-end
-
-local function released(v)
-  if (type(v) == "userdata" or type(v) == "table")
-      and type(v.isReleased) == "function" then
-    local ok, rel = pcall(v.isReleased, v)
-    return ok and rel == true
-  end
-  return false
-end
-
-local function isMesh(v)
-  return (type(v) == "userdata" or type(v) == "table")
-    and type(v.setDrawRange) == "function"
-    and type(v.setTexture) == "function"
-end
-
-local ESTADOS = { cull = true, profundidad = true, blend = true }
-
--- hasUniform por shader+nombre, cacheado con claves debiles:
--- la traduccion del mod cachea los segmentos y cada
--- reproduccion revalidaba cada uniforme llamando hasUniform
--- (sesion 105955: 9429 segmentos en 5 s en sombra). El
--- programa de un shader no cambia tras compilar; si el
--- shader se libera, la entrada muere con el (clave debil)
--- y el send fallaria como hoy, sin verde nuevo.
-local _hasUniformCache = setmetatable({}, { __mode = "k" })
-local function shaderHasUniform(sh, nombre)
-  local porNombre = _hasUniformCache[sh]
-  if not porNombre then
-    porNombre = {}
-    _hasUniformCache[sh] = porNombre
-  end
-  local tiene = porNombre[nombre]
-  if tiene == nil then
-    local ok, res = pcall(sh.hasUniform, sh, nombre)
-    -- Solo se cachea la respuesta firme; un error no se
-    -- congela como "no tiene" para la sesion.
-    if not ok then return nil end
-    tiene = res and true or false
-    porNombre[nombre] = tiene
-  end
-  return tiene
-end
-
-local function entero(v)
-  return type(v) == "number" and v >= 1
-    and v == math.floor(v) and v < math.huge end
--- Valida todo y marca uniformes omitidos (sin tocar estado).
-local function validate(lote)
-  local items = lote.items
-  if type(items) ~= "table" or #items < 1 then
-    return "lote-vacio"
-  end
-  if lote.instancias ~= nil and not entero(lote.instancias) then
-    return "instancias-invalidas"
-  end
-  local sh = lote.shader
-  local draws = 0
-  for i, item in ipairs(items) do
-    if type(item) ~= "table" then
-      return "item-" .. i .. "-invalido"
-    end
-    if item.tipo == "uniforme" then
-      if not sh or type(sh.send) ~= "function" then
-        return "sin-shader-en-lote"
-      end
-      if type(item.nombre) ~= "string" or item.nombre == "" then
-        return "uniforme-sin-nombre"
-      end
-      if item.valor == nil and item.fila == nil then
-        return "uniforme-sin-valor"
-      end
-      if item.fila ~= nil and type(item.fila) ~= "table" then
-        return "uniforme-fila-invalida"
-      end
-      item._omitir = nil
-      if type(sh.hasUniform) == "function" then
-        if shaderHasUniform(sh, item.nombre) == false then
-          item._omitir = true
-        end
-      end
-    elseif item.tipo == "textura" then
-      if not isMesh(item.mesh) then
-        return "item-" .. i .. "-sin-malla"
-      end
-      if Validate.releasedOnce(item.mesh, released) then
-        return "malla-liberada-en-lote"
-      end
-      if item.texture == nil
-          or (type(item.texture) ~= "userdata"
-            and type(item.texture) ~= "table")
-          or Validate.releasedOnce(item.texture, released) then
-        return "textura-liberada-en-lote"
-      end
-    elseif item.tipo == "estado" then
-      if not ESTADOS[item.nombre]
-          or type(item.a) ~= "string" then
-        return "estado-no-soportado"
-      end
-    elseif item.tipo == "dibujo" then
-      if not isMesh(item.mesh) then
-        return "item-" .. i .. "-sin-malla"
-      end
-      if Validate.releasedOnce(item.mesh, released) then
-        return "malla-liberada-en-lote"
-      end
-      if item.first ~= nil and not entero(item.first) then
-        return "rango-invalido-en-lote"
-      end
-      if item.count ~= nil and not entero(item.count) then
-        return "rango-vacio-en-lote"
-      end
-      if item.instancias ~= nil
-          and not entero(item.instancias) then
-        return "instancias-invalidas"
-      end
-      draws = draws + 1
-    else
-      return "tipo-no-soportado-en-personajes"
-    end
-  end
-  -- Un segmento puede ser solo estado (uniformes/textura
-  -- antes de la barrera de huesos que precede al dibujo):
-  -- es la forma normal de una parte Stadium, no un error.
-  return nil, draws
 end
 
 local function applyTexture(item)
@@ -247,13 +143,11 @@ function Characters.submit(g, lote)
   -- nada puede cambiar el valor entre dos items iguales):
   -- uniforme con mismo nombre+valor/fila, estado identico y
   -- textura ya aplicada a la misma malla no se reenvian.
-  -- No cruza segmentos: una barrera del mod (huesos,
-  -- combinador, envoltura) puede tocar ese estado.
-  -- Scratch reutilizado entre segmentos (antes 3 tablas +
-  -- una por textura/estado en cada submit, ~31 segmentos/f).
+  -- No cruza segmentos: una barrera del mod (huesos, especie,
+  -- billboard o combinador con ruido) puede tocar ese estado.
   for k in pairs(scratchUniforme) do scratchUniforme[k] = nil end
-  for k in pairs(scratchEstado) do scratchEstado[k] = nil end
-  for k in pairs(scratchTextura) do scratchTextura[k] = nil end
+  scratchGen = scratchGen + 1
+  local gen = scratchGen
   local ultimoUniforme, ultimoEstado, ultimaTextura =
     scratchUniforme, scratchEstado, scratchTextura
   for i, item in ipairs(lote.items) do
@@ -262,8 +156,8 @@ function Characters.submit(g, lote)
       if item._omitir then
         omitidos = omitidos + 1
       elseif ultimoUniforme[item.nombre] ~= nil
-          and ultimoUniforme[item.nombre]
-            == (item.fila ~= nil and item.fila or item.valor) then
+          and valorUniformeIgual(ultimoUniforme[item.nombre],
+            item.fila ~= nil and item.fila or item.valor) then
         evitados = evitados + 1
       elseif item.fila ~= nil then
         ok, errItem = pcall(sh.send, sh, item.nombre, "row", item.fila)
@@ -274,7 +168,8 @@ function Characters.submit(g, lote)
       end
     elseif item.tipo == "textura" then
       local previa = ultimaTextura[item.mesh]
-      if previa and previa.texture == item.texture
+      if previa and previa.gen == gen
+          and previa.texture == item.texture
           and previa.filtro == item.filtro
           and previa.aniso == item.aniso
           and previa.wrapS == item.wrapS
@@ -285,6 +180,7 @@ function Characters.submit(g, lote)
         if not ok then errItem = "textura-no-aplicada" end
         if ok then
           local e = ultimaTextura[item.mesh] or {}
+          e.gen = gen
           e.texture, e.filtro, e.aniso = item.texture, item.filtro, item.aniso
           e.wrapS, e.wrapT = item.wrapS, item.wrapT
           ultimaTextura[item.mesh] = e
@@ -292,7 +188,7 @@ function Characters.submit(g, lote)
       end
     elseif item.tipo == "estado" then
       local previo = ultimoEstado[item.nombre]
-      if previo and previo.a == item.a
+      if previo and previo.gen == gen and previo.a == item.a
           and previo.b == item.b then
         evitados = evitados + 1
       else
@@ -300,6 +196,7 @@ function Characters.submit(g, lote)
         ok = okCall and resState == true
         if ok then
           local e = ultimoEstado[item.nombre] or {}
+          e.gen = gen
           e.a, e.b = item.a, item.b
           ultimoEstado[item.nombre] = e
         end
