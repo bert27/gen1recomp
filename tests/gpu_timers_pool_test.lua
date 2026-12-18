@@ -59,8 +59,8 @@ check("muestreo: sin descartes por pool lleno",
   st.descartadas == 0 and st.descartadasCabeza == 0)
 local linea = GpuTimers.lineaLog()
 check("[gpu] trae leidas/polls/edad/ultimoDisponible",
-  linea:find("leidas=", 1, true) ~= nil
-    and linea:find("polls=", 1, true) ~= nil
+  linea:find("leidasVentana=", 1, true) ~= nil
+    and linea:find("pollsVentana=", 1, true) ~= nil
     and linea:find("edadCabeza=", 1, true) ~= nil
     and linea:find("ultimoDisponible=1", 1, true) ~= nil
     and linea:find("muestreo=1/10", 1, true) ~= nil)
@@ -82,8 +82,8 @@ check("atasco: ultimoDisponible crudo = 0",
   st.ultimoDisponible == 0)
 linea = GpuTimers.lineaLog()
 check("[gpu] atasco discriminante en una línea",
-  linea:find("leidas=0", 1, true) ~= nil
-    and linea:find("descartadasCabeza=", 1, true) ~= nil
+  linea:find("leidasVentana=0", 1, true) ~= nil
+    and linea:find("descartadasCabezaVentana=", 1, true) ~= nil
     and linea:find("sin-dato", 1, true) ~= nil)
 
 -- 3. Semántica FFI real (sesión 20261217_122755): getIv y
@@ -147,6 +147,51 @@ check("ffi void nunca disponible: ultimoDisponible=0",
     and st.erroresLectura == 0)
 check("ffi void nunca disponible: cabeza contada, cola acotada",
   st.descartadasCabeza > 0 and st.pendientes <= 36)
+
+
+-- 3b. Elapsed (Mac: TIMESTAMP bits=0): glBeginQuery/
+-- glEndQuery con pila; anidar suspende/reanuda la exterior
+-- y cada fase suma tiempo exclusivo, sin perder segmentos
+-- ni devolver la misma query dos veces al pool.
+local function glElapsed()
+  local reloj, activa, duraciones = 0, nil, {}
+  local gl = { ext = false, modo = "elapsed",
+    bufInt = { [0] = 0 }, bufU64 = { [0] = 0 } }
+  function gl.beginQuery(_, id)
+    assert(activa == nil, "elapsed anidado sin suspender")
+    activa = { id = id, ini = reloj }
+  end
+  function gl.endQuery()
+    assert(activa ~= nil, "endQuery sin beginQuery")
+    duraciones[activa.id] = reloj - activa.ini
+    activa = nil
+  end
+  function gl.getIv() return 1 end
+  function gl.getUi64(id) return duraciones[id] or 0 end
+  function gl.avanza(ms) reloj = reloj + ms * 1000000 end
+  return gl
+end
+local gle = glElapsed()
+GpuTimers._setDepsForTest({ gl = gle })
+GpuTimers.beginPhase("dibujo") gle.avanza(2)
+GpuTimers.beginPhase("sombras") gle.avanza(3)
+GpuTimers.endPhase("sombras") gle.avanza(1)
+GpuTimers.endPhase("dibujo")
+GpuTimers.poll()
+st = GpuTimers.stats()
+check("elapsed: modo y lecturas de segmentos",
+  st.modo == "elapsed" and st.leidas == 3
+    and st.descartadas == 0)
+check("elapsed: sombras exclusiva 3ms",
+  st.fases.sombras ~= nil
+    and math.abs(st.fases.sombras.mediaMs - 3) < 0.001)
+check("elapsed: dibujo 2+1ms en 2 segmentos",
+  st.fases.dibujo ~= nil and st.fases.dibujo.n == 2
+    and math.abs(st.fases.dibujo.mediaMs - 1.5) < 0.001)
+linea = GpuTimers.lineaLog()
+check("elapsed: [gpu] nombra modo=elapsed y ms reales",
+  linea:find("modo=elapsed", 1, true) ~= nil
+    and linea:find("sombras=3.00ms", 1, true) ~= nil)
 
 -- 4. Ritmo: sesión jugada previa se guarda en
 --    ritmo-anterior.log; un proceso trivial cap 30 no la

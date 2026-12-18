@@ -2,6 +2,14 @@
 -- 10:56, Pallet quieto: CPU 9,8-10,7 ms, dibujo 6,4-8,0,
 -- cuadro 18,7-19,7, present 7,2-8,9; el pico migra de fase
 -- con conteos idénticos: espera de cola GPU sin medir).
+-- Sesión 20261218_105955 (Mac M4): GL_QUERY_COUNTER_BITS de
+-- GL_TIMESTAMP = 0, latcheado sin medir. El driver OpenGL de
+-- Apple no da marcas absolutas pero sí GL_TIME_ELAPSED
+-- (glBeginQuery/glEndQuery): si TIMESTAMP bits=0 se cambia a
+-- elapsed, misma lectura diferida. Elapsed no anida el mismo
+-- target: una pila suspende la fase exterior (cierra su
+-- segmento) y la reanuda al salir la interior, así cada fase
+-- suma su tiempo EXCLUSIVO y ningún segmento se pierde.
 -- Marcas GL_TIMESTAMP (glQueryCounter) al entrar/salir de cada
 -- fase: se anidan y el resultado se lee SOLO con
 -- GL_QUERY_RESULT_AVAILABLE, en poll() tras present; leer sin
@@ -22,6 +30,7 @@ local GpuTimers = {}
 local GL_TIMESTAMP, GL_QUERY_RESULT = 0x8E28, 0x8866
 local GL_QUERY_RESULT_AVAILABLE, GL_GPU_DISJOINT = 0x8867, 0x8FBB
 local GL_QUERY_COUNTER_BITS = 0x8864
+local GL_TIME_ELAPSED = 0x88BF
 local POOL_QUERIES = 192 -- 96 pares en vuelo
 local MAX_FASES, MAX_POLL, REINTENTOS_MAX = 16, 64, 12
 -- Muestreo 1/10 + descarte de cabeza atascada: a ~10
@@ -51,6 +60,7 @@ local function nuevoEstado()
     fotograma = 0, polls = 0, descartadasCabeza = 0,
     erroresLectura = 0, ultimoErrorLectura = nil,
     bitsContador = nil, marcasCero = 0, marcasPositivas = 0,
+    modo = nil, bitsElapsed = nil, pila = {}, -- elapsed
     ultimoDisponible = -1, -- crudo de la última cabeza (-1: sin leer)
   }
 end
@@ -64,13 +74,22 @@ function GpuTimers.reset()
   -- cada reset encogía el pool hasta agotar las marcas.
   for i = estado.cabeza, #estado.pendientes do
     pool[#pool + 1] = estado.pendientes[i].ini
-    pool[#pool + 1] = estado.pendientes[i].fin
+    if not estado.pendientes[i].elapsed then
+      pool[#pool + 1] = estado.pendientes[i].fin
+    end
   end
   for _, id in pairs(estado.abiertas) do pool[#pool + 1] = id end
+  for _, e in ipairs(estado.pila) do
+    if e.id then pool[#pool + 1] = e.id end
+  end
+  local modo, bitsC, bitsE =
+    estado.modo, estado.bitsContador, estado.bitsElapsed
   estado = nuevoEstado()
   estado.gl, estado.ffi, estado.pool = gl, ffi, pool
   estado.intentos, estado.latcheado = intentos, latcheado
   estado.ultimoIntentoFotograma = ultimoIntento
+  estado.modo, estado.bitsContador, estado.bitsElapsed =
+    modo, bitsC, bitsE
   if gl then estado.listo, estado.motivo = true, "disponible"
   elseif intentos > 0 then estado.motivo = motivoPrevio end
 end
@@ -88,6 +107,7 @@ local function inicializar()
   end
   if deps and deps.gl then
     estado.gl, estado.ext = deps.gl, deps.gl.ext == true
+    estado.modo = deps.gl.modo or "timestamp"
     for i = POOL_QUERIES, 1, -1 do estado.pool[i] = i end
     estado.listo, estado.motivo = true, "disponible (inyectado)"
     return true
@@ -142,16 +162,23 @@ local function inicializar()
       getIntegerv = simbolo("glGetIntegerv", "void (*)(unsigned int, int *)"),
       getQueryiv = simbolo("glGetQueryiv" .. sufijo,
         "void (*)(unsigned int, unsigned int, int *)"),
+      beginQuery = simbolo("glBeginQuery" .. sufijo,
+        "void (*)(unsigned int, unsigned int)"),
+      endQuery = simbolo("glEndQuery" .. sufijo,
+        "void (*)(unsigned int)"),
     }
+  end
+  local function usable(g)
+    return g.gen and g.getIv and g.getUi64
+      and (g.counter or (g.beginQuery and g.endQuery))
   end
   local gl = juego("")
   local ext = false
-  if not (gl.gen and gl.counter and gl.getIv and gl.getUi64) then
-    gl, ext = juego("EXT"), true
-  end
-  if not (gl.gen and gl.counter and gl.getIv and gl.getUi64) then
-    estado.motivo = "sin glQueryCounter/glGetQueryObjectui64v "
-      .. "(ni core ni EXT): driver sin temporizadores GPU"
+  if not usable(gl) then gl, ext = juego("EXT"), true end
+  if not usable(gl) then
+    estado.motivo = "sin glQueryCounter ni glBeginQuery/"
+      .. "glEndQuery (ni core ni EXT): driver sin "
+      .. "temporizadores GPU"
     return false
   end
   -- Buffers de lectura reutilizados: cero asignación por poll.
@@ -167,32 +194,40 @@ local function inicializar()
   for i = POOL_QUERIES - 1, 0, -1 do
     estado.pool[#estado.pool + 1] = tonumber(gl.bufId[i])
   end
-  -- Bits del contador TIMESTAMP: con 0 el driver devuelve
-  -- siempre cero (sesion 213859: 0.00ms con leidas>0). Sin
-  -- simbolo no se inventa: bitsContador queda nil y la
+  -- Bits por target: TIMESTAMP manda si tiene bits; con 0
+  -- (Mac) se prueba TIME_ELAPSED antes de rendirse. Sin
+  -- simbolo de bits no se inventa: se asume TIMESTAMP y la
   -- ventana sin-medir de lineaLog cubre el caso.
-  if gl.getQueryiv then
-    local okBits, bits = pcall(function()
-      gl.getQueryiv(GL_TIMESTAMP, GL_QUERY_COUNTER_BITS,
-        gl.bufInt)
+  local function bitsDe(target)
+    if not gl.getQueryiv then return nil end
+    local ok, bits = pcall(function()
+      gl.getQueryiv(target, GL_QUERY_COUNTER_BITS, gl.bufInt)
       return tonumber(gl.bufInt[0])
     end)
-    if okBits and bits then
-      estado.bitsContador = bits
-      if bits == 0 then
-        estado.motivo = "driver sin bits de contador TIMESTAMP "
-          .. "(GL_QUERY_COUNTER_BITS=0: las marcas serian "
-          .. "siempre cero, no se mide)"
-        estado.latcheado = true
-        estado.intentos = REINTENTOS_MAX
-        return false
-      end
-    end
+    return (ok and bits) or nil
+  end
+  estado.bitsContador = bitsDe(GL_TIMESTAMP)
+  estado.bitsElapsed = bitsDe(GL_TIME_ELAPSED)
+  if gl.counter and estado.bitsContador ~= 0 then
+    estado.modo = "timestamp"
+  elseif gl.beginQuery and gl.endQuery
+      and estado.bitsElapsed ~= 0 then
+    estado.modo = "elapsed"
+  else
+    estado.motivo = "driver sin bits de contador GPU "
+      .. "(TIMESTAMP bits=" .. tostring(estado.bitsContador)
+      .. " TIME_ELAPSED bits=" .. tostring(estado.bitsElapsed)
+      .. ": ni marcas ni elapsed, no se mide)"
+    estado.latcheado = true
+    estado.intentos = REINTENTOS_MAX
+    return false
   end
   estado.gl, estado.ext = gl, ext
   estado.listo = true
-  estado.motivo = ext and "disponible (EXT_disjoint_timer_query)"
-    or "disponible"
+  estado.motivo = "disponible modo=" .. estado.modo
+    .. (ext and " (EXT_disjoint_timer_query)" or "")
+    .. (estado.modo == "elapsed"
+      and " (TIMESTAMP bits=0 en este driver)" or "")
   return true
 end
 local function nombreValido(n)
@@ -218,6 +253,37 @@ local function marca()
   end
   return id
 end
+-- Elapsed: cierra el segmento activo de la cima y lo encola
+-- como pendiente de una sola query (ini=fin=id, elapsed=si).
+local function cierraSegmento()
+  local cima = estado.pila[#estado.pila]
+  if not cima or not cima.id then return end
+  local id = cima.id
+  cima.id = nil
+  if not pcall(estado.gl.endQuery, GL_TIME_ELAPSED) then
+    estado.pool[#estado.pool + 1] = id
+    estado.descartadas = estado.descartadas + 1
+    return
+  end
+  estado.pendientes[#estado.pendientes + 1] =
+    { nombre = cima.nombre, ini = id, fin = id, elapsed = true,
+      fotograma = estado.fotograma }
+end
+local function abreSegmento()
+  local cima = estado.pila[#estado.pila]
+  if not cima or cima.id then return end
+  local id = table.remove(estado.pool)
+  if not id then
+    estado.descartadas = estado.descartadas + 1
+    return
+  end
+  if not pcall(estado.gl.beginQuery, GL_TIME_ELAPSED, id) then
+    estado.pool[#estado.pool + 1] = id
+    estado.descartadas = estado.descartadas + 1
+    return
+  end
+  cima.id = id
+end
 --- Marca el inicio de una fase. Anidar fases distintas es
 --- válido; reabrir la misma sin cerrar descarta la marca vieja
 --- (un error en el código envuelto no deja la fase colgada).
@@ -229,6 +295,12 @@ function GpuTimers.beginPhase(nombre)
   if not estado.listo and not inicializar() then return end
   if not faseDe(nombre) then
     estado.descartadas = estado.descartadas + 1
+    return
+  end
+  if estado.modo == "elapsed" then
+    cierraSegmento() -- suspende la exterior, si la hay
+    estado.pila[#estado.pila + 1] = { nombre = nombre }
+    abreSegmento()
     return
   end
   local vieja = estado.abiertas[nombre]
@@ -244,6 +316,24 @@ function GpuTimers.beginPhase(nombre)
 end
 --- Cierra la fase y encola el par para lectura diferida.
 function GpuTimers.endPhase(nombre)
+  if estado.modo == "elapsed" then
+    -- Cierre LIFO; si llega desordenado se cierran las de
+    -- encima contándolas, nunca queda query abierta colgada.
+    local pos = nil
+    for i = #estado.pila, 1, -1 do
+      if estado.pila[i].nombre == nombre then pos = i break end
+    end
+    if not pos then return end
+    while #estado.pila > pos do
+      cierraSegmento()
+      estado.pila[#estado.pila] = nil
+      estado.descartadas = estado.descartadas + 1
+    end
+    cierraSegmento()
+    estado.pila[#estado.pila] = nil
+    abreSegmento() -- reanuda la exterior suspendida
+    return
+  end
   local idIni = estado.abiertas[nombre]
   if not idIni then return end
   estado.abiertas[nombre] = nil
@@ -309,7 +399,9 @@ function GpuTimers.poll()
       for i = estado.cabeza, #estado.pendientes do
         local p = estado.pendientes[i]
         estado.pool[#estado.pool + 1] = p.ini
-        estado.pool[#estado.pool + 1] = p.fin
+        if not p.elapsed then
+          estado.pool[#estado.pool + 1] = p.fin
+        end
         estado.disjuntas = estado.disjuntas + 1
       end
       estado.pendientes, estado.cabeza = {}, 1
@@ -331,7 +423,9 @@ function GpuTimers.poll()
       local edad = estado.fotograma - (p.fotograma or 0)
       if edad <= CABEZA_MAX_FOTOGRAMAS then break end
       estado.pool[#estado.pool + 1] = p.ini
-      estado.pool[#estado.pool + 1] = p.fin
+      if not p.elapsed then
+        estado.pool[#estado.pool + 1] = p.fin
+      end
       estado.cabeza = estado.cabeza + 1
       estado.descartadasCabeza =
         estado.descartadasCabeza + 1
@@ -341,13 +435,16 @@ function GpuTimers.poll()
     if not okIni then anotaErrorLectura(ini) end
     if not okFin then anotaErrorLectura(fin) end
     estado.pool[#estado.pool + 1] = p.ini
-    estado.pool[#estado.pool + 1] = p.fin
+    if not p.elapsed then
+      estado.pool[#estado.pool + 1] = p.fin
+    end
     estado.cabeza = estado.cabeza + 1
     procesadasAhora = procesadasAhora + 1
     -- leidas SOLO validadas: ambas lecturas ok, fin>=ini y
     -- muestra plausible que entra en la ventana de su fase.
     -- Antes subia aunque fallaran los leerU64 (verde parcial).
     local validada = false
+    if p.elapsed then okIni, ini = true, 0 end -- ini=fin=id
     if okIni and okFin and ini and fin and fin >= ini then
       local ms = tonumber(fin - ini) / 1000000
       local f = ms <= 250 and faseDe(p.nombre) or nil
@@ -399,6 +496,7 @@ function GpuTimers.stats()
     ultimoDisponible = estado.ultimoDisponible,
     intentos = estado.intentos, latcheado = estado.latcheado,
     bitsContador = estado.bitsContador,
+    modo = estado.modo, bitsElapsed = estado.bitsElapsed,
     marcasCero = estado.marcasCero,
     marcasPositivas = estado.marcasPositivas,
     edadCabeza = estado.pendientes[estado.cabeza]
@@ -459,7 +557,7 @@ function GpuTimers.lineaLog()
     .. "disjuntasVentana=%d "
     .. "edadCabeza=%d ultimoDisponible=%d "
     .. "erroresLecturaVentana=%d erroresLecturaTotal=%d "
-    .. "intentos=%d bitsContador=%s marcasCeroVentana=%d "
+    .. "intentos=%d modo=%s bitsContador=%s bitsElapsed=%s marcasCeroVentana=%d "
     .. "marcasPositivasVentana=%d muestreo=1/%d "
     .. "(span GPU entre marcas, lectura diferida)")
     :format(delta("leidas"), estado.leidas, delta("polls"),
@@ -470,7 +568,8 @@ function GpuTimers.lineaLog()
         - (cabeza.fotograma or 0)) or 0,
       estado.ultimoDisponible, delta("erroresLectura"),
       estado.erroresLectura, estado.intentos,
-      tostring(estado.bitsContador), ceroVentana,
+      tostring(estado.modo), tostring(estado.bitsContador),
+      tostring(estado.bitsElapsed), ceroVentana,
       positivasVentana, MUESTREO_CADA)
   estado._logPrevio = { leidas = estado.leidas,
     polls = estado.polls, descartadas = estado.descartadas,
