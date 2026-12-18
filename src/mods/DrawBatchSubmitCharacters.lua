@@ -68,6 +68,32 @@ end
 
 local ESTADOS = { cull = true, profundidad = true, blend = true }
 
+-- hasUniform por shader+nombre, cacheado con claves debiles:
+-- la traduccion del mod cachea los segmentos y cada
+-- reproduccion revalidaba cada uniforme llamando hasUniform
+-- (sesion 105955: 9429 segmentos en 5 s en sombra). El
+-- programa de un shader no cambia tras compilar; si el
+-- shader se libera, la entrada muere con el (clave debil)
+-- y el send fallaria como hoy, sin verde nuevo.
+local _hasUniformCache = setmetatable({}, { __mode = "k" })
+local function shaderHasUniform(sh, nombre)
+  local porNombre = _hasUniformCache[sh]
+  if not porNombre then
+    porNombre = {}
+    _hasUniformCache[sh] = porNombre
+  end
+  local tiene = porNombre[nombre]
+  if tiene == nil then
+    local ok, res = pcall(sh.hasUniform, sh, nombre)
+    -- Solo se cachea la respuesta firme; un error no se
+    -- congela como "no tiene" para la sesion.
+    if not ok then return nil end
+    tiene = res and true or false
+    porNombre[nombre] = tiene
+  end
+  return tiene
+end
+
 -- Valida todo y marca uniformes omitidos (sin tocar estado).
 local function validate(lote)
   local items = lote.items
@@ -101,8 +127,9 @@ local function validate(lote)
       end
       item._omitir = nil
       if type(sh.hasUniform) == "function" then
-        local ok, tiene = pcall(sh.hasUniform, sh, item.nombre)
-        if ok and not tiene then item._omitir = true end
+        if shaderHasUniform(sh, item.nombre) == false then
+          item._omitir = true
+        end
       end
     elseif item.tipo == "textura" then
       if not isMesh(item.mesh) then
@@ -211,23 +238,61 @@ function Characters.submit(g, lote)
     return false, motivo, { drawn = 0, aplicados = 0 }
   end
   local sh = lote.shader
-  local drawn, omitidos, vertices = 0, 0, 0
+  local drawn, omitidos, vertices, evitados = 0, 0, 0, 0
+  -- Dedup dentro del segmento (sin Lua del mod entre items:
+  -- nada puede cambiar el valor entre dos items iguales):
+  -- uniforme con mismo nombre+valor/fila, estado identico y
+  -- textura ya aplicada a la misma malla no se reenvian.
+  -- No cruza segmentos: una barrera del mod (huesos,
+  -- combinador, envoltura) puede tocar ese estado.
+  local ultimoUniforme, ultimoEstado, ultimaTextura = {}, {}, {}
   for i, item in ipairs(lote.items) do
     local ok, errItem = true, nil
     if item.tipo == "uniforme" then
       if item._omitir then
         omitidos = omitidos + 1
+      elseif ultimoUniforme[item.nombre] ~= nil
+          and ultimoUniforme[item.nombre]
+            == (item.fila ~= nil and item.fila or item.valor) then
+        evitados = evitados + 1
       elseif item.fila ~= nil then
         ok, errItem = pcall(sh.send, sh, item.nombre, "row", item.fila)
+        if ok then ultimoUniforme[item.nombre] = item.fila end
       else
         ok, errItem = pcall(sh.send, sh, item.nombre, item.valor)
+        if ok then ultimoUniforme[item.nombre] = item.valor end
       end
     elseif item.tipo == "textura" then
-      ok = applyTexture(item)
-      if not ok then errItem = "textura-no-aplicada" end
+      local previa = ultimaTextura[item.mesh]
+      if previa and previa.texture == item.texture
+          and previa.filtro == item.filtro
+          and previa.aniso == item.aniso
+          and previa.wrapS == item.wrapS
+          and previa.wrapT == item.wrapT then
+        evitados = evitados + 1
+      else
+        ok = applyTexture(item)
+        if not ok then errItem = "textura-no-aplicada" end
+        if ok then
+          ultimaTextura[item.mesh] = {
+            texture = item.texture, filtro = item.filtro,
+            aniso = item.aniso, wrapS = item.wrapS,
+            wrapT = item.wrapT }
+        end
+      end
     elseif item.tipo == "estado" then
-      local okCall, resState = pcall(applyState, g, item)
-      ok = okCall and resState == true
+      local previo = ultimoEstado[item.nombre]
+      if previo and previo.a == item.a
+          and previo.b == item.b then
+        evitados = evitados + 1
+      else
+        local okCall, resState = pcall(applyState, g, item)
+        ok = okCall and resState == true
+        if ok then
+          ultimoEstado[item.nombre] =
+            { a = item.a, b = item.b }
+        end
+      end
     elseif item.tipo == "dibujo" then
       local mesh = item.mesh
       local conRango = item.first ~= nil or item.count ~= nil
@@ -235,7 +300,7 @@ function Characters.submit(g, lote)
           item.first or 1, item.count) then
         return false, "item-" .. i .. "-setDrawRange-fallo",
           { drawn = drawn, aplicados = i - 1,
-            omitidos = omitidos }
+            omitidos = omitidos, evitados = evitados }
       end
       local n = item.instancias or lote.instancias
       if n then
@@ -255,11 +320,13 @@ function Characters.submit(g, lote)
       -- Motivo con el error real, no solo el generico.
       return false, "item-" .. i .. "-fallo-en-lote: "
         .. tostring(errItem or "sin-detalle"),
-        { drawn = drawn, aplicados = i - 1, omitidos = omitidos }
+        { drawn = drawn, aplicados = i - 1,
+          omitidos = omitidos, evitados = evitados }
     end
   end
   return true, { draws = draws, items = #lote.items,
-    omitidos = omitidos, vertices = vertices }
+    omitidos = omitidos, evitados = evitados,
+    vertices = vertices }
 end
 
 function Characters._setDepsForTest(d)

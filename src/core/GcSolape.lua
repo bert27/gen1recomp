@@ -60,6 +60,10 @@ local estado = {
   vFrames = 0, vMsTotal = 0, vMsPeor = 0, vPasoPeorMs = 0,
   vCiclos = 0, vPasos = 0,
   vMotivosCero = {}, vErrores = 0,
+  techoTrozoKB = 128,  -- techo vigente del trozo (baja tras
+                       -- un paso atomico, ver ejecutarPresupuesto)
+  pasosEnfriando = 0,  -- pasos que quedan con techo bajo
+  vAtomicos = 0,       -- pasos >3 ms en la ventana de log
   guardaMs = 0,        -- guarda de admisión: peor paso reciente
                        -- acotado y con decaimiento (no el peor
                        -- de la sesión, que bloqueaba el solape
@@ -72,6 +76,8 @@ function GcSolape.reset()
   estado.pasoPeorMs, estado.ultimoMs, estado.ciclos = 0, 0, 0
   estado.trozoKB, estado.msPorKB = TROZO_KB, nil
   estado.guardaMs, estado.pasos = 0, 0
+  estado.techoTrozoKB, estado.pasosEnfriando = 128, 0
+  estado.vAtomicos = 0
   estado.vFrames, estado.vMsTotal, estado.vMsPeor = 0, 0, 0
   estado.vPasoPeorMs, estado.vCiclos, estado.vPasos = 0, 0, 0
   estado.vMotivosCero, estado.vErrores = {}, 0
@@ -86,6 +92,8 @@ function GcSolape.stats()
     msPeor = estado.msPeor, pasoPeorMs = estado.pasoPeorMs,
     ultimoMs = estado.ultimoMs, ciclos = estado.ciclos,
     trozoKB = estado.trozoKB, guardaMs = estado.guardaMs,
+    techoTrozoKB = estado.techoTrozoKB,
+    pasosEnfriando = estado.pasosEnfriando,
     pasos = estado.pasos,
   }
 end
@@ -235,8 +243,12 @@ function GcSolape.ejecutarPresupuesto(budgetMs, gc, clock)
         or prediccionMs > restanteMs + 0.1) then
       break
     end
-    local trozo = estado.trozoKB
+    local trozo = math.min(estado.trozoKB,
+      estado.techoTrozoKB)
     if pasos == 0 and prediccionMs > budgetMs then trozo = 1 end
+    if pasos == 0 and estado.guardaMs > 1.5 and trozo > 8 then
+      trozo = 8 -- paso reciente caro: no empezar grande
+    end
     local pasoInicio = clock()
     local ok, fin = pcall(gc, "step", trozo)
     local pasoMs = (clock() - pasoInicio) * 1000
@@ -256,18 +268,41 @@ function GcSolape.ejecutarPresupuesto(budgetMs, gc, clock)
     -- la EMA, trozo a 1 y guarda acotada como siempre; la
     -- prediccion vuelve a mandar con el coste normal medido.
     if pasoMs > GUARDA_MAX_MS then
+      -- [picos-gc] Paso atomico: antes el trozo volvia a
+      -- 128 KB en ~7 pasos baratos dentro del mismo
+      -- fotograma y el siguiente tramo atomico se pagaba
+      -- con trozo grande otra vez (peor paso alto con gasto
+      -- medio ya ~0,82 ms/f). Ahora techo de 8 KB durante
+      -- 240 pasos: el trabajo se reparte entre fotogramas
+      -- en vez de concentrarse tras cada pico.
       estado.trozoKB = 1
+      estado.techoTrozoKB = 8
+      estado.pasosEnfriando = 240
+      estado.vAtomicos = estado.vAtomicos + 1
     else
       local porKB = pasoMs / trozo
       estado.msPorKB = estado.msPorKB
         and estado.msPorKB + (porKB - estado.msPorKB) * 0.3 or porKB
-      -- Techo de trozo 128 KB (antes 32): con pasos baratos
-      -- (<0,04 ms) el coste era el pcall+reloj por paso
-      -- (136.403 pasos en la sesion), no el colector. La
-      -- prediccion por KB sigue parando antes de empezar un
-      -- paso que no cabe en el presupuesto.
-      if pasoMs < 0.04 and estado.trozoKB < 128 then
-        estado.trozoKB = estado.trozoKB * 2
+      -- Techo de trozo 32 KB en regimen (128 dejaba pasos
+      -- no atomicos de ese tamano enteros dentro de un
+      -- presupuesto de 0,6-1,2 ms: la prediccion por EMA
+      -- llega tarde cuando el coste/KB sube de golpe con
+      -- monton ~245 MB). 32 KB sigue evitando el coste
+      -- pcall+reloj por paso que motivo subir de 32 a 128
+      -- en su dia solo si el paso sale casi gratis; con
+      -- enfriamiento tras atomico el techo es 8 KB.
+      if estado.pasosEnfriando > 0 then
+        estado.pasosEnfriando = estado.pasosEnfriando - 1
+        if estado.pasosEnfriando == 0 then
+          estado.techoTrozoKB = 32
+        end
+      elseif estado.techoTrozoKB > 32 then
+        estado.techoTrozoKB = 32
+      end
+      if pasoMs < 0.04
+          and estado.trozoKB < estado.techoTrozoKB then
+        estado.trozoKB = math.min(estado.techoTrozoKB,
+          estado.trozoKB * 2)
       elseif pasoMs > 0.35 and estado.trozoKB > 1 then
         estado.trozoKB = math.max(1, math.floor(estado.trozoKB / 2))
       end
@@ -361,13 +396,15 @@ function GcSolape.lineaLog(fotogramas)
     .. " fotogramasConPresupuestoVentana=%d"
     .. " peorFotogramaVentana=%.2f ms peorPasoVentana=%.2f ms"
     .. " ciclosVentana=%d pasosVentana=%d"
-    .. " trozoKB=%d guardaMs=%.2f"
+    .. " trozoKB=%d techoTrozoKB=%d atomicosVentana=%d"
+    .. " guardaMs=%.2f"
     .. " gastoSesionMs=%.1f peorPasoSesion=%.2f ms ciclosSesion=%d"
     .. " motivosCeroVentana=[%s] erroresVentana=%d"
     .. " erroresSesion=%d%s",
     estado.vMsTotal / f, estado.vFrames, estado.vMsPeor,
     estado.vPasoPeorMs, estado.vCiclos, estado.vPasos,
-    estado.trozoKB, estado.guardaMs,
+    estado.trozoKB, estado.techoTrozoKB, estado.vAtomicos,
+    estado.guardaMs,
     estado.msTotal, estado.pasoPeorMs, estado.ciclos,
     motivosCero, estado.vErrores, estado.errores or 0,
     estado.ultimoError
@@ -375,6 +412,7 @@ function GcSolape.lineaLog(fotogramas)
   estado.vFrames, estado.vMsTotal, estado.vMsPeor = 0, 0, 0
   estado.vPasoPeorMs, estado.vCiclos, estado.vPasos = 0, 0, 0
   estado.vMotivosCero, estado.vErrores = {}, 0
+  estado.vAtomicos = 0
   return linea
 end
 
