@@ -345,7 +345,7 @@ local ROWS = {
       local Letterbox = require("src.render.Letterbox")
       return Strings(Letterbox.label(options.uiLetterbox))
     end },
-  { id = "shaderfx", label = Strings.source("SHADER FX"), port = true,
+  { id = "shaderfx", label = Strings.source("RETRO FILTER"), port = true,
     text = function(options)
       local ShaderFX = require("src.render.ShaderFX")
       local entry = ShaderFX.activeEntry("main")
@@ -358,7 +358,7 @@ local ROWS = {
   -- Dual-shader secondary slot, same shared ShaderFXScreen as the row
   -- above, opened on "secondary" instead -- see src/ui/OptionsMenu.lua's
   -- mirror of this row for the full rationale.
-  { id = "shaderfx2", label = Strings.source("SHADER FX 2"), port = true,
+  { id = "shaderfx2", label = Strings.source("RETRO FILTER 2"), port = true,
     text = function(options)
       local ShaderFX = require("src.render.ShaderFX")
       local entry = ShaderFX.activeEntry("secondary")

@@ -64,10 +64,10 @@ local function slotRoot(host)
   local ListMenu = require("src.ui.ListMenu")
   local Screens = require("src.ui.Screens")
   local items = {
-    { label = Strings("SHADER FX"), slot = "main" },
-    { label = Strings("SHADER FX 2"), slot = "secondary" },
+    { label = Strings("RETRO FILTER"), slot = "main" },
+    { label = Strings("RETRO FILTER 2"), slot = "secondary" },
   }
-  local root = ListMenu.new(host, Strings("SHADER FX"), items, { rows = 7 })
+  local root = ListMenu.new(host, Strings("RETRO FILTER"), items, { rows = 7 })
   root.refreshRight = function()
     for _, item in ipairs(items) do item.right = ShaderFXMenu.slotLabel(item.slot, 96) end
   end

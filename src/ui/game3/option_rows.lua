@@ -215,7 +215,7 @@ local function buildRows(ctx, skip)
   for _, slot in ipairs({ "main", "secondary" }) do
     add({
       id = slot == "main" and "shaderfx" or "shaderfx2",
-      label = Strings(slot == "main" and "SHADER FX" or "SHADER FX 2"),
+      label = Strings(slot == "main" and "RETRO FILTER" or "RETRO FILTER 2"),
       value = function()
         return require("src.ui.game3.shaderfx_menu").slotLabel(slot, 64)
       end,
