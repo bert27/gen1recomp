@@ -610,7 +610,7 @@ Rows.GROUPS = {
     members = { "uiLayout", "videoMode", "orientation", "faithfulRes",
                 "screenPos", "fpsCap", "vsync", "logicClock" } },
   { id = "group.graphics", label = "GRAPHICS",
-    members = { "uiLetterbox", "frameType", "shaderfx", "shaderfx2" } },
+    members = { "TERRARIUM:far_proxy", "uiLetterbox", "frameType", "shaderfx", "shaderfx2" } },
   { id = "group.audio", label = "AUDIO",
     members = { "sound", "musicVol", "sfxVol", "musicFilter" } },
   { id = "group.battle", label = "BATTLE OPTIONS",
