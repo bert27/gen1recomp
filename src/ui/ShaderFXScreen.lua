@@ -55,7 +55,7 @@ end
 function ShaderFXScreen.new(game, slot)
   slot = slot or "main"
   local optKey = ShaderFX.OPTION_KEY[slot]
-  local title = (slot == "secondary") and "SHADER FX 2" or "SHADER FX"
+  local title = (slot == "secondary") and "RETRO FILTER 2" or "RETRO FILTER"
   ShaderFX.clearBridgeQuarantine()
   local canConvert = ShaderFX.canConvert()
   local canFetch = HostShell.canFetch() and true or false

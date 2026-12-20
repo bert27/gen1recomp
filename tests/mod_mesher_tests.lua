@@ -43,12 +43,12 @@ local badOk = pcall(Manifest.validate, {
 check(not badOk, "a near-miss permission name is still rejected")
 
 -- ------- the engine module, with or without a library in this process
-check(NativeMesher.VERSION == "0.2.0", "binding targets crate 0.2.0")
+check(NativeMesher.VERSION == "0.3.0", "binding targets crate 0.3.0")
 if haveLib then
   check(NativeMesher.install() == true,
     "install() loads " .. libPath)
   check(NativeMesher.available() == true, "available() is true with library")
-  check(NativeMesher.version() == "0.2.0", "version() is 0.2.0")
+  check(NativeMesher.version() == "0.3.0", "version() is 0.3.0")
   check(NativeMesher.loadError() == nil, "loadError() is nil with library")
 else
   check(NativeMesher.install() == false,
@@ -59,15 +59,15 @@ else
   check(type(shortErr) == "string" and not shortErr:find(";", 1, true),
     "loadError() is a short message with no path detail")
   check(type(NativeMesher.loadDetail()) == "string"
-    and NativeMesher.loadDetail():find("looked in", 1, true),
+    and NativeMesher.loadDetail():find("buscada en", 1, true),
     "loadDetail() keeps the full detail engine-side")
 end
 local api = NativeMesher.api
 for _, name in ipairs({
-  "available", "version", "loadError", "terrainInto", "wallsInto",
-  "waterInto", "roofsInto", "quadsInto", "fillQuadIndices", "maxQuads",
-  "maxWallQuads", "maxRoofQuads", "maxWaterQuads", "setThreads",
-  "numThreads", "resolveChunk",
+  "available", "version", "identity", "loadError", "resolveChunk",
+  "resolveFlat",
+  "meshTrees", "scanChunkBounds", "evalPoseBind", "skinPartVerts",
+  "frustumCullAabbs", "packInstanceMatrices", "shuffleColumns",
 }) do
   check(type(api[name]) == "function", "api exposes " .. name)
 end
@@ -86,14 +86,6 @@ local rcBad3, rcBadErr3 = api.resolveChunk({
 })
 check(rcBad3 == nil and type(rcBadErr3) == "string",
   "resolveChunk without map.tileset fails soft (nil, err)")
-local nq, qerr = api.terrainInto({ 44 }, { 0 }, nil, 1, 1, nil, nil, nil)
-if haveLib then
-  check(nq == 1 and qerr == 0,
-    "terrainInto on a flat 1x1 grid emits 1 quad, 0 skipped, with library")
-else
-  check(nq == nil and type(qerr) == "string",
-    "terrainInto fails soft (nil, err) with no library")
-end
 
 -- ------- the Loader facade, end to end over an injected filesystem
 local function memfs(files)
@@ -137,7 +129,7 @@ return function(mod)
   probe.available = mod.mesher:available()
   probe.version = mod.mesher:version()
   probe.loadError = mod.mesher:loadError()
-  local ok, r1, r2 = pcall(function() return mod.mesher:terrainInto({ 44 }, { 0 }, nil, 1, 1, nil, nil, nil) end)
+  local ok, r1, r2 = pcall(function() return mod.mesher:resolveChunk(nil) end)
   probe.callOk = ok
   probe.callQuads = r1
   probe.callErr = r2
@@ -156,7 +148,7 @@ return function(mod)
   probe.available = mod.mesher:available()
   probe.version = mod.mesher:version()
   probe.loadError = mod.mesher:loadError()
-  local ok, err = pcall(function() return mod.mesher:terrainInto({ 44 }, { 0 }, nil, 1, 1, nil, nil, nil) end)
+  local ok, err = pcall(function() return mod.mesher:resolveChunk(nil) end)
   probe.refused = (not ok) and tostring(err):find('"mesh" permission', 1, true) ~= nil
   local okR, errR = pcall(function() return mod.mesher:resolveChunk({}) end)
   probe.resolveRefused = (not okR) and tostring(errR):find('"mesh" permission', 1, true) ~= nil
@@ -174,18 +166,18 @@ local withName = data.pokemon.MESHER_WITH and data.pokemon.MESHER_WITH.name or "
 if haveLib then
   check(withName:find("a=true", 1, true) ~= nil,
     "permissioned mod sees available() == true with library")
-  check(withName:find("v=0.2.0", 1, true) ~= nil,
-    "permissioned mod sees version() == 0.2.0 with library")
+  check(withName:find("v=0.3.0", 1, true) ~= nil,
+    "permissioned mod sees version() == 0.3.0 with library")
   check(withName:find("e=nil", 1, true) ~= nil,
     "permissioned mod sees loadError() == nil with library")
-  check(withName:find("call=true q=1", 1, true) ~= nil,
-    "permissioned mod call succeeds (1 quad) with library")
+  check(withName:find("call=true q=nil", 1, true) ~= nil,
+    "permissioned mod call fails soft (nil, err) with library")
 else
   check(withName:find("a=false", 1, true) ~= nil,
     "permissioned mod sees available() == false with no library")
   check(withName:find("v=nil", 1, true) ~= nil,
     "permissioned mod sees version() == nil with no library")
-  check(withName:find("e=libterrarium_mesher 0.2.0 not found", 1, true) ~= nil,
+  check(withName:find("e=libterrarium_mesher 0.3.0 no encontrada", 1, true) ~= nil,
     "permissioned mod gets the short loadError, no paths")
   check(withName:find("call=true q=nil", 1, true) ~= nil,
     "permissioned mod call fails soft (nil, err), not a permission error")
@@ -207,29 +199,6 @@ check(withoutName:find("rcrefused=true", 1, true) ~= nil,
 
 -- ------- native smoke test (only with a real library)
 if haveLib then
-  check(NativeMesher.api.maxQuads(2, 2) == 4, "maxQuads(2,2) == 4")
-  local tiles = { 44, 44, 44, 44 }
-  local heights = { 0, 0, 0, 0 }
-  local verts = ffi.new("float[?]", 4 * 24)
-  local idx = ffi.new("uint32_t[?]", 4 * 6)
-  local nQuads, nSkipped = NativeMesher.api.terrainInto(
-    tiles, heights, nil, 2, 2, nil, verts, idx)
-  check(nQuads == 4 and nSkipped == 0,
-    "terrainInto on a flat 2x2 grid emits 4 quads, 0 skipped")
-  check(verts[0] == 0 and verts[1] == 0 and verts[2] == 0,
-    "first terrain vertex sits at the origin (flat grid)")
-  local filled = NativeMesher.api.fillQuadIndices(
-    2, ffi.new("uint32_t[?]", 2 * 6))
-  check(filled[0] == 0 and filled[1] == 1 and filled[2] == 2
-    and filled[3] == 0 and filled[4] == 2 and filled[5] == 3
-    and filled[6] == 4 and filled[11] == 7,
-    "fillQuadIndices writes 0,1,2,0,2,3 per quad")
-  check(NativeMesher.api.setThreads(1) == true, "setThreads(1) ok")
-  check(NativeMesher.api.numThreads() == 1, "numThreads() == 1 after setThreads(1)")
-  local badQ, badErr = NativeMesher.api.terrainInto(
-    { 44 }, { 0 }, nil, 0, 2, nil, nil, nil)
-  check(badQ == nil and type(badErr) == "string",
-    "terrainInto rejects width 0")
   local k11 = (0 + 64) * 4096 + (0 + 64)
   local spec = {
     map = { tileAt = function() return 44 end,

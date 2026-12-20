@@ -232,6 +232,11 @@ local FrameProfiler = require("src.core.FrameProfiler")
 -- [resto-1294] Marcas del resto del cuadro (present/vsync/GC/sleep/
 -- eventos) en los wrappers de abajo; love.run no se toca (shell 4).
 local FramePacing = require("src.core.FramePacing")
+-- Temporizadores GPU por fase con lectura diferida: marcas en
+-- los mismos wrappers que el resto (update/dibujo/flush/subida)
+-- y poll() tras present. Sin símbolos GL es no-op y la línea
+-- [gpu] de ritmo.log nombra el motivo.
+local GpuTimers = require("src.core.GpuTimers")
 local function restoClock()
   if love and love.timer and love.timer.getTime then
     return love.timer.getTime()
@@ -290,6 +295,9 @@ local function wrapPresent()
     FramePacing.noteRestoPresent(restoInicio, restoClock())
     FrameProfiler.pop("present")
     FrameProfiler.endFrame()
+    -- Lectura diferida de temporizadores GPU: solo resultados
+    -- ya disponibles, nunca sincroniza con la GPU.
+    GpuTimers.poll()
     -- Si el bombeo ya corrió en solape antes de present, no repetir
     -- en serie tras present (empujaría la fase siguiente 1:1). Se
     -- anota también el 0: pumpTrasPresent=0,00 medido frente a
@@ -314,7 +322,9 @@ local function wrapPresent()
       -- EMA de trabajo (antes no se contaba en ningún sitio).
       slack = math.max(0, slack - (FramePacing.gcSolapeUltimoMs()
         + FramePacing.pumpSolapeUltimoMs()) / 1000)
+      GpuTimers.beginPhase("subida")
       pumpTrasMs = GpuUpload.pumpSlack(slack) or 0
+      GpuTimers.endPhase("subida")
     end
     if GpuUpload then FramePacing.noteTrabajoExtra(pumpTrasMs) end
   end
@@ -386,6 +396,19 @@ local autopilot -- optional scripted-input dev tool (tests/autopilot.lua)
 local driverCo  -- optional frame-driver (POKEPORT_DRIVER=file.lua): a
                 -- coroutine that receives `Game` and yields once per
                 -- frame; used headless (xvfb) for scripted screenshots
+
+-- Single creation point for the frame driver. A scripted run whose ROM
+-- cache is missing reaches the importer first: the driver must start
+-- there too (it receives the Importer, then the Game once bootGame
+-- runs), or a headless run can neither observe the importer nor quit.
+-- Keeping an existing coroutine preserves that Importer -> Game handoff.
+local function startDriver()
+  if driverCo then return end
+  local driverPath = os.getenv("POKEPORT_DRIVER")
+  if driverPath then
+    driverCo = coroutine.create(assert(loadfile(driverPath))())
+  end
+end
 
 -- --speed N / POKEPORT_SPEED=N: run the logic clock N times faster without
 -- touching audio (src/core/GameSpeed.lua).  Overrides the saved option so a
@@ -697,7 +720,19 @@ local function returnToLauncher(opts)
   quitToLauncher = true
   local handoff = { tab = opts.tab, invite = opts.invite, request = opts.request }
   local okEncode, body = pcall(require("src.core.SaveSerializer").encode, handoff)
-  pcall(love.filesystem.write, RELAUNCH_MARKER, okEncode and body or "return {}\n")
+  -- [falsos-verdes] Si el marcador no se escribe, el arranque
+  -- siguiente entra directo al juego en vez de al launcher y nada
+  -- lo decia. write devuelve false+motivo sin lanzar: se comprueba.
+  local okWrite, resWrite = pcall(love.filesystem.write, RELAUNCH_MARKER,
+    okEncode and body or "return {}\n")
+  if not okWrite or resWrite == false then
+    print("[relaunch] marcador=no-escrito motivo=" .. tostring(resWrite)
+      .. " el proximo arranque puede entrar directo al juego")
+  end
+  if not okEncode then
+    print("[relaunch] handoff=no-codificado motivo=" .. tostring(body)
+      .. " se escribe marcador vacio")
+  end
 
   SessionLifecycle.endGameSession(Game)
   Game = nil
@@ -808,11 +843,7 @@ function bootGame(version, cartId, opts)
       autopilot = require("tests.autopilot")
     end
   end
-  local driverPath = os.getenv("POKEPORT_DRIVER")
-  if driverPath then
-    local fn = assert(loadfile(driverPath))()
-    driverCo = coroutine.create(fn)
-  end
+  startDriver()
   -- After the two above are known: a scripted run drives the multiplier
   -- from love.update's loop, so the in-engine one must stay at 1 or the
   -- two would compound (10x10 = 100 steps per observation).
@@ -956,13 +987,50 @@ function love.load(args)
   -- Hang gen1tls on love.system before mods boot.  Android already has tls*
   -- from JNI; this is the desktop half.  No DLL / no FFI is fine -- ws://
   -- rooms still work, wss:// just won't.
-  pcall(function() require("src.net.Gen1Tls").install() end)
+  local okTls, errTls = pcall(function()
+    require("src.net.Gen1Tls").install() end)
+  if not okTls then
+    print("[tls] via=sin-tls motivo=" .. tostring(errTls)
+      .. " wss:// no funcionara esta sesion")
+  end
 
   -- Load the TERRARIUM native mesher (libterrarium_mesher) before mods
   -- boot, so permissioned mods get it as mod.mesher.  No library / no FFI
   -- is fine -- mods keep their Lua mesher, the facade just answers
   -- available() == false.  See src/mods/NativeMesher.lua.
-  pcall(function() require("src.mods.NativeMesher").install() end)
+  -- Sin dylib, install() ya imprime su linea [mesher-nativo]
+  -- via=lua con motivo y re-sondeo; aqui solo se nombra el caso
+  -- peor, que ni el modulo cargue (antes se tragaba en silencio
+  -- y toda la sesion iba en Lua sin una linea en el arranque).
+  local okMesher, resultadoOErrorMesher = pcall(function()
+    return require("src.mods.NativeMesher").install() end)
+  if not okMesher then
+    print("[mesher-nativo] via=lua identidad=sin-cargar "
+      .. "motivo=modulo NativeMesher no cargo en arranque: "
+      .. tostring(resultadoOErrorMesher)
+      .. " latcheado-en-sesion sin re-sondeo (modulo roto)")
+  end
+
+  -- Draw batches (mod.mesher:submitDrawBatch / drawBatch*): load
+  -- after NativeMesher and before mods boot so the FFI capture in
+  -- DrawBatchRegistry happens outside any mod chain; a lazy load
+  -- from a mod would be denied ffi by the sandbox and the native
+  -- compaction would silently fall back to Lua. See
+  -- docs/draw-batch.md.
+  -- [auditoria-vrequire] Sin log, un DrawBatch roto en el
+  -- arranque solo se veia como via=lua sin motivo en el mod.
+  local okDB, errDB = pcall(function()
+    require("src.mods.DrawBatch").install() end)
+  if not okDB then
+    print("[lotes-dibujo] DrawBatch no cargo en arranque: "
+      .. tostring(errDB))
+  end
+  local okDS, errDS = pcall(function()
+    require("src.mods.DrawBatchSubmit") end)
+  if not okDS then
+    print("[lotes-dibujo] DrawBatchSubmit no cargo en "
+      .. "arranque: " .. tostring(errDS))
+  end
 
   -- NX fused mounts are unreliable for the blue|yellow cache overlay: wrap
   -- the love loaders once so every generated-asset read falls back to the
@@ -991,7 +1059,12 @@ function love.load(args)
     end
   end
   love.graphics.setDefaultFilter("nearest", "nearest")
-  pcall(function() require("src.core.GamepadMap").initGamepadMappings() end)
+  local okPad, errPad = pcall(function()
+    require("src.core.GamepadMap").initGamepadMappings() end)
+  if not okPad then
+    print("[gamepad] mapeos=no motivo=" .. tostring(errPad)
+      .. " el mando puede quedar con el mapeo por defecto")
+  end
   -- NX: handheld 720p / docked 1080p. Runs for every boot path (launcher,
   -- editor, scripted); no-op on desktop/mobile.
   NxDisplay.sync()
@@ -1064,6 +1137,7 @@ function love.load(args)
         bootGame(version or scriptedVersion, nil, scriptedOpts)
       end)
       if importPath then Importer:startPath(importPath) end
+      startDriver()
       return
     end
     local scriptedCart = os.getenv("POKEPORT_CART")
@@ -1123,10 +1197,7 @@ function love.load(args)
     invite = type(handoff.invite) == "string" and handoff.invite or nil,
   })
   if Importer.ignoreReturningPointer then Importer:ignoreReturningPointer() end
-  local driverPath = os.getenv("POKEPORT_DRIVER")
-  if driverPath then
-    driverCo = coroutine.create(assert(loadfile(driverPath))())
-  end
+  startDriver()
   if type(handoff.request) == "table" then startLaunchRequest(handoff.request) end
 end
 
@@ -1892,16 +1963,25 @@ do
     FrameProfiler.beginFrame(enJuego)
     FrameProfiler.push("update")
     local restoInicio = restoClock()
+    if enJuego then GpuTimers.beginPhase("update") end
     local a, b = gameUpdate(dt)
+    if enJuego then GpuTimers.endPhase("update") end
     FramePacing.noteRestoUpdate(restoInicio, restoClock(), enJuego)
     FrameProfiler.pop("update")
     return a, b
   end
   local solapeCap, solapeHz, solapeGpuUpload
+  -- Tabla constante: pump estricto en solape sin asignar por
+  -- fotograma (ver GpuUpload.pump).
+  local pumpSolapeOpts = { estricto = true }
   function love.draw(...)
     FrameProfiler.push("draw")
     local restoInicio = restoClock()
+    local enJuegoDraw = Game ~= nil and not (Importer or editorMode
+      or Studio or TouchEditor or Prelaunch)
+    if enJuegoDraw then GpuTimers.beginPhase("dibujo") end
     local a, b = gameDraw(...)
+    if enJuegoDraw then GpuTimers.endPhase("dibujo") end
     FramePacing.noteRestoDraw(restoInicio, restoClock())
     FrameProfiler.pop("draw")
     FrameProfiler.sampleGfx()
@@ -1917,9 +1997,11 @@ do
       or Studio or TouchEditor or Prelaunch)
     if enJuego then
       local flushInicio = restoClock()
+      GpuTimers.beginPhase("flush")
       if love.graphics and love.graphics.flushBatch then
         love.graphics.flushBatch()
       end
+      GpuTimers.endPhase("flush")
       local flushFin = restoClock()
       if flushInicio and flushFin then
         FramePacing.noteRestoFlush((flushFin - flushInicio) * 1000)
@@ -1949,7 +2031,10 @@ do
           cap = capSolape, hz = hzSolape, hayPump = true,
         })
         if pumpMs > 0 then
-          gastadoPumpMs = solapeGpuUpload.pump(pumpMs) or 0
+          GpuTimers.beginPhase("subida")
+          gastadoPumpMs = solapeGpuUpload.pump(pumpMs,
+            pumpSolapeOpts) or 0
+          GpuTimers.endPhase("subida")
         end
       else
         FramePacing.presupuestoPumpSolape({ hayPump = false })
@@ -2125,9 +2210,11 @@ function love.run()
             and (love.timer.getTime() + sleep) or nil
           slackOpts.sleep, slackOpts.cap, slackOpts.hz = sleep, cap, hz
           local slack = FramePacing.slack(slackOpts)
-          local period = hz and hz > 0 and 1 / hz or nil
           FramePacing.gcStep(slack, {
-            missedFrame = period ~= nil and dt >= period * 1.8,
+            -- Presupuesto que manda (cap o panel, el mayor), no
+            -- solo el periodo del panel: cap60/panel120 con dt
+            -- normal de 16,7 ms no ha perdido ningún fotograma.
+            missedFrame = FramePacing.missedFrame(dt, cap, hz),
           })
           if wakeAt then sleepUntilFrame(wakeAt) end
         end

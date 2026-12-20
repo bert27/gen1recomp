@@ -1,0 +1,204 @@
+-- Lote inmediato de sombras estaticas (submitDrawBatch).
+-- El mod dejo el lienzo abierto; aqui variante de shader por
+-- item, lightVP una vez por variante, model si cambia, orden
+-- de items. Validacion antes del primer draw: false+motivo+
+-- {drawn} y el mod repite por Lua (lienzo idempotente).
+-- Opacos no asignan textura; descarte restaura la previa.
+-- first/count = rango 1-based con setDrawRange y restauracion.
+-- Instanciados: ModeloFila0..2 con buffer del motor
+-- (tm_pack_instance_matrices), atributos soltados al salir.
+local Shadows = {}
+local Validate = require("src.mods.DrawBatchValidate")
+local Instances = require("src.mods.DrawBatchShadowInstances")
+local IDENTITY = { 1, 0, 0, 0, 0, 1, 0, 0,
+  0, 0, 1, 0, 0, 0, 0, 1 }
+
+local function released(v)
+  if (type(v) == "userdata" or type(v) == "table")
+      and type(v.isReleased) == "function" then
+    local ok, rel = pcall(v.isReleased, v)
+    return ok and rel == true
+  end
+  return false
+end
+
+local function isMesh(v)
+  return (type(v) == "userdata" or type(v) == "table")
+    and type(v.setTexture) == "function"
+end
+
+local function isShader(v)
+  return (type(v) == "userdata" or type(v) == "table")
+    and type(v.send) == "function"
+end
+
+local function entero(v)
+  return type(v) == "number" and v >= 1
+    and v == math.floor(v) and v < math.huge end
+local function variantFor(shaders, item)
+  if item.tipo == "instanciado" then
+    return item.opaque and shaders.opacoInstanciado
+      or shaders.instanciado
+  end
+  return item.opaque and shaders.opaco or shaders.descarte
+end
+
+function Shadows.submit(g, lote)
+  local items, shaders = lote.items, lote.shaders or {}
+  if type(items) ~= "table" or #items < 1 then
+    return false, "lote-vacio"
+  end
+  if type(lote.lightVP) ~= "table" or #lote.lightVP < 16 then
+    return false, "lightVP-invalida"
+  end
+  local vertices = 0
+  Validate.clearSeen()
+  for i, item in ipairs(items) do
+    if type(item) ~= "table" or not isMesh(item.mesh) then
+      return false, "item-" .. i .. "-sin-malla"
+    end
+    if Validate.releasedOnce(item.mesh, released) then
+      return false, "malla-liberada-en-lote"
+    end
+    if item.tipo ~= nil and item.tipo ~= "instanciado"
+        and item.tipo ~= "simple" and item.tipo ~= "rango" then
+      return false, "tipo-no-soportado-en-sombras:"
+        .. tostring(item.tipo)
+    end
+    if not item.opaque and item.texture ~= nil
+        and ((type(item.texture) ~= "userdata"
+          and type(item.texture) ~= "table")
+          or Validate.releasedOnce(item.texture, released)) then
+      return false, "textura-invalida-en-lote"
+    end
+    if not isShader(variantFor(shaders, item)) then
+      return false, "variante-shader-ausente"
+    end
+    if item.first ~= nil or item.count ~= nil then
+      if not entero(item.first) or not entero(item.count) then
+        return false, "rango-invalido-en-lote"
+      end
+      if type(item.mesh.setDrawRange) ~= "function" then
+        return false, "rango-no-soportado-en-lote"
+      end
+    end
+    if item.tipo == "instanciado" then
+      local n = math.floor(tonumber(item.n) or 0)
+      if n < 1 or type(item.modelos) ~= "table"
+          or #item.modelos < n then
+        return false, "instancias-invalidas-en-lote"
+      end
+      if not item.mesh.attachAttribute then
+        return false, "malla-sin-atributos-instancia"
+      end
+    elseif item.model ~= nil
+        and (type(item.model) ~= "table"
+          or #item.model < 16) then
+      return false, "modelo-invalido-en-lote"
+    end
+    vertices = vertices + (tonumber(item.vertices) or 0)
+  end
+  Validate.clearSeen()
+  local current, cambios, drawn = nil, 0, 0
+  local lightSent, lastModel = {}, nil
+  for _, item in ipairs(items) do
+    local sh = variantFor(shaders, item)
+    if sh ~= current then
+      if not pcall(g.setShader, sh) then
+        return false, "setShader-fallo-en-lote",
+          { drawn = drawn }
+      end
+      current, cambios, lastModel = sh, cambios + 1, nil
+      if not lightSent[sh] then
+        local ok, err = pcall(sh.send, sh, "lightVP",
+          "row", lote.lightVP)
+        if not ok then
+          return false, "lightVP-fallo: " .. tostring(err),
+          { drawn = drawn }
+        end
+        lightSent[sh] = true
+      end
+    end
+    if item.tipo == "instanciado" then
+      -- prevTex puede ser nil: touched distingue restaurar a
+      -- nil de no haber tocado la textura (cache del mod).
+      local prevTex, touched, yaEra = nil, false, false
+      if not item.opaque and item.texture
+          and item.mesh.getTexture then
+        local ok, cur = pcall(item.mesh.getTexture,
+          item.mesh)
+        if ok and cur ~= item.texture then
+          prevTex, touched = cur, true
+        elseif ok then
+          yaEra = true
+        end
+      end
+      local ok, err = Instances.draw(g, item, yaEra)
+      if touched then
+        pcall(item.mesh.setTexture, item.mesh, prevTex)
+      end
+      if not ok then return false, err, { drawn = drawn } end
+    else
+      local prevTex, touched, yaEra = nil, false, false
+      if not item.opaque and item.texture then
+        if item.mesh.getTexture then
+          local ok, cur = pcall(item.mesh.getTexture,
+            item.mesh)
+          if ok and cur ~= item.texture then
+            prevTex, touched = cur, true
+          elseif ok then
+            yaEra = true -- ya enlazada: no re-enlazar
+          end
+        end
+        if not yaEra and not pcall(item.mesh.setTexture,
+            item.mesh, item.texture) then
+          return false, "setTexture-fallo-en-lote",
+          { drawn = drawn }
+        end
+      end
+      local model = item.model or IDENTITY
+      local same = lastModel ~= nil
+      if same then
+        for j = 1, 16 do
+          if model[j] ~= lastModel[j] then
+            same = false
+            break
+          end
+        end
+      end
+      if not same then
+        local ok, err = pcall(sh.send, sh, "model",
+          "row", model)
+        if not ok then
+          return false, "modelo-fallo: " .. tostring(err),
+          { drawn = drawn }
+        end
+        lastModel = model
+      end
+      if item.first ~= nil then
+        pcall(item.mesh.setDrawRange, item.mesh,
+          item.first, item.count)
+      end
+      local ok = pcall(g.draw, item.mesh)
+      if item.first ~= nil then
+        pcall(item.mesh.setDrawRange, item.mesh)
+      end
+      if touched then
+        pcall(item.mesh.setTexture, item.mesh, prevTex)
+      end
+      if not ok then
+        return false, "draw-fallo-en-lote", { drawn = drawn }
+      end
+    end
+    drawn = drawn + 1
+  end
+  return true, { draws = #items, vertices = vertices,
+    cambiosShader = cambios }
+end
+
+function Shadows._setDepsForTest(d)
+  Instances.setDepsForTest(d)
+  Validate.clearSeen()
+end
+
+return Shadows

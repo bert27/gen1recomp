@@ -1,7 +1,7 @@
 # TERRARIUM native mesher (engine side)
 
 First-party engine code, not a mod. The engine loads the TERRARIUM Rust
-mesher (`terrarium_mesher`, v0.2.0) with `ffi.load` and exposes it to
+mesher (`terrarium_mesher`, v0.3.0) with `ffi.load` and exposes it to
 permissioned mods as the curated, data-only facade `mod.mesher` -- the same
 pattern as `Gen1Tls` (`src/net/Gen1Tls.lua`) and the ShaderFX bridge
 (`src/render/ShaderFX.lua`, `tools/shaderfx-bridge/`). Upstream will not
@@ -10,8 +10,10 @@ accept `native` in mods (`docs/shaderfx.md:18-19`); this lives in the
 
 ## Why A1-bis (engine Lua + FFI) and not a Rust `luaopen_*`
 
-The binding is engine Lua that reuses the tested mod-side loader
-(`native/terrarium_mesher/lua/terrarium_mesher.lua` in `bert27/pokemon3d`).
+The binding is engine Lua, originally adapted from the mod-side
+prototype loader; that duplicate wrapper (and its harnesses) has
+been deleted, and `src/mods/NativeMesher.lua` is the only Lua
+mirror of the C API in `native/terrarium_mesher/include/`.
 No new compiled code, no Lua C API dependency in the crate, no new build
 step: the `tm_*` core is untouched. A Rust `luaopen_terrarium_mesher`
 remains possible later without changing the facade. The engine already
@@ -32,41 +34,24 @@ only mods are denied it (`src/mods/Sandbox.lua`).
 ## Facade contract (`mod.mesher`, permission `mesh`)
 
 Call style is colon, like `mod.fetch:get(...)` / `mod.job:run(...)`:
-`mod.mesher:terrainInto(...)`. Every pass returns `nQuads[, nSkipped]` or
-`nil, err`. A missing library is never a crash: `available()` is `false`
+`mod.mesher:resolveChunk(...)`. The geometry passes return their
+blocks or `nil, err` (fail soft, never a crash). A missing library is never a crash: `available()` is `false`
 and the mod keeps its Lua mesher.
 
 | Function | Notes |
 |---|---|
-| `available()` | Library loaded and version-checked (`0.2.0`). |
-| `version()` | `"0.2.0"` or `nil`. |
+| `available()` | Library loaded and version-checked (`0.3.0`). |
+| `version()` | `"0.3.0"` or `nil`. |
 | `loadError()` | Short failure reason, or `nil`. Never names filesystem paths (the full detail stays engine-side in `NativeMesher.loadDetail()`). |
-| `terrainInto(tiles, heights, skip, w, h, opts, vertsOut, idxOut, topH)` | `tiles` u16, `heights` f32, `skip` u8 or `nil`, `topH` f32 or `nil`. Argument order mirrors the mod-side loader. Returns `nQuads, nSkipped[, vertsOut, idxOut]`. |
-| `wallsInto(inp, w, h, vertsOut, idxOut)` | `inp` table: `heights, topH, tiles, tileMap, hasRun, runH, runFront, runNorth, upright, shapeClass, skipSideWall` + `outdoor/isUrban/isBeach` + `opts` fields. Returns `nQuads, nSkipped[, vertsOut, idxOut]`. |
-| `waterInto(inp, w, h, opts, bedVerts, bedIdx, surfVerts, surfIdx)` | `inp` table: `water, bed, bedH, bedTile, bedShade, heights, shore, clear, surfTile, deep, waterBase`. Returns `nBed, nSurf[, ...]`. |
-| `roofsInto(inp, w, h, opts, vertsOut, idxOut)` | `inp` table: `hasRun, runH, rise, extent, front, north, roofRows, tileMap, tiles, heights`. Returns `nQuads[, vertsOut, idxOut]`. |
-| `quadsInto(quads, groundAO, vertsOut, idxOut)` | `quads`: list of `{ c = {{x,y,z} x4}, uv = {{u,v} x4}, shade = number or {x4}, sky = nil/true/false }`. Returns `nQuads[, vertsOut, idxOut]`. |
-| `fillQuadIndices(nQuads, idxOut)` | Writes `0,1,2,0,2,3` per quad. Returns the index buffer. |
 | `resolveChunk(spec)` | **Whole-map resolution, engine side (opcion 2).** Runs the same cell-resolution loop as the mod's `MeshNativePass` (PR #57) HERE, in engine Lua with FFI, and returns the finished geometry as a list of blocks `{ target = 1\|2, verts, idx, n }` (`target` 1 = main sink, 2 = water sink; `verts`/`idx` are `ByteData` in the game, cdata in tests without `love.data`). `spec = { map, S, tw, th, r, isUrban, isBeach, waterShore, grassBaseShade, waterBase, tick, masks }` — the same context `MeshNativePass.tryRun` builds, minus the sinks; `S`/`waterShore`/`map` are passed by reference, never copied. Returns `nil, err` on a bad spec or a failed pass (never a crash; the mod falls back to Lua). |
-| `maxQuads(w, h)` / `maxWallQuads(w, h, maxBands)` / `maxRoofQuads(w, h)` / `maxWaterQuads(w, h)` | Output sizing queries. |
-| `setThreads(n)` / `numThreads()` | Rayon pool. `0` = auto. Serial passes are the default; `_par` is intentionally not exposed (the measured win is the serial core). |
 
-Inputs are **LÖVE `ByteData` (zero-copy via `Data:getFFIPointer`) or plain
-Lua tables** (copied to cdata inside the engine). Outputs are **`ByteData`
-the caller preallocates and reuses**, or `nil` to auto-allocate: terrain
-allocates the `maxQuads` bound; walls/water/roofs first do a counting call
-and allocate the exact size. A `ByteData` output feeds the mesh directly
-with the project's existing sink code (`Mesh:setVertices(data)` /
-`Mesh:setVertexMap(data, "uint32", n)`, as in TERRARIUM's `MeshSink.lua`).
-
-Validation: `w`/`h` are positive integers with `w*h <= MAX_CELLS`
-(16M); every `ByteData` is size-checked against the grid before any
-pointer is dereferenced; the Rust side re-checks dims and caps
-(`TM_ERR_DIMS` / `TM_ERR_SMALL_BUFFER`). The mesh itself (`newMesh` /
-`setVertices` / `setVertexMap` / draw) stays in the main thread, in the
-mod; Rust only produces vertices. No `love.thread` worker sees this
-binding (a `mod.job` worker is a fresh state with the same sandbox);
-registering it in `job_worker.lua` is the later B2 phase.
+The per-pass quad wrappers (`terrainInto`/`wallsInto`/`waterInto`/
+`roofsInto`/`quadsInto`/`fillQuadIndices`/`max*`) were removed
+2026-12-17: nothing in game called them (the live path is
+`resolveChunk`/`resolveFlat` calling the `tm_*` core directly), and
+their Rust core (`quads.rs`, `tm_mesh_quads_into`,
+`tm_fill_quad_indices`) went with them. The `tm_max_*` sizing
+symbols remain in the crate/header for its own tests.
 
 ### `resolveChunk`: lifetime contract and sizing
 
@@ -132,7 +117,7 @@ cp target/aarch64-apple-darwin/release/libterrarium_mesher.dylib \
 ```
 
 The game log must show the mod-side line `[NATIVE] mesher del motor
-activo (0.2.0)` (logged by TERRARIUM's `NativeMesher.lua` when
+activo (0.3.0)` (logged by TERRARIUM's `NativeMesher.lua` when
 `mod.mesher:available()` is true). If it shows the Lua fallback instead,
 `mod.mesher:loadError()` in the same log names the reason.
 

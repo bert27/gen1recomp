@@ -375,7 +375,7 @@ check(sfx.value(om.game) == "OFF", "SHADER FX shows OFF with no presets")
 check(sfx.step == nil, "SHADER FX row has no step() any more")
 sfx.activate(om.game)
 local sfxScreen = om.game.stack:top()
-check(sfxScreen and sfxScreen.title == "SHADER FX",
+check(sfxScreen and sfxScreen.title == "RETRO FILTER",
   "SHADER FX row.activate() pushes a ShaderFXScreen")
 check(#sfxScreen.items == 2 and sfxScreen.items[1].label == "OFF"
   and sfxScreen.items[2].download == true,
@@ -388,7 +388,7 @@ local sfx2 = orow(om, "shaderfx2")
 check(sfx2.value(om.game) == "OFF", "SHADER FX 2 shows OFF with no presets")
 sfx2.activate(om.game)
 local sfx2Screen = om.game.stack:top()
-check(sfx2Screen and sfx2Screen.title == "SHADER FX 2",
+check(sfx2Screen and sfx2Screen.title == "RETRO FILTER 2",
   "SHADER FX 2 row.activate() pushes the shared ShaderFXScreen on the secondary slot")
 sfx2Screen.onChoose(sfx2Screen.items[1])
 check(ShaderFX.active("secondary") == false, "choosing OFF on the secondary slot is a safe no-op")

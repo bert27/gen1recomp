@@ -16,6 +16,7 @@
 -- converging by 1 per step toward 128).
 
 local Collision = require("src.world.Collision")
+local Logger = require("src.core.Logger")
 local GameVersion = require("src.core.GameVersion")
 local ModRuntime = require("src.mods.Runtime")
 
@@ -287,15 +288,79 @@ local BEHIND = { down = { 0, -1 }, up = { 0, 1 },
 local AHEAD = { down = { 0, 1 }, up = { 0, -1 },
                 left = { -1, 0 }, right = { 1, 0 } }
 
+-- Behind by 8-way heading (diagonal opposite when diagonal),
+-- nearest valid cell to the ideal behind cell when that is
+-- blocked or occupied; the player's own cell only when no
+-- nearby cell is free. Scripted states keep their cells.
+local function behindCell(ow)
+  local p = ow.player
+  local heading = p.currentHeading and p:currentHeading()
+    or p.heading or p.facing
+  local hd = Collision.DELTA8[heading]
+  local d = hd and { -hd[1], -hd[2] } or BEHIND[p.facing] or { 0, 1 }
+  local idealX, idealY = p.cellX + d[1], p.cellY + d[2]
+  local occupied = {}
+  local function claim(e)
+    if not e then return end
+    if e.cellX ~= nil and e.cellY ~= nil then
+      occupied[e.cellX .. "," .. e.cellY] = true
+    end
+    if e.targetX ~= nil and e.targetY ~= nil then
+      occupied[e.targetX .. "," .. e.targetY] = true
+    end
+  end
+  claim(p)
+  for _, e in ipairs(ow.entities or {}) do claim(e) end
+  for _, e in ipairs(ow.npcs or {}) do claim(e) end
+  local function free(x, y)
+    if occupied[x .. "," .. y] then return false end
+    if not (ow.map:inBounds(x, y) and ow.map:isWalkableCell(x, y)) then
+      return false
+    end
+    if ow.map.warpAtCell and ow.map:warpAtCell(x, y) then return false end
+    return true
+  end
+  local bx, by, motivo
+  if free(idealX, idealY) then
+    bx, by, motivo = idealX, idealY, "detras"
+  else
+    local cands = {}
+    for dy = -3, 3 do
+      for dx = -3, 3 do
+        if dx ~= 0 or dy ~= 0 then
+          local x, y = p.cellX + dx, p.cellY + dy
+          cands[#cands + 1] = { x = x, y = y,
+            score = ((x - idealX) ^ 2 + (y - idealY) ^ 2) * 100
+              + dx * dx + dy * dy }
+        end
+      end
+    end
+    table.sort(cands, function(a, b) return a.score < b.score end)
+    for _, c in ipairs(cands) do
+      if free(c.x, c.y) then
+        bx, by, motivo = c.x, c.y, "cercana-libre"
+        break
+      end
+    end
+    if not bx then bx, by, motivo = p.cellX, p.cellY, "sin-celda-libre" end
+  end
+  Logger.info(
+    "[seguidor-retorno] mapa=%s jugador=(%d,%d) rumbo=%s "
+    .. "seguidor1 celda=(%d,%d) relativo=(%d,%d) motivo=%s",
+    tostring(ow.map and ow.map.id), p.cellX, p.cellY,
+    tostring(heading), bx, by, bx - p.cellX, by - p.cellY, motivo)
+  return bx, by
+end
+
 -- pokeyellow engine/pikachu/pikachu_follow.asm:59
 local function placementCell(ow, state)
   local p = ow.player
+  if state == 2 then return behindCell(ow) end
   local d
   if state == 1 then d = { 1, 0 }
   elseif state == 4 then d = { 0, 1 }
   elseif state == 5 then d = { 0, -1 }
   elseif state == 6 then d = { -1, 0 }
-  elseif state == 2 then d = BEHIND[p.facing]
   elseif state == 7 then d = AHEAD[p.facing]
   else d = { 0, 0 } end
   d = d or { 0, 0 }
@@ -522,6 +587,8 @@ end
 -- The follower only ever retraces cells the player stood on, so a ledge
 -- tile in the trail means the player jumped it (#409).
 local function ledgeStep(game, ow, cx, cy, dir)
+  -- ledges stay cardinal: a diagonal trail step never hops
+  if not Collision.DELTA[dir] then return false end
   local map = ow.map
   local d = Collision.DELTA[dir]
   local fx, fy = cx + d[1], cy + d[2]
@@ -570,7 +637,12 @@ local function tickCollisionCounter(game, ow, npc)
   local input = game.input
   local p = ow.player
   local dir
-  if input then
+  if input and input.movementIntent then
+    -- the dominant cardinal of the 8-way intention (camera rotation
+    -- included via the movement.intent hook), not the first isDown
+    local intent = input:movementIntent(true)
+    dir = intent and intent.dominant or nil
+  elseif input then
     for _, d in ipairs(DIRS) do
       if input:isDown(d) then dir = d break end
     end
@@ -707,14 +779,15 @@ function PikachuFollower.update(game, ow)
     return
   end
   idleReset(npc) -- a real step overrides whatever the idle pose was
-  local dir
-  if npc.cellX < gx then dir = "right"
-  elseif npc.cellX > gx then dir = "left"
-  elseif npc.cellY < gy then dir = "down"
-  else dir = "up" end
-  npc.facing = dir
-  npc.targetX = npc.cellX + (dir == "right" and 1 or dir == "left" and -1 or 0)
-  npc.targetY = npc.cellY + (dir == "down" and 1 or dir == "up" and -1 or 0)
+  -- One step toward the vacated cell, diagonal when the goal is
+  -- diagonal: the follower retraces the player's straight diagonal
+  -- instead of zigzagging behind it in two cardinal steps.
+  local stepDx = gx > npc.cellX and 1 or gx < npc.cellX and -1 or 0
+  local stepDy = gy > npc.cellY and 1 or gy < npc.cellY and -1 or 0
+  local dir = Collision.headingFromDelta(stepDx, stepDy)
+  npc:setHeading(dir)
+  npc.targetX = npc.cellX + stepDx
+  npc.targetY = npc.cellY + stepDy
   -- the cell ahead is the ledge the player hopped: clear both cells in one
   -- step instead of stopping on the ledge (#409).  The trail above holds
   -- this back until the player commits a further step, so it fires from the
@@ -723,7 +796,7 @@ function PikachuFollower.update(game, ow)
   -- is set, and Func_fca0a runs them as two AddPikachuStepVector cells over
   -- one normal step's frames -- no arc and no shadow, the hop command only
   -- doubles the step vector (NPC:update's hopStep span).
-  if ledgeStep(game, ow, npc.cellX, npc.cellY, dir) then
+  if Collision.DELTA[dir] and ledgeStep(game, ow, npc.cellX, npc.cellY, dir) then
     local d = Collision.DELTA[dir]
     npc.targetX, npc.targetY = npc.cellX + d[1] * 2, npc.cellY + d[2] * 2
     npc.goalX, npc.goalY = npc.targetX, npc.targetY
@@ -736,10 +809,34 @@ function PikachuFollower.update(game, ow)
   -- steps are queued (AreThereAtLeastTwoStepsInPikachuFollowCommandBuffer:
   -- walk counter $4 instead of NormalPikachuFollow's $8).
   local stepLen = p.stepFramesCur or p.stepFrames or 16
+  -- Normalize to the cardinal step, then scale by THIS step's shape:
+  -- the player's stepFramesCur already carries sqrt(2) when the
+  -- player stepped diagonally, and inheriting it raw for a cardinal
+  -- follower step (or scaling it again for a diagonal one) would
+  -- apply the factor to the wrong step.
+  -- stepDiagonal survives landing, so an idle player whose last step
+  -- was diagonal still normalizes correctly
+  local playerDiagonal = p.stepDiagonal == true
+  if npc.hopStep then npc.stepFramesScaled = nil end
+  if not npc.hopStep then
+    local cardinalLen = playerDiagonal
+      and math.max(1, math.floor(stepLen / math.sqrt(2) + 0.5)) or stepLen
+    if stepDx ~= 0 and stepDy ~= 0 then
+      stepLen = math.max(1, math.floor(cardinalLen * math.sqrt(2) + 0.5))
+      npc.stepFramesScaled = true
+    else
+      stepLen = cardinalLen
+      npc.stepFramesScaled = nil
+    end
+  end
   -- the hop is never a Fast step: Func_fc7aa jumps to Func_fca0a on the $4
   -- movement status BEFORE it asks AreThereAtLeastTwoSteps..., so its two
   -- cells ride one normal step's frames even though the goal is two away.
-  if far > 1 and not npc.hopStep then
+  -- "more than one cell behind" in steps, not Manhattan cells: a
+  -- diagonal-adjacent goal is one step away, not two.
+  local stepsBehind = math.max(math.abs(npc.cellX - gx),
+                               math.abs(npc.cellY - gy))
+  if stepsBehind > 1 and not npc.hopStep then
     stepLen = math.max(1, math.floor(stepLen / 2))
   end
   npc.stepFrames = stepLen
@@ -1336,10 +1433,12 @@ local HOP_HEIGHT = 8 -- engine/pikachu/pikachu_movement.asm:815
 function PikachuFollower.hopToCounter(ow, done)
   local npc = GameVersion.isYellow() and findFollower(ow) or nil
   local p = ow.player
-  local cx, cy = p:facingCell()
+  local cx, cy = p:cardinalCell()
   -- the nurse is talked to across a counter tile (OverworldState:interact);
-  -- anything else is the .pikachu_above_player no-op path
-  if not npc or p.facing ~= "up" or not ow.map:isCounterCell(cx, cy) then
+  -- anything else is the .pikachu_above_player no-op path.  Counter
+  -- talk-through stays cardinal: heading must be exactly "up".
+  if not npc or p:currentHeading() ~= "up"
+     or not ow.map:isCounterCell(cx, cy) then
     if done then done() end
     return
   end

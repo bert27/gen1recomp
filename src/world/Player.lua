@@ -84,7 +84,9 @@ function Player.new(data, cx, cy, facing)
   end
   self.cellX, self.cellY = cx, cy
   self.px, self.py = cx * 16, cy * 16
-  self.facing = facing or "down"
+  -- heading (8 directions) is the primary movement/rotation state;
+  -- facing is always its cardinal projection (sprite, scripts, save).
+  self:setHeading(Collision.isHeading(facing) and facing or "down")
   self.moving = false
   self.progress = 0
   self.stepFlip = false
@@ -102,6 +104,37 @@ function Player:position()
   return self.cellX, self.cellY
 end
 
+-- The single place heading -> facing projection happens.  `dominant`
+-- is the stronger stick axis when the caller knows it.
+function Player:setHeading(dir, dominant)
+  if not Collision.isHeading(dir) then dir = "down" end
+  self.heading = dir
+  self.facing = Collision.cardinal(dir, dominant)
+  self.headingAngle = Collision.headingAngle(dir)
+  self._headingFacing = self.facing
+  return dir
+end
+
+-- Plenty of engine code still assigns `player.facing = "down"` directly
+-- (warps, scripted moves, the Cycling Road pull).  If facing no longer
+-- matches the projection setHeading left, an external assignment owns
+-- the direction now: adopt it as the heading instead of fighting it.
+function Player:syncHeading()
+  if self.heading == nil or self.facing ~= self._headingFacing then
+    return self:setHeading(self.facing)
+  end
+  return self.heading
+end
+
+function Player:currentHeading()
+  return self:syncHeading()
+end
+
+function Player:headingVector()
+  local d = Collision.DELTA8[self:syncHeading()]
+  return d[1], d[2]
+end
+
 -- How long a fresh turn holds the step off for; see TURN_FRAMES.  The
 -- overlay is detected per source rather than by whether the touch controls
 -- are on screen, so a phone with a controller attached still gets the
@@ -109,8 +142,12 @@ end
 function Player:turnWindow()
   local frames = self.turnFrames or TURN_FRAMES
   local input = require("src.core.Game").input
-  if input and input.isTouchDown and input:isTouchDown(self.facing) then
-    return math.max(frames, TOUCH_TURN_FRAMES)
+  if input and input.isTouchDown then
+    local horiz, vert = Collision.components(self:syncHeading())
+    if (horiz and input:isTouchDown(horiz))
+       or (vert and input:isTouchDown(vert)) then
+      return math.max(frames, TOUCH_TURN_FRAMES)
+    end
   end
   return frames
 end
@@ -124,8 +161,12 @@ function Player:stepLength(dir)
   local onBike = (save and save.onBike and not self.ledgeHop) or false
   local frames = onBike and self.bikeStepFrames or self.stepFrames or STEP_FRAMES
   -- held, so those three cost a walking step -- home/overworld.asm:377
-  dir = dir or self.facing
-  local slope = onBike and self.slopeMap and dir ~= "down" or false
+  dir = dir or self:syncHeading()
+  -- Cycling Road slope by component: any heading with a downward
+  -- component rolls free, the rest (up, sideways, up-diagonals) cost
+  -- the walking step, exactly as the cardinal rule did.
+  local d = Collision.DELTA8[dir] or Collision.DELTA8.down
+  local slope = onBike and self.slopeMap and d[2] <= 0 or false
   if slope then frames = self.stepFrames or STEP_FRAMES end
   -- home/overworld.asm:268-273
   if self.spinning and not self.spinFrames then
@@ -136,34 +177,72 @@ function Player:stepLength(dir)
       onBike = onBike,
       slope = slope and true or false,
       dir = dir,
+      cardinal = Collision.cardinal(dir),
+      diagonal = Collision.isDiagonal(dir),
       surfing = self.surfing and true or false,
       player = self,
       input = Game.input,
       save = save,
     })
   end
-  return math.max(1, math.floor(tonumber(frames) or STEP_FRAMES))
+  frames = math.max(1, math.floor(tonumber(frames) or STEP_FRAMES))
+  -- A diagonal cell is sqrt(2) farther: scale the duration so the
+  -- speed (px/s) matches the cardinal step instead of paying +41%.
+  -- Applied after the movement.speed hook so a mod that halves the
+  -- cardinal step halves the diagonal one too.  16 -> 23, 8 -> 11.
+  if Collision.isDiagonal(dir) then
+    frames = math.max(1, math.floor(frames * math.sqrt(2) + 0.5))
+  end
+  return frames
 end
 
--- Attempt to start a step; returns "moved"|"turned"|"blocked"|nil.
-function Player:tryMove(dir, map, entities)
+-- Attempt to start a step toward a heading (8 directions); returns
+-- "moved"|"turned"|"blocked"|nil plus an info table (or the block
+-- reason).  Rotate first, then advance: from a standstill a heading
+-- change spends the turn window facing the new heading -- diagonal
+-- included -- before any step commits; chained steps (turn not armed)
+-- change heading at the landing cell and step straight away.
+-- opts.dominant: stronger stick axis, for the facing projection and
+-- for which component a slide tries first.
+function Player:tryMove(dir, map, entities, opts)
   if self.moving or self.inputLocked then return nil end
-  if self.facing ~= dir then
-    self.facing = dir
-    self.bumpFrames = nil -- turning to a new facing ends any wall-bonk cycle
+  if not Collision.isHeading(dir) then dir = self:syncHeading() end
+  local dominant = opts and opts.dominant or nil
+  if self:syncHeading() ~= dir then
+    self:setHeading(dir, dominant)
+    self.bumpFrames = nil -- turning to a new heading ends any wall-bonk cycle
     -- .handleDirectionButtonPress only reaches the turn while
     -- wCheckFor180DegreeTurn is still set, and .noDirectionButtonsPressed is
-    -- the one place that sets it (home/overworld.asm), so a facing change
+    -- the one place that sets it (home/overworld.asm), so a heading change
     -- made without the d-pad ever coming up steps straight away rather than
     -- paying the turn delay at every corner (#415)
     if self.turnArmed then
       self.turnArmed = false
       self.turnTimer = self:turnWindow()
-      return "turned"
+      return "turned", { heading = dir, diagonal = Collision.isDiagonal(dir) }
     end
+  elseif dominant and Collision.isDiagonal(dir) then
+    -- same diagonal, stronger axis flipped: keep the projection honest
+    self:setHeading(dir, dominant)
   end
   if self.turnTimer > 0 then return nil end
-  local ok, why = Collision.canMove(map, entities, self, dir)
+  local ok, info = Collision.canMove(map, entities, self, dir)
+  local slideFrom
+  if not ok and Collision.isDiagonal(dir) then
+    -- Slide: the diagonal destination (or its corner) is closed, so
+    -- advance along the free component instead, rotating the heading
+    -- to the direction actually travelled.  Dominant component first.
+    local horiz, vert = Collision.components(dir)
+    local order = dominant == horiz and { horiz, vert } or { vert, horiz }
+    for _, comp in ipairs(order) do
+      local cok, cinfo = Collision.canMove(map, entities, self, comp)
+      if cok then
+        slideFrom, dir, ok, info = dir, comp, true, cinfo
+        self:setHeading(comp)
+        break
+      end
+    end
+  end
   if not ok then
     -- Gen1: a blocked step still animates the player walking in place --
     -- the collision path spends the step's worth of frames running
@@ -173,7 +252,9 @@ function Player:tryMove(dir, map, entities)
     -- Player:update ticks the walk clock while it counts down, so releasing
     -- returns to the standing pose within a step's length.
     self.bumpFrames = self.stepFrames or STEP_FRAMES
-    return "blocked", why
+    self.lastBlockInfo = { heading = dir, reason = info,
+                           diagonal = Collision.isDiagonal(dir) }
+    return "blocked", info
   end
   local tx, ty = Collision.target(self.cellX, self.cellY, dir)
   self.targetX, self.targetY = tx, ty
@@ -181,7 +262,19 @@ function Player:tryMove(dir, map, entities)
   self.bumpFrames = nil -- a real step supersedes any in-place bonk
   self.progress = 0
   self.stepFramesCur = self:stepLength(dir)
-  return "moved"
+  self.stepDiagonal = Collision.isDiagonal(dir)
+  -- What this step is, for the [diagonal-motor] log: the intent heading
+  -- (slideFrom when sliding), the heading actually travelled, and the
+  -- origin cell.  Deviation is measured on landing in update().
+  self.stepInfo = {
+    heading = dir, intentHeading = slideFrom or dir,
+    slide = slideFrom ~= nil,
+    cornerCut = info and info.cornerCut or false,
+    diagonal = Collision.isDiagonal(dir),
+    fromX = self.cellX, fromY = self.cellY, toX = tx, toY = ty,
+    frames = self.stepFramesCur,
+  }
+  return "moved", self.stepInfo
 end
 
 -- Advance one fixed step; returns true when a step just completed.
@@ -239,11 +332,29 @@ function Player:update()
   -- leg cadence stays constant when the bike halves stepFramesCur (only
   -- translation speed doubles, like UpdatePlayerSprite's frame counters)
   self.animClock = (self.animClock or 0) + 1
-  local d = Collision.DELTA[self.facing]
-  local px = math.floor(self.progress * 16 / stepLen)
-  self.px = self.cellX * 16 + d[1] * px
-  self.py = self.cellY * 16 + d[2] * px
+  -- Interpolate along the step vector origin -> destination, never
+  -- along facing: a diagonal step advances px and py together in one
+  -- straight line and never occupies a cardinal intermediate cell.
+  -- Cardinal steps (and a 2-cell hop target) are identical to before.
+  local t = math.floor(self.progress * 16 / stepLen)
+  self.px = self.cellX * 16 + (self.targetX - self.cellX) * t
+  self.py = self.cellY * 16 + (self.targetY - self.cellY) * t
   if self.progress >= stepLen then
+    if self.stepInfo then
+      -- Visible-result measurement for the log: angle between the
+      -- displacement actually drawn and the heading travelled.
+      local dx = (self.targetX - self.cellX) * 16
+      local dy = (self.targetY - self.cellY) * 16
+      local info = self.stepInfo
+      local hd = Collision.DELTA8[info.heading]
+      local cross = dx * hd[2] - dy * hd[1]
+      local dot = dx * hd[1] + dy * hd[2]
+      info.deviationDeg = math.deg(math.abs((math.atan2 or math.atan)(cross, dot)))
+      info.speedPxS = math.sqrt(dx * dx + dy * dy) * 60 / stepLen
+      self.lastStepInfo = info
+      self.justLandedInfo = info
+      self.stepInfo = nil
+    end
     self.cellX, self.cellY = self.targetX, self.targetY
     self.targetX, self.targetY = nil, nil
     self.px, self.py = self.cellX * 16, self.cellY * 16
@@ -259,7 +370,16 @@ function Player:update()
   return false
 end
 
+-- The cell the heading points at: the diagonal cell when rotated
+-- diagonally.  Interaction (talk, sign, hidden object) reads this.
 function Player:facingCell()
+  return Collision.target(self.cellX, self.cellY, self:syncHeading())
+end
+
+-- The cardinal-projection cell, for the actions that stay cardinal by
+-- construction: surf shore/dismount, Cut, counter talk-through.
+function Player:cardinalCell()
+  self:syncHeading()
   return Collision.target(self.cellX, self.cellY, self.facing)
 end
 
@@ -391,7 +511,15 @@ function Player:pose()
                  or (self.surfing and self.surfingPikachu and self.surfPikachuSprite)
                  or (self.surfing and self.surfSprite)
                  or (self.onBike and self.bikeSprite) or self.sprite
-  return sprite, self.px, py, facing, phase, flip, hopping
+  -- Trailing returns (appended, so existing callers are untouched):
+  -- the 8-way heading and its angle (radians, 0 = up, clockwise from
+  -- above).  A 3D renderer rotates the model to headingAngle during
+  -- the turn window and holds it through the step; while spinning the
+  -- sprite facing above is the spin frame, so heading follows it.
+  local heading = self:syncHeading()
+  if facing ~= self.facing then heading = facing end
+  return sprite, self.px, py, facing, phase, flip, hopping,
+         heading, Collision.headingAngle(heading)
 end
 
 function Player:draw(camX, camY)

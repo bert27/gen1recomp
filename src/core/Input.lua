@@ -37,6 +37,17 @@ local DEFAULT_BINDINGS = {
 local STICK_ON = 0.5
 local STICK_OFF = 0.3
 
+-- Movement intention (8 directions) thresholds, magnitude based so a
+-- half-strength diagonal (axis ~0.35 each) counts: enter at 0.38,
+-- keep the sector until the stick falls under 0.20.  Menu cardinal
+-- presses keep the per-axis STICK_ON/OFF above, untouched.
+local INTENT_MAG_ON = 0.38
+local INTENT_MAG_OFF = 0.20
+-- Sector hysteresis in degrees: the stick must cross a 22.5-degree
+-- sector boundary by this much before the heading changes, so riding
+-- the boundary does not flicker cardinal/diagonal.
+local INTENT_SECTOR_HYST = 6
+
 -- Raw joystick defaults + NX overrides live in src/core/GamepadMap.lua
 -- (see RAW_BUTTON_BINDINGS / NX_RAW_BUTTON_BINDINGS and #620 / #632).
 --
@@ -196,6 +207,7 @@ function Input:applyBindings(overlay)
   self.rightStickDir = nil
   self.stickOwner = nil
   self.rightStickOwner = nil
+  self.intentSector = nil
 end
 
 function Input.hotkeyKey(key)
@@ -237,6 +249,7 @@ function Input:reset()
   self.pressed = {}
   self.sources = {}
   self.stickAxis = { x = 0, y = 0 }
+  self.intentSector = nil
   self.stickDir = nil
   self.rightStickAxis = { x = 0, y = 0 }
   self.rightStickDir = nil
@@ -457,6 +470,19 @@ function Input:pollPads()
     end
     self._pollPads = pads
     self._pollPadCount = count
+  end
+  -- Refresh the raw left-stick axes from the pad: gamepadaxis events
+  -- alone left stickAxis stale under some bindings/platforms, which
+  -- is why mods used to poll the joystick themselves.  The movement
+  -- intention below reads stickAxis, so it must be live every step.
+  local pad = pads[1]
+  if pad and pad.getGamepadAxis then
+    local okX, vx = pcall(pad.getGamepadAxis, pad, "leftx")
+    local okY, vy = pcall(pad.getGamepadAxis, pad, "lefty")
+    if okX and okY and type(vx) == "number" and type(vy) == "number" then
+      self.stickAxis = self.stickAxis or { x = 0, y = 0 }
+      self.stickAxis.x, self.stickAxis.y = vx, vy
+    end
   end
   local list = self.padPoll
   if #pads == 0 or not list then return end
@@ -808,6 +834,150 @@ function Input:reconcile()
       end
     end
   end
+end
+
+-- ------------------------------------------------------------------
+-- Movement intention: ONE 8-direction intention per poll, the only
+-- place stick sectors and d-pad combinations become a heading.
+--
+-- Sources, in order: physical directions (d-pad/keyboard/touch/hat,
+-- read from the raw source map so a mod wrapping isDown for menus
+-- cannot double-rotate them; stick-sourced holds are excluded and
+-- replaced by the sector read), else the left stick quantized to 8
+-- sectors with hysteresis, else isDown components (synthetic drivers
+-- and tests that stub isDown without sources).
+--
+-- A mod that rotates the world (camera quadrant) registers the
+-- "movement.intent" hook and rotates intent.dx/dy (and dominant)
+-- there; the engine recomputes heading from the returned vector.
+-- diagonalEnabled=false (MOV. DIAGONALES = NO, via the
+-- "movement.diagonal" hook in OverworldController) collapses the
+-- intention to its dominant cardinal: pure cardinal movement.
+--
+-- Returns { dx, dy, heading, dominant, diagonal, source } or nil.
+-- heading/dominant are direction names ("upright", "up", ...);
+-- dominant is the stronger stick axis, or the vertical component of
+-- an exact d-pad diagonal.
+local INTENT_DIRS = { "up", "down", "left", "right" }
+local INTENT_DELTA = { up = { 0, -1 }, down = { 0, 1 },
+                       left = { -1, 0 }, right = { 1, 0 } }
+local INTENT_SECTORS = {
+  [0] = { 1, 0 }, [1] = { 1, 1 }, [2] = { 0, 1 }, [3] = { -1, 1 },
+  [4] = { -1, 0 }, [5] = { -1, -1 }, [6] = { 0, -1 }, [7] = { 1, -1 },
+}
+
+local function intentHeading(dx, dy)
+  if dx == 0 and dy == 0 then return nil end
+  local vert = dy < 0 and "up" or dy > 0 and "down" or ""
+  local horiz = dx < 0 and "left" or dx > 0 and "right" or ""
+  if vert ~= "" and horiz ~= "" then return vert .. horiz end
+  return vert ~= "" and vert or horiz
+end
+
+local function isStickSource(source)
+  return source:sub(1, 14) == "pad:leftstick_"
+      or source:sub(1, 15) == "pad:rightstick_"
+      or source:sub(1, 6) == "pad:ls" or source:sub(1, 6) == "pad:rs"
+end
+
+function Input:movementIntent(diagonalEnabled)
+  local dx, dy, dominant, source = 0, 0, nil, nil
+  -- physical directions from raw sources (aliases included)
+  local physical = {}
+  for _, dir in ipairs(INTENT_DIRS) do
+    local sources = self.sources and self.sources[dir]
+    if sources then
+      for src in pairs(sources) do
+        if not isStickSource(src) then physical[dir] = true break end
+      end
+    end
+    if self.aliasHeld and self.aliasHeld[dir] then physical[dir] = true end
+  end
+  if physical.up and physical.down then physical.up, physical.down = nil, nil end
+  if physical.left and physical.right then physical.left, physical.right = nil, nil end
+  for _, dir in ipairs(INTENT_DIRS) do
+    if physical[dir] then
+      dx = dx + INTENT_DELTA[dir][1]
+      dy = dy + INTENT_DELTA[dir][2]
+      source = "pad"
+    end
+  end
+  if source == "pad" then self.intentSector = nil end
+  if source == "pad" and dx ~= 0 and dy ~= 0 then
+    dominant = dy < 0 and "up" or "down" -- exact diagonal: vertical
+  end
+  if not source then
+    -- left stick sector (right stick only if the left one was rebound
+    -- away from directions and the right one carries them)
+    local axis = self.stickAxis or { x = 0, y = 0 }
+    local eff = self.effectiveStickBindings
+    if eff and not eff.leftstick_up and not eff.leftstick_right
+       and self.rightStickAxis then
+      axis = self.rightStickAxis
+    end
+    local x, y = axis.x or 0, axis.y or 0
+    local mag = math.sqrt(x * x + y * y)
+    local threshold = self.intentSector ~= nil
+      and INTENT_MAG_OFF or INTENT_MAG_ON
+    if mag >= threshold then
+      local deg = math.deg((math.atan2 or math.atan)(y, x)) % 360
+      local sector = math.floor((deg + 22.5) / 45) % 8
+      if self.intentSector ~= nil and sector ~= self.intentSector then
+        local away = math.abs(((deg - self.intentSector * 45 + 180) % 360) - 180)
+        if away <= 22.5 + INTENT_SECTOR_HYST then
+          sector = self.intentSector
+        end
+      end
+      self.intentSector = sector
+      dx, dy = INTENT_SECTORS[sector][1], INTENT_SECTORS[sector][2]
+      source = "stick"
+      if dx ~= 0 and dy ~= 0 then
+        if math.abs(y) >= math.abs(x) then
+          dominant = y < 0 and "up" or "down"
+        else
+          dominant = x < 0 and "left" or "right"
+        end
+      end
+    else
+      if mag < INTENT_MAG_OFF then self.intentSector = nil end
+    end
+  end
+  if not source then
+    -- synthetic isDown stubs (tests/drivers, no source map)
+    for _, dir in ipairs(INTENT_DIRS) do
+      if self:isDown(dir) then
+        dx = dx + INTENT_DELTA[dir][1]
+        dy = dy + INTENT_DELTA[dir][2]
+        source = "synthetic"
+      end
+    end
+    if dx ~= 0 and dy ~= 0 then dominant = dy < 0 and "up" or "down" end
+  end
+  if not source or (dx == 0 and dy == 0) then return nil end
+  dominant = dominant or intentHeading(dx, dy)
+  local intent = { dx = dx, dy = dy, dominant = dominant, source = source }
+  local Runtime = package.loaded["src.mods.Runtime"]
+  if type(Runtime) == "table" and Runtime.wantsHook
+     and Runtime.wantsHook("movement.intent") then
+    intent = Runtime.call("movement.intent",
+      function(v) return v end, intent, { input = self }) or intent
+    dx = math.max(-1, math.min(1, math.floor(tonumber(intent.dx) or 0)))
+    dy = math.max(-1, math.min(1, math.floor(tonumber(intent.dy) or 0)))
+    if dx == 0 and dy == 0 then return nil end
+    dominant = intent.dominant
+    local horiz, vert = intentHeading(dx, 0), intentHeading(0, dy)
+    if dominant ~= horiz and dominant ~= vert then
+      dominant = vert or horiz
+    end
+    intent.dx, intent.dy, intent.dominant = dx, dy, dominant
+  end
+  if not diagonalEnabled and dx ~= 0 and dy ~= 0 then
+    dx, dy = INTENT_DELTA[dominant][1], INTENT_DELTA[dominant][2]
+  end
+  intent.dx, intent.dy = dx, dy
+  intent.heading = intentHeading(dx, dy)
+  intent.diagonal = dx ~= 0 and dy ~= 0
+  return intent
 end
 
 -- pokefirered/src/main.c:325

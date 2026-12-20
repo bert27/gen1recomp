@@ -138,7 +138,20 @@ function PresentSync.logicRefreshPeriod()
   if PresentSync.needsSoftwareCap() then return nil end
 
   local hz = RefreshRate.hz()
-  if hz and cap == hz then return 1 / hz end
+  if not hz or hz <= 0 then return nil end
+  if cap == hz then return 1 / hz end
+  -- Cap por encima del panel con vsync: manda el panel y la
+  -- cadencia de present es su periodo (cap120 en panel60 presenta
+  -- cada 16,7 ms); sin snap la lógica suavizaba el dt y la fase del
+  -- acumulador quedaba al borde, con fotogramas de 0 y de 2 pasos.
+  if cap > hz and VSync.isOn() then return 1 / hz end
+  -- Cap por debajo del panel dividiéndolo exacto (60 en 120, 30 en
+  -- 60): la rejilla de plan() presenta cada 1/cap, esa es la
+  -- cadencia que la lógica debe snapar. Antes solo cap == hz
+  -- snapaba y cap60/panel120 suavizaba: un dt de 33,3 ms repartía
+  -- su paso extra tres fotogramas después (1,1,2,1) y el jitter
+  -- normal daba fotogramas de 0 y de 2 pasos corriendo.
+  if cap < hz and hz % cap == 0 then return 1 / cap end
   return nil
 end
 

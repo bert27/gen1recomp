@@ -51,7 +51,7 @@ function NPC.new(data, mapId, objDef)
   -- object_event coordinates are already walk-grid cells
   self.cellX, self.cellY = objDef.x, objDef.y
   self.px, self.py = self.cellX * 16, self.cellY * 16
-  self.facing = FACING_FROM_RANGE[objDef.range] or "down"
+  self:setHeading(FACING_FROM_RANGE[objDef.range] or "down")
   self.moving = false
   self.progress = 0
   self.animClock = 0
@@ -68,6 +68,29 @@ function NPC.new(data, mapId, objDef)
   self.roamDirs = turnDirs or ROAM_DIRS.ANY_DIR
   self.timer = love.math.random(30, 120)
   return self
+end
+
+-- Same heading contract as Player: heading (8 directions) is the
+-- movement/rotation state, facing its cardinal projection.  External
+-- `npc.facing = ...` assignments are adopted by syncHeading.
+function NPC:setHeading(dir, dominant)
+  if not Collision.isHeading(dir) then dir = "down" end
+  self.heading = dir
+  self.facing = Collision.cardinal(dir, dominant)
+  self.headingAngle = Collision.headingAngle(dir)
+  self._headingFacing = self.facing
+  return dir
+end
+
+function NPC:syncHeading()
+  if self.heading == nil or self.facing ~= self._headingFacing then
+    return self:setHeading(self.facing)
+  end
+  return self.heading
+end
+
+function NPC:currentHeading()
+  return self:syncHeading()
 end
 
 -- LoadMapHeader .loadSpriteData zeroes the sprite state data and re-seeds
@@ -89,7 +112,8 @@ function NPC:resetToSpawn()
   local def = self.def
   self.cellX, self.cellY = def.x, def.y
   self.px, self.py = self.cellX * 16, self.cellY * 16
-  self.facing = FACING_FROM_RANGE[def.range] or "down"
+  self:setHeading(FACING_FROM_RANGE[def.range] or "down")
+  self.stepFramesScaled = nil
   self.targetX, self.targetY = nil, nil
   self.moving = false
   self.marching = false
@@ -114,7 +138,14 @@ function NPC:update(map, entities)
   -- engine/overworld/movement.asm:301, 32 frames per NPC cell; stepFrames is
   -- the follower's own step length (#410, #409).
   local stepLen = self.stepFrames or STEP_FRAMES
-  local span = self.hopStep and 2 or 1
+  -- A diagonal step covers sqrt(2) the distance at the same speed.
+  -- The follower sets stepFramesScaled when it already scaled its own
+  -- stepFrames, so the factor is never applied twice.
+  if self.moving and not self.hopStep and not self.stepFramesScaled
+     and self.targetX and self.targetY
+     and self.targetX ~= self.cellX and self.targetY ~= self.cellY then
+    stepLen = math.max(1, math.floor(stepLen * math.sqrt(2) + 0.5))
+  end
   if self.moving then
     self.progress = self.progress + 1
     self.animClock = (self.animClock or 0) + 1
@@ -129,19 +160,22 @@ function NPC:update(map, entities)
       end
       return
     end
-    local d = Collision.DELTA[self.facing]
-    -- 1px per 2 frames at the default length; a shortened step scales instead,
-    -- so the cell still lands on a 16px boundary (Player:update does the
-    -- same for the bicycle)
+    -- Interpolate along the step vector origin -> destination (the
+    -- hopStep span is already in the 2-cell target).  Cardinal steps
+    -- are identical to the old facing-axis math; a diagonal step
+    -- advances both axes together, with no intermediate cell.
+    local span = math.max(math.abs(self.targetX - self.cellX),
+                          math.abs(self.targetY - self.cellY), 1)
     local moved = math.floor(self.progress * 16 * span / stepLen)
-    self.px = self.cellX * 16 + d[1] * moved
-    self.py = self.cellY * 16 + d[2] * moved
+    self.px = self.cellX * 16 + (self.targetX - self.cellX) * moved / span
+    self.py = self.cellY * 16 + (self.targetY - self.cellY) * moved / span
     if self.progress >= stepLen then
       self.cellX, self.cellY = self.targetX, self.targetY
       self.targetX, self.targetY = nil, nil
       self.px, self.py = self.cellX * 16, self.cellY * 16
       self.moving = false
       self.hopStep = nil
+      self.stepFramesScaled = nil
       self.stepFlip = not self.stepFlip
     end
     return
@@ -152,12 +186,12 @@ function NPC:update(map, entities)
   -- TryWalking + CanWalkOntoTile .impassable -- movement.asm:262, 673
   if self.pinnedFacing then
     self.timer = love.math.random(1, 128)
-    self.facing = self.pinnedFacing
+    self:setHeading(self.pinnedFacing)
     return
   end
   self.timer = love.math.random(30, 180)
   local dir = self.roamDirs[love.math.random(#self.roamDirs)]
-  self.facing = dir
+  self:setHeading(dir)
   -- pokered engine/overworld/movement.asm:262
   if not self.steps then return end
   if love.math.random() < 0.5 then return end -- sometimes just turn
@@ -193,8 +227,11 @@ function NPC:pose()
   if self.moving then
     flip = math.floor((self.animClock or 0) / 16) % 2 == 1
   end
+  -- Trailing heading + angle, same contract as Player:pose.
+  local heading = self:syncHeading()
   return self.sprite, self.px, self.py, self.facing,
-         self:walkPhase(), flip, false
+         self:walkPhase(), flip, false,
+         heading, Collision.headingAngle(heading)
 end
 
 function NPC:draw(camX, camY)

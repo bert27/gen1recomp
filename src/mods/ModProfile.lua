@@ -182,6 +182,10 @@ function ModProfile.decode(body)
   local ok, data = pcall(SaveSerializer.decode, body)
   if not ok or type(data) ~= "table" then return nil, "BAD FILE" end
   if data.format ~= ModProfile.FORMAT then return nil, "NOT A MODLIST" end
+  local fv = tonumber(data.formatVersion) or 1
+  if fv > ModProfile.FORMAT_VERSION then
+    return nil, "NEWER MODLIST FORMAT"
+  end
   local raw = data.profile
   if type(raw) ~= "table" or type(raw.name) ~= "string" or raw.name == "" then
     return nil, "BAD FILE"

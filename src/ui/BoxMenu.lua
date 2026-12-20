@@ -111,6 +111,7 @@ local function withdraw(game)
         -- nil-indexes it (#304, same family as #233).  Already-shaped mons
         -- (everything the engine itself put in a box) pass through.
         Stats.ensure(game.data.pokemon[mon.species], mon)
+        Boxes.healStored(mon)
         table.remove(box, item.value)
         table.insert(game.save.party, mon)
         local name = monName(game, mon)
@@ -161,8 +162,11 @@ local function deposit(game)
           list.footer = Strings("BOX %d is full!", game.save.currentBox)
           return
         end
+        -- Depositar cura en la fuente canónica (Boxes.depositTo ->
+        -- healStored: HP/PP al máximo, estado limpio), igual que la
+        -- captura enviada a caja y el PC moderno.
         table.remove(game.save.party, item.value)
-        table.insert(active, mon)
+        Boxes.depositTo(game.save, mon, game.save.currentBox)
         -- PIKAHAPPY_DEPOSITED (engine/pokemon/bills_pc.asm:247)
         require("src.world.PikachuFollower")
           .modifyHappiness(game.save, "DEPOSITED", mon)

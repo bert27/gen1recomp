@@ -88,6 +88,17 @@ local function freshState()
     queue = {}, jobs = {}, byKey = {}, epochs = {},
     nextId = 0, seq = 0, current = nil,
     done = 0, failed = 0, cancelled = 0, slices = 0,
+    preemptions = 0,
+    -- [mesher-present] Trozo aprendido GLOBAL (antes por trabajo:
+    -- cada job nuevo empezaba en 64 KiB, doblaba en ~3 trozos
+    -- baratos hasta 512 KiB y repetia el atomico de sincronizacion
+    -- de 28-64 ms de la sesion 20261218_105955; el aprendizaje se
+    -- perdia al terminar el trabajo). Techo aprendido tras un
+    -- trozo caro y prediccion EMA para no empezar un paso que no
+    -- cabe en el presupuesto restante.
+    sliceBytes = SLICE_BYTES, sliceTecho = SLICE_BYTES_MAX,
+    sliceMsEma = nil, pasosDiferidos = 0, conversiones = 0,
+    baratosDesdeTecho = 0,
     bytes = 0, msTotal = 0, msWorstSlice = 0, slackMsTotal = 0,
     pool = {}, poolBytes = 0, poolHits = 0, poolMisses = 0,
     indexCache = {}, -- dtype -> { data=ByteData, filledQuads=n }
@@ -98,8 +109,13 @@ local function ensureState()
   return state
 end
 
+local envDisabled = nil -- entorno inmutable en el proceso
 local function disabled()
-  return os.getenv and os.getenv("POKEPORT_NO_GPU_UPLOAD") ~= nil
+  if envDisabled == nil then
+    envDisabled = os.getenv
+      and os.getenv("POKEPORT_NO_GPU_UPLOAD") ~= nil or false
+  end
+  return envDisabled
 end
 
 function GpuUpload.available()
@@ -174,6 +190,40 @@ local function validateSpec(spec)
     end
     blocks[i] = { data = b.data, byteOffset = byteOffset, nVerts = nVerts }
   end
+  -- Índices de blob (hidratación prebuilt: el blob trae sus
+  -- índices uint32 arbitrarios, no el patrón quad): sin esto la
+  -- hidratación no podía usar la cola y pagaba setVertices/
+  -- setVertexMap síncronos en el hilo principal (12-43 ms por
+  -- llamada con la cola GPU llena, sesión 10:56). spec.index =
+  -- { data=ByteData|string, byteOffset=, count=, dtype= }.
+  -- Excluyente con quadIndices. Los valores no se validan uno a
+  -- uno (sería recorrer el blob en CPU, lo que se evita): es el
+  -- mismo contrato que el setVertexMap directo del mod.
+  local index = nil
+  if spec.index ~= nil then
+    if spec.quadIndices then
+      return nil, "quadIndices e index son excluyentes"
+    end
+    local idx = spec.index
+    if type(idx) ~= "table" then return nil, "index invalido" end
+    local dtype = idx.dtype or "uint32"
+    if dtype ~= "uint16" and dtype ~= "uint32" then
+      return nil, "dtype de indices invalido"
+    end
+    local elemBytes = dtype == "uint16" and 2 or 4
+    local size = blockSize(idx.data)
+    local count = tonumber(idx.count)
+    local byteOffset = tonumber(idx.byteOffset) or 0
+    if not size or not count or count <= 0
+       or count ~= math.floor(count)
+       or byteOffset < 0 or byteOffset ~= math.floor(byteOffset)
+       or byteOffset + count * elemBytes > size
+       or count * elemBytes > MAX_BYTES then
+      return nil, "indices fuera de rango"
+    end
+    index = { data = idx.data, byteOffset = byteOffset,
+      count = count, dtype = dtype, bytes = count * elemBytes }
+  end
   local usage = spec.usage or "static"
   if usage ~= "static" and usage ~= "dynamic" and usage ~= "stream" then
     return nil, "usage invalido"
@@ -181,7 +231,7 @@ local function validateSpec(spec)
   return {
     format = spec.format, stride = stride, sig = sigOrErr,
     blocks = blocks, nVerts = totalVerts, bytes = totalBytes,
-    quadIndices = spec.quadIndices == true,
+    quadIndices = spec.quadIndices == true, index = index,
     usage = usage, pool = spec.pool == true,
   }
 end
@@ -409,14 +459,19 @@ local function stepJob(job)
   if job.phase == "verts" then
     local block = spec.blocks[job.blockIdx]
     if not block then
-      job.phase = spec.quadIndices and "indices" or "finish"
+      job.phase = (spec.quadIndices or spec.index)
+        and "indices" or "finish"
       if spec.quadIndices then
         job.indexQuads = math.floor(spec.nVerts / 4)
         job.indexDone = 0
       end
       return false
     end
-    -- String -> ByteData una sola vez, dentro del presupuesto.
+    -- String -> ByteData una sola vez, como paso PROPIO: antes la
+    -- conversion del bloque entero y el setVertices del trozo
+    -- caian en el mismo paso atomico y el presupuesto no podia
+    -- parar entre ambos. El bucle de pump sigue en el mismo
+    -- presupuesto si queda hueco: no se pierde un fotograma.
     if type(block.data) == "string" then
       local ok, bd = pcall(d.newByteData, block.data)
       if not ok or not bd then
@@ -425,10 +480,12 @@ local function stepJob(job)
       end
       block.data = bd
       block.owned = true
+      st.conversiones = st.conversiones + 1
+      return false
     end
     local remaining = block.nVerts - job.blockDone
     local sliceVerts = math.max(1,
-      math.floor((job.sliceBytes or SLICE_BYTES) / spec.stride))
+      math.floor((st.sliceBytes or SLICE_BYTES) / spec.stride))
     local take = math.min(sliceVerts, remaining)
     local byteOff = block.byteOffset + job.blockDone * spec.stride
     local bytes = take * spec.stride
@@ -458,6 +515,49 @@ local function stepJob(job)
       job.blockIdx = job.blockIdx + 1
       job.blockDone = 0
     end
+    return false
+  end
+
+  if job.phase == "indices" and spec.index then
+    -- setVertexMap es atómico (sin offset que trocear): una
+    -- llamada con vista sobre el blob, dentro del presupuesto
+    -- del bombeo y en la ventana de solape/tras present, no en
+    -- mitad del update del mod. String -> ByteData una vez.
+    local idx = spec.index
+    if type(idx.data) == "string" then
+      local ok, bd = pcall(d.newByteData, idx.data)
+      if not ok or not bd then
+        failJob(job, bd or "newByteData de indices fallo")
+        return true
+      end
+      idx.data, idx.owned = bd, true
+      st.conversiones = st.conversiones + 1
+      return false -- conversion y setVertexMap, pasos separados
+    end
+    local view, releaseView = idx.data, false
+    if idx.byteOffset > 0 or idx.bytes < (blockSize(idx.data) or 0) then
+      if d.newDataView then
+        local ok, v = pcall(d.newDataView, idx.data,
+          idx.byteOffset, idx.bytes)
+        if not ok or not v then failJob(job, v or "newDataView de indices fallo"); return true end
+        view, releaseView = v, true
+      else
+        local ok, v = pcall(d.newByteData, idx.data,
+          idx.byteOffset, idx.bytes)
+        if not ok or not v then failJob(job, v or "newByteData de indices fallo"); return true end
+        view, releaseView = v, true
+      end
+    end
+    local ok, err = pcall(job.mesh.setVertexMap, job.mesh, view,
+      idx.dtype, idx.count)
+    if releaseView and view.release then pcall(view.release, view) end
+    if idx.owned and idx.data.release then
+      pcall(idx.data.release, idx.data)
+      idx.owned = false
+    end
+    if not ok then failJob(job, err); return true end
+    st.bytes = st.bytes + idx.bytes
+    job.phase = "finish"
     return false
   end
 
@@ -497,11 +597,33 @@ local function stepJob(job)
   -- finish: rango de dibujo (pool) y flush para que la subida no caiga
   -- en el primer dibujo si el driver la difiere.
   if spec.pool and job.mesh.setDrawRange then
-    local count = spec.quadIndices and (math.floor(spec.nVerts / 4) * 6)
+    local count = spec.index and spec.index.count
+      or spec.quadIndices and (math.floor(spec.nVerts / 4) * 6)
       or spec.nVerts
-    pcall(job.mesh.setDrawRange, job.mesh, 1, count)
+    -- [falsos-verdes] Si setDrawRange falla, la malla dibuja el
+    -- rango entero del pool (vertices de otro trabajo) y el job se
+    -- daba por ok. Fallo = job fallido con motivo, como el resto.
+    local okRange, errRange = pcall(job.mesh.setDrawRange, job.mesh, 1, count)
+    if not okRange then failJob(job, errRange); return true end
   end
-  if job.mesh.flush then pcall(job.mesh.flush, job.mesh) end
+  if job.mesh.flush and not job.flushHecho then
+    -- Flush como paso propio: si el presupuesto se agoto en el
+    -- paso anterior, pump para antes del flush y este cae en la
+    -- holgura tras present, no pegado al setVertexMap atomico.
+    local okFlush, errFlush = pcall(job.mesh.flush, job.mesh)
+    if not okFlush then
+      -- No marcar hecho ni ok: se re-sondea en el siguiente pump y
+      -- se nombra una vez por job.
+      if not job.flushWarned then
+        job.flushWarned = true
+        print("[gpu-upload] flush=no motivo=" .. tostring(errFlush)
+          .. " se re-sondea")
+      end
+      return false
+    end
+    job.flushHecho = true
+    return false
+  end
   job.status = "ok"
   job.resultMesh = job.mesh
   job.mesh = nil
@@ -521,7 +643,8 @@ end
 
 --- submit(modId, key, spec, opts) -> handle | nil, err
 --- spec: { format=, blocks={{data=ByteData|string, byteOffset=, nVerts=}},
----         quadIndices=bool, usage="static", pool=bool }
+---         quadIndices=bool | index={data=, byteOffset=, count=,
+---         dtype="uint32"|"uint16"}, usage="static", pool=bool }
 --- opts: { priority=number (menor primero), class="visible"|"neighbor"|"prefetch" }
 function GpuUpload.submit(modId, key, spec, opts)
   if not GpuUpload.available() then
@@ -573,7 +696,20 @@ function GpuUpload.poll(modId, handle)
   if handle.status == "ok" then
     local mesh = handle.resultMesh
     handle.resultMesh = nil -- consumo unico, como MeshWorker.poll
-    return { status = "ok", mesh = mesh, bytes = handle.spec.bytes }
+    -- [mesher-present] Conteos sin tabla: el mod contaba indices
+    -- con mesh:getVertexMap(), que copia el mapa entero a una
+    -- tabla Lua por malla (deuda GC de la sesion 105955: hasta
+    -- 121924 KB y paso GC peor de 42,71 ms) solo para hacer #mapa.
+    -- El motor sabe el count que paso a setVertexMap y los
+    -- vertices validados; el mod los contrasta con lo esperado
+    -- y solo cae a getVertexMap con un fork viejo sin estos
+    -- campos (motivo en su log, re-sondeo en cada subida).
+    local spec = handle.spec
+    return { status = "ok", mesh = mesh, bytes = spec.bytes,
+      nVerts = spec.nVerts,
+      nIndices = spec.index and spec.index.count
+        or (spec.quadIndices
+          and math.floor(spec.nVerts / 4) * 6 or nil) }
   elseif handle.status == "error" then
     return { status = "error", err = handle.err }
   elseif handle.status == "cancelled" then
@@ -590,8 +726,9 @@ function GpuUpload.cancel(modId, handle)
     for i, job in ipairs(state.queue) do
       if job == handle then table.remove(state.queue, i) break end
     end
-    handle.status = "cancelled"
-    state.cancelled = state.cancelled + 1
+    -- Un trabajo preemptado vuelve a la cola ya con Mesh creado:
+    -- cancelar debe liberarlo (cancelJob), no solo marcarlo.
+    cancelJob(handle)
   elseif handle.status == "running" then
     handle.cancelled = true -- se aborta en el siguiente trozo
   end
@@ -604,9 +741,8 @@ function GpuUpload.bumpEpoch(modId)
   st.epochs[modId] = (st.epochs[modId] or 0) + 1
   for i = #st.queue, 1, -1 do
     if st.queue[i].modId == modId then
-      st.queue[i].status = "cancelled"
-      table.remove(st.queue, i)
-      st.cancelled = st.cancelled + 1
+      local job = table.remove(st.queue, i)
+      cancelJob(job) -- libera el Mesh si venía preemptado
     end
   end
   if st.current and st.current.modId == modId then
@@ -619,18 +755,84 @@ end
 --- menos un trozo si hay trabajo: sin eso, un presupuesto ridiculo
 --- dejaria lo visible sin subir para siempre. Devuelve ms gastados y
 --- trabajos terminados en esta llamada.
-function GpuUpload.pump(budgetMs)
+-- opts.estricto (bombeo en solape antes de present): si el
+-- trozo medio ya medido no cabe en el presupuesto, no se
+-- empieza ni el primer trozo. Sin esto el primer trozo corre
+-- siempre (progreso garantizado) y un trozo atómico de
+-- sincronización con la cola GPU llena (12-34 ms en el
+-- episodio proxy) empujaba present un vblank entero. El
+-- progreso sigue garantizado fuera del solape: pumpSlack
+-- tras present y uploadNow llaman sin estricto.
+function GpuUpload.pump(budgetMs, opts)
   if not GpuUpload.hasWork() then return 0, 0 end
   if not GpuUpload.available() then return 0, 0 end
   local st = ensureState()
+  if opts and opts.estricto and st.sliceMsEma
+      and st.sliceMsEma > math.max(0, tonumber(budgetMs) or 0) then
+    st.pasosDiferidos = st.pasosDiferidos + 1
+    return 0, 0
+  end
+  -- Preempción por clase: la cola ordena por clase/prioridad
+  -- (jobLess), pero el trabajo en curso nunca cedía: un visible
+  -- enviado mientras un prefetch grande estaba a medias esperaba
+  -- a que terminara entero, inversión de prioridad a grano de
+  -- trabajo. Al entrar a bombear, si lo mejor encolado es de
+  -- clase estrictamente mejor que lo en curso, lo en curso
+  -- vuelve a la cola con su fase/trozo intactos y se retoma
+  -- después. Solo por clase (no por prioridad dentro de la
+  -- clase) para no oscilar entre trabajos visibles.
+  if st.current and #st.queue > 0 then
+    local ahora = clock()
+    local mejor = nil
+    for _, job in ipairs(st.queue) do
+      if not mejor or jobLess(job, mejor, ahora) then mejor = job end
+    end
+    local rango = function(job)
+      local r = CLASS_RANK[job.class] or 1
+      if r == 2 and ahora - job.queuedAt > 5 then r = 1 end
+      return r
+    end
+    if mejor and rango(mejor) < rango(st.current) then
+      st.current.status = "queued"
+      st.queue[#st.queue + 1] = st.current
+      st.current = nil
+      st.preemptions = st.preemptions + 1
+    end
+  end
   local start = clock()
   local deadline = start + math.max(0, tonumber(budgetMs) or 0) / 1000
   local finished = 0
+  local pasosEstePump = 0
+  -- Ordenar UNA vez por pump con el mismo `now`: antes cada
+  -- trabajo que terminaba reordenaba la cola entera con un
+  -- comparador que llamaba clock() en cada comparacion (orden
+  -- inconsistente ademas) y table.remove(queue,1) desplazaba
+  -- O(n) por trabajo. Cabeza local + compactacion al salir;
+  -- nadie encola durante el pump (hilo principal, stepJob
+  -- interno), la preempcion de arriba ya dejo la cola cerrada.
+  local queueHead, queueLen = 1, #st.queue
+  if queueLen > 1 then
+    local ahora = clock()
+    table.sort(st.queue, function(a, b)
+      return jobLess(a, b, ahora) end)
+  end
   while true do
+    -- [mesher-present] No empezar un paso que no cabe: antes el
+    -- deadline solo se miraba DESPUES del paso, asi un paso
+    -- empezado a epsilon del limite pagaba su atomico entero
+    -- (presupuesto visible 2 ms, resumes de 28-64 ms). Con la
+    -- prediccion EMA del paso, el exceso queda acotado al primer
+    -- paso del pump (sin el no avanzaria nunca lo visible).
+    if pasosEstePump > 0 and st.sliceMsEma
+        and clock() + st.sliceMsEma / 1000 > deadline then
+      st.pasosDiferidos = st.pasosDiferidos + 1
+      break
+    end
     if not st.current then
-      table.sort(st.queue, function(a, b) return jobLess(a, b, clock()) end)
-      local job = table.remove(st.queue, 1)
+      local job = st.queue[queueHead]
       if not job then break end
+      st.queue[queueHead] = nil
+      queueHead = queueHead + 1
       if job.cancelled or job.epoch ~= (st.epochs[job.modId] or 0) then
         job.status = "cancelled"
         st.cancelled = st.cancelled + 1
@@ -645,23 +847,46 @@ function GpuUpload.pump(budgetMs)
       local done = stepJob(st.current)
       local sliceMs = (clock() - sliceStart) * 1000
       st.slices = st.slices + 1
-      -- Trozo adaptativo: si subir 64 KiB sale casi gratis (memcpy +
-      -- glBufferSubData sin sincronizar), trozos mayores ahorran
-      -- DataViews y flushes; si un trozo duele, se encoge. El exceso
-      -- sobre el presupuesto sigue acotado a un trozo.
-      if st.current then
-        local cur = st.current.sliceBytes or SLICE_BYTES
-        if sliceMs < 0.25 and cur < SLICE_BYTES_MAX then
-          st.current.sliceBytes = math.min(SLICE_BYTES_MAX, cur * 2)
-        elseif sliceMs > 2 and cur > 16 * 1024 then
-          st.current.sliceBytes = math.max(16 * 1024, math.floor(cur / 2))
+      pasosEstePump = pasosEstePump + 1
+      st.sliceMsEma = st.sliceMsEma
+        and st.sliceMsEma + (sliceMs - st.sliceMsEma) * 0.3
+        or sliceMs
+      -- Trozo adaptativo GLOBAL con techo aprendido: si subir sale
+      -- casi gratis, trozos mayores ahorran DataViews; si un trozo
+      -- duele (>2 ms: sincronizacion con la cola GPU llena), el
+      -- trozo cae a un cuarto y el techo a la mitad, y el techo
+      -- solo se re-sondea de 16 KiB en 16 KiB con trozos baratos.
+      -- Antes era por trabajo y sin techo: cada mapa repetia la
+      -- subida a 512 KiB y el mismo atomico.
+      local cur = st.sliceBytes or SLICE_BYTES
+      if sliceMs < 0.25 then
+        -- Re-sondeo del techo lento (1 de cada 32 trozos
+        -- baratos): subirlo en cada trozo barato volvia a cruzar
+        -- el muro de sincronizacion en el mismo trabajo.
+        st.baratosDesdeTecho = (st.baratosDesdeTecho or 0) + 1
+        if st.baratosDesdeTecho >= 32 then
+          st.baratosDesdeTecho = 0
+          st.sliceTecho = math.min(SLICE_BYTES_MAX,
+            (st.sliceTecho or SLICE_BYTES_MAX) + 16 * 1024)
         end
+        if cur < st.sliceTecho then
+          st.sliceBytes = math.min(st.sliceTecho, cur * 2)
+        end
+      elseif sliceMs > 2 and cur > 16 * 1024 then
+        st.baratosDesdeTecho = 0
+        st.sliceTecho = math.max(16 * 1024, math.floor(cur / 2))
+        st.sliceBytes = math.max(16 * 1024, math.floor(cur / 4))
       end
       if sliceMs > st.msWorstSlice then st.msWorstSlice = sliceMs end
       if done then finished = finished + 1 end
     end
     if clock() >= deadline then break end
-    if not st.current and #st.queue == 0 then break end
+    if not st.current and queueHead > queueLen then break end
+  end
+  if queueHead > 1 then
+    local resto = {}
+    for i = queueHead, queueLen do resto[#resto + 1] = st.queue[i] end
+    st.queue = resto
   end
   local spentMs = (clock() - start) * 1000
   st.msTotal = st.msTotal + spentMs
@@ -711,10 +936,26 @@ function GpuUpload.stats(modId)
     poolBytes = st and st.poolBytes or 0,
     poolHits = st and st.poolHits or 0,
     poolMisses = st and st.poolMisses or 0,
+    preemptions = st and st.preemptions or 0,
+    sliceBytes = st and st.sliceBytes or SLICE_BYTES,
+    sliceTecho = st and st.sliceTecho or SLICE_BYTES_MAX,
+    sliceMsEma = st and st.sliceMsEma or 0,
+    pasosDiferidos = st and st.pasosDiferidos or 0,
+    conversiones = st and st.conversiones or 0,
+    queuedVisible = 0, queuedNeighbor = 0, queuedPrefetch = 0,
   }
   if st then
     for _, job in ipairs(st.queue) do
-      if not modId or job.modId == modId then s.queued = s.queued + 1 end
+      if not modId or job.modId == modId then
+        s.queued = s.queued + 1
+        if job.class == "visible" then
+          s.queuedVisible = s.queuedVisible + 1
+        elseif job.class == "prefetch" then
+          s.queuedPrefetch = s.queuedPrefetch + 1
+        else
+          s.queuedNeighbor = s.queuedNeighbor + 1
+        end
+      end
     end
     if st.current and (not modId or st.current.modId == modId) then
       s.running = 1
@@ -728,6 +969,7 @@ function GpuUpload._setDepsForTest(d) deps = d end
 function GpuUpload._resetForTest()
   state = nil
   deps = nil
+  envDisabled = nil
 end
 
 return GpuUpload

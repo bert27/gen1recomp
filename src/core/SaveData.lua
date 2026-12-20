@@ -1033,7 +1033,16 @@ writeOptions = function(opts, fs, launcherFromDisk)
     opts.modOptions = merged
   end
   splitCartOverlay(opts, cartGlobalValues, onDisk)
-  local encoded = SaveSerializer.encode(opts)
+  -- Escritor y lector tienen que coincidir antes de tocar ningun fichero:
+  -- un valor no finito o demasiado anidado producia bytes que loadOptions
+  -- rechazaba, y el .bak se sobrescribia con esos mismos bytes malos,
+  -- perdiendo tambien la copia buena. Si no verifica, no se escribe nada.
+  local encodeOk, encoded = pcall(SaveSerializer.encode, opts)
+  if not encodeOk or not SaveSerializer.decode(encoded) then
+    Logger.error("options save refused: not readable back (%s)",
+      tostring(encoded))
+    return nil
+  end
   -- Stage the new bytes and roll the last good file aside BEFORE the main
   -- write truncates it, the same tmp/bak dance SaveData.save uses for
   -- progress: whatever ends the process mid-write, one of the three copies
@@ -2602,8 +2611,11 @@ function SaveData.buildMeta(mods, previous, sessionStart)
   end
   local savedAt = os.time()
   if started and started > savedAt then started = savedAt end
+  local prevFormat = type(previous) == "table"
+    and tonumber(previous.format) or nil
   return {
-    format = Version.saveFormat,
+    format = (prevFormat and prevFormat > Version.saveFormat)
+      and prevFormat or Version.saveFormat,
     engine = Version.engine,
     savedAt = savedAt,
     sessionStart = started,
@@ -2703,16 +2715,23 @@ function SaveData.runMigrations(save, modChains, activeMods)
   end)
   -- every step whose from-format the save has not passed yet runs, in
   -- (from, registration) order; a save at the current format runs none
-  local fmt = (save.meta and save.meta.format) or 1
-  if GameVersion.generation() == 1 then
+  if type(save.meta) ~= "table" then save.meta = { mods = {} } end
+  local fmt = tonumber(save.meta.format) or 1
+  if fmt > Version.saveFormat then
+    -- Save de un motor mas nuevo: no rebajar el sello en silencio ni
+    -- fingir que las migraciones lo han entendido. Se carga tal cual y
+    -- el sello se conserva para que el motor nuevo lo reconozca.
+    Logger.error("save format %s is newer than this engine (%d); "
+      .. "loading without downgrading its stamp",
+      tostring(save.meta.format), Version.saveFormat)
+  elseif GameVersion.generation() == 1 then
     for _, m in ipairs(coreMigrations) do
       if m.from >= fmt then m.fn(save) end
     end
   end
-  -- a save that predates meta records an empty mod set: an old vanilla
-  -- save becomes a v2 vanilla save
-  save.meta = save.meta or { mods = {} }
-  save.meta.format = Version.saveFormat
+  if fmt <= Version.saveFormat then
+    save.meta.format = Version.saveFormat
+  end
   for _, active in ipairs(activeMods or {}) do
     local modSave = save.modData and save.modData[active.id]
     local recorded = modChains and modChains[active.id]
@@ -2862,7 +2881,11 @@ function SaveData.save(data, mods)
   for k, v in pairs(data) do
     if k ~= "options" then gameOnly[k] = v end
   end
-  local encoded = SaveSerializer.encode(gameOnly)
+  local encodeOk, encoded = pcall(SaveSerializer.encode, gameOnly)
+  if not encodeOk or not SaveSerializer.decode(encoded) then
+    Logger.error("save refused: not readable back (%s)", tostring(encoded))
+    return false
+  end
   local fs = persistFs(nil)
   -- the active slot may live in saves/<version>/, which must exist before
   -- the .tmp/.bak/main writes land (a no-op for the flat legacy path)

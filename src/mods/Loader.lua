@@ -239,11 +239,23 @@ local rawRequire = require
 -- a module the loader pulls in late on the mod's behalf.  The mod asked for
 -- a facade, not for this module nor for whatever it drags in, so the whole
 -- load runs at shim depth and neither level is attributed to the mod.
+local _engineRequireFallos = {}
 local function engineRequire(name)
   devShim.depth = devShim.depth + 1
   local ok, module = pcall(rawRequire, name)
   devShim.depth = devShim.depth - 1
-  if not ok then return nil end
+  if not ok then
+    -- [auditoria-vrequire] El error se perdia y cada llamada
+    -- reintentaba el require entero (por lote y fotograma).
+    -- Se nombra una vez por modulo; el reintento sigue (un
+    -- modulo puede entrar tras cargar la dylib).
+    if not _engineRequireFallos[name] then
+      _engineRequireFallos[name] = true
+      print("[motor] require de " .. tostring(name)
+        .. " fallo: " .. tostring(module))
+    end
+    return nil
+  end
   return module
 end
 
@@ -625,7 +637,9 @@ function Loader:_discover()
   local roots = { "mods" }
   for _, root in ipairs(roots) do
     if self.fs.getInfo(root) then
-      for _, name in ipairs(self.fs.getDirectoryItems(root)) do
+      local names = self.fs.getDirectoryItems(root) or {}
+      table.sort(names) -- id duplicado: gana siempre la misma carpeta
+      for _, name in ipairs(names) do
         local path = root .. "/" .. name
         local info = self.fs.getInfo(path)
         -- a dev-linked mod dir (ln -s) reports type "symlink" even with
@@ -1646,28 +1660,42 @@ function Loader:_api(mod)
     mesher = (function()
       local NativeMesher = engineRequire("src.mods.NativeMesher")
       local api = NativeMesher and NativeMesher.api
+      local gpuTimersMod = nil -- cacheado: gpuPhase va por fotograma
       if mod.manifest.permissionSet.mesh and api then
         return {
           available = function() return api.available() end,
           version = function() return api.version() end,
+          identity = function()
+            return api.identity and api.identity() or nil end,
           loadError = function() return api.loadError() end,
-          terrainInto = function(_, ...) return api.terrainInto(...) end,
-          wallsInto = function(_, ...) return api.wallsInto(...) end,
-          waterInto = function(_, ...) return api.waterInto(...) end,
-          roofsInto = function(_, ...) return api.roofsInto(...) end,
-          quadsInto = function(_, ...) return api.quadsInto(...) end,
-          fillQuadIndices = function(_, ...) return api.fillQuadIndices(...) end,
-          maxQuads = function(_, ...) return api.maxQuads(...) end,
-          maxWallQuads = function(_, ...) return api.maxWallQuads(...) end,
-          maxRoofQuads = function(_, ...) return api.maxRoofQuads(...) end,
-          maxWaterQuads = function(_, ...) return api.maxWaterQuads(...) end,
-          setThreads = function(_, ...) return api.setThreads(...) end,
-          numThreads = function() return api.numThreads() end,
           resolveChunk = function(_, ...) return api.resolveChunk(...) end,
           resolveFlat = function(_, ...) return api.resolveFlat(...) end,
           meshTrees = function(_, ...) return api.meshTrees(...) end,
           scanChunkBounds = function(_, ...) return api.scanChunkBounds(...) end,
           evalPoseBind = function(_, ...) return api.evalPoseBind(...) end,
+          -- Faltaban en la fachada (fork rust 36526af6): el mod
+          -- rust las busca con type(...) == "function" y sin
+          -- esto caía a su camino anterior en silencio, así que
+          -- skin/frustum/matrices no estaban conectadas de
+          -- verdad pese a existir en NativeMesher.api.
+          skinPartVerts = function(_, ...) return api.skinPartVerts(...) end,
+          frustumCullAabbs = function(_, ...) return api.frustumCullAabbs(...) end,
+          packInstanceMatrices = function(_, ...) return api.packInstanceMatrices(...) end,
+          shuffleColumns = function(_, ...) return api.shuffleColumns(...) end,
+          -- Temporizadores GPU por fase (src/core/GpuTimers.lua):
+          -- el mod marca sus fases (sombras/personajes/hierba)
+          -- dentro de "dibujo" y la línea [gpu] de ritmo.log las
+          -- nombra con lectura diferida, sin sincronizar. Nombre
+          -- acotado validado en el motor; sin GPU disponible es
+          -- no-op. No devuelve datos al mod: el log es del motor.
+          gpuPhaseBegin = function(_, nombre)
+            gpuTimersMod = gpuTimersMod
+              or engineRequire("src.core.GpuTimers") or false
+            if gpuTimersMod then gpuTimersMod.beginPhase(nombre) end
+          end,
+          gpuPhaseEnd = function(_, nombre)
+            if gpuTimersMod then gpuTimersMod.endPhase(nombre) end
+          end,
           buildAvailable = function()
             local MW = engineRequire("src.mods.MeshWorker")
             return MW ~= nil and MW.buildAvailable() and api.available()
@@ -1811,6 +1839,76 @@ function Loader:_api(mod)
             return GU and GU.stats(modId)
               or { available = false, queued = 0, running = 0 }
           end,
+          -- Lotes de dibujo (src/mods/DrawBatch.lua): el mod
+          -- registra mallas/texturas/shader una vez y por
+          -- fotograma envia visibilidad + uniformes en UNA
+          -- llamada; el motor compacta (Rust si la dylib trae
+          -- tm_draw_batch_compact, Lua si no) y envia los draws
+          -- en bloque sin volver al mod por draw. nil,err =
+          -- nada dibujado y el mod va por su camino exacto.
+          -- Contrato completo en docs/draw-batch.md.
+          drawBatchAvailable = function()
+            local DB = engineRequire("src.mods.DrawBatch")
+            if not DB then
+              return false, nil, "fork sin DrawBatch"
+            end
+            return DB.available()
+          end,
+          drawBatchRegister = function(_, spec)
+            local DB = engineRequire("src.mods.DrawBatch")
+            if not DB then return nil, "fork sin DrawBatch" end
+            return DB.register(modId, spec)
+          end,
+          drawBatchUpdate = function(_, batchId, entries)
+            local DB = engineRequire("src.mods.DrawBatch")
+            if not DB then return nil, "fork sin DrawBatch" end
+            return DB.update(modId, batchId, entries)
+          end,
+          drawBatchRelease = function(_, batchId)
+            local DB = engineRequire("src.mods.DrawBatch")
+            return DB ~= nil and DB.release(modId, batchId)
+              or false
+          end,
+          drawBatchExecute = function(_, batchId, opts)
+            local DB = engineRequire("src.mods.DrawBatch")
+            if not DB then return nil, "fork sin DrawBatch" end
+            return DB.execute(modId, batchId, opts)
+          end,
+          drawBatchInvalidateTextures = function()
+            local DB = engineRequire("src.mods.DrawBatch")
+            return DB ~= nil and DB.invalidateTextures()
+              or false
+          end,
+          -- Envio inmediato acordado con los frentes mod:
+          -- submitDrawBatch(pase, lote) con pase terreno,
+          -- arboles o sombras-estatica. false+motivo sin
+          -- dibujar si la validacion falla.
+          submitDrawBatch = function(_, pase, lote)
+            local DS = engineRequire(
+              "src.mods.DrawBatchSubmit")
+            if not DS then
+              return false, "fork-sin-DrawBatchSubmit"
+            end
+            -- [auditoria-vrequire] Nunca lanzar al mod: un
+            -- error a mitad no garantiza "sin dibujar", el
+            -- parcial lo dice con drawn=-1 (desconocido).
+            local okS, resS, extraS, parcialS = pcall(
+              DS.submit, modId, pase, lote)
+            if not okS then
+              return false, "error-motor: " .. tostring(resS),
+                { drawn = -1 }
+            end
+            return resS, extraS, parcialS
+          end,
+          drawBatchStats = function()
+            local DB = engineRequire("src.mods.DrawBatch")
+            if not DB then
+              return { batches = 0, entries = 0, executes = 0,
+                draws = 0, coalesced = 0, binds = 0,
+                modelSends = 0, fallbacks = 0 }
+            end
+            return DB.stats()
+          end,
         }
       end
       local function refuse()
@@ -1822,14 +1920,22 @@ function Loader:_api(mod)
       -- names filesystem paths) never leaks to an unpermissioned mod.
       return { available = function() return false end,
                version = function() return nil end,
+               identity = function() return nil end,
                loadError = function() return nil end,
-               terrainInto = refuse, wallsInto = refuse, waterInto = refuse,
-               roofsInto = refuse, quadsInto = refuse,
-               fillQuadIndices = refuse, maxQuads = refuse,
-               maxWallQuads = refuse, maxRoofQuads = refuse,
-               maxWaterQuads = refuse, setThreads = refuse,
-               numThreads = refuse, resolveChunk = refuse,
+               resolveChunk = refuse,
           resolveFlat = refuse,
+          -- Faltaban en refuse (auditoria 2026-12-16): sin
+          -- permiso, llamarlas daba "attempt to call nil" en
+          -- vez del refuse que nombra el permiso, y una sonda
+          -- type(...) == "function" no distinguia "sin
+          -- permiso" de "fork viejo". Toda funcion de
+          -- NativeMesher.api esta expuesta arriba o rechazada
+          -- aqui (tests/mesher_facade_contract_test.py).
+          meshTrees = refuse, scanChunkBounds = refuse,
+          evalPoseBind = refuse,
+          skinPartVerts = refuse, frustumCullAabbs = refuse,
+          packInstanceMatrices = refuse, shuffleColumns = refuse,
+          gpuPhaseBegin = refuse, gpuPhaseEnd = refuse,
           buildAvailable = function() return false end,
           buildMapAvailable = function() return false end,
           buildChunkAsync = refuse, buildMapAsync = refuse,
@@ -1842,6 +1948,20 @@ function Loader:_api(mod)
           uploadRelease = refuse,
           uploadStats = function()
             return { available = false, queued = 0, running = 0 }
+          end,
+          drawBatchAvailable = function()
+            return false, nil, "sin permiso mesh"
+          end,
+          drawBatchRegister = refuse,
+          drawBatchUpdate = refuse,
+          drawBatchRelease = refuse,
+          drawBatchExecute = refuse,
+          drawBatchInvalidateTextures = refuse,
+          submitDrawBatch = refuse,
+          drawBatchStats = function()
+            return { batches = 0, entries = 0, executes = 0,
+              draws = 0, coalesced = 0, binds = 0,
+              modelSends = 0, fallbacks = 0 }
           end }
     end)(),
     -- namespaced per mod; M11 backs these with save.modData /

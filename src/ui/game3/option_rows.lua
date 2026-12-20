@@ -215,7 +215,7 @@ local function buildRows(ctx, skip)
   for _, slot in ipairs({ "main", "secondary" }) do
     add({
       id = slot == "main" and "shaderfx" or "shaderfx2",
-      label = Strings(slot == "main" and "SHADER FX" or "SHADER FX 2"),
+      label = Strings(slot == "main" and "RETRO FILTER" or "RETRO FILTER 2"),
       value = function()
         return require("src.ui.game3.shaderfx_menu").slotLabel(slot, 64)
       end,
@@ -610,7 +610,7 @@ Rows.GROUPS = {
     members = { "uiLayout", "videoMode", "orientation", "faithfulRes",
                 "screenPos", "fpsCap", "vsync", "logicClock" } },
   { id = "group.graphics", label = "GRAPHICS",
-    members = { "uiLetterbox", "frameType", "shaderfx", "shaderfx2" } },
+    members = { "TERRARIUM:far_proxy", "uiLetterbox", "frameType", "shaderfx", "shaderfx2" } },
   { id = "group.audio", label = "AUDIO",
     members = { "sound", "musicVol", "sfxVol", "musicFilter" } },
   { id = "group.battle", label = "BATTLE OPTIONS",

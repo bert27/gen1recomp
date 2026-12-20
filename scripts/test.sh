@@ -230,6 +230,29 @@ run_tier "T0 NX Gold cache load (maps.lua prefix)" "$LUA" tests/engine/cache_fs_
 run_tier "T0 touch-controls pad cursor" "$LUA" tests/engine/touch_controls_pad_cursor_test.lua
 run_tier "T0 URI launch arguments" "$LUA" tests/engine/launch_uri_args_test.lua
 run_tier "T1/T2 engine invariants + parity gates" "$LUA" tests/run_engine.lua
+# Lotes de dibujo de la fachada de mods: ROM-free, harness puro con love
+# falso. Estaban huerfanos de runner (nadie los corria); aqui entran en el
+# grupo engine que CI ya ejecuta. El contrato de fachada tambien vigila el
+# limite de 300 lineas por fichero nuevo: si salta, es un rojo real.
+run_tier "T2 draw batch equivalence (old loop vs block)" \
+  "$LUA" tests/draw_batch_test.lua
+run_tier "T2 draw batch characters submit" \
+  "$LUA" tests/draw_batch_characters_test.lua
+run_tier "T2 draw batch facade contract (static)" \
+  python3 tests/draw_batch_facade_contract_test.py .
+run_tier "T2 draw batch compact vectors" \
+  python3 tests/draw_batch_compact_vectors.py
+# Contrato OTA de Switch en JS (espejo de src/update/SwitchOta.lua): sin
+# node no hay gate, y se dice en voz alta en vez de dar verde falso. Los
+# runners ubuntu de CI traen node; en un Mac sin node queda omitido.
+if command -v node >/dev/null 2>&1; then
+  run_tier "T2 switch NRO OTA contract (node)" \
+    node --test test/switch-nro-ota.spec.test.js
+else
+  echo ""
+  echo "-- T2 switch NRO OTA contract: skipped (no node on PATH --"
+  echo "   install node to run test/switch-nro-ota.spec.test.js)"
+fi
 # Gen 2 / Crystal: ROM-free (own fixtures, or a self-skip on a missing cache),
 # so it runs here rather than behind the Red content gate below.
 ACTIVE_GROUP=gen2

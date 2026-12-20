@@ -210,7 +210,11 @@ end
 -- from applyOptions, which also runs on boot and on CONTINUE where there is
 -- nothing new to write.
 function Game2:persistOptions()
-  pcall(Save.saveOptions, self.options)
+  -- [falsos-verdes] Devolver el resultado real (nil/false si
+  -- no aterrizo) en vez de tragarlo con pcall suelto.
+  local ok, res = pcall(Save.saveOptions, self.options)
+  if not ok then return nil, res end
+  return res
 end
 Game2.writeOptions = Game2.persistOptions
 

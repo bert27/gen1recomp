@@ -49,9 +49,18 @@ local FramePacing = {}
 -- espera que present() va a hacer de todos modos, en vez de tras
 -- present() empujando la fase del fotograma siguiente.
 local GcSolape = require("src.core.GcSolape")
+-- GpuTimers perezoso: en copias parciales de tests puede no
+-- estar; sin él, la línea [gpu] simplemente no sale.
+local gpuTimersMod = nil
+local function gpuTimers()
+  if gpuTimersMod == nil then
+    local ok, mod = pcall(require, "src.core.GpuTimers")
+    gpuTimersMod = (ok and mod) or false
+  end
+  return gpuTimersMod or nil
+end
 
 local GUARD = 0.0005 -- submit present slightly before it is due
-local GC_CHUNK_KB = 4 -- one collectgarbage step slice; clock-checked
 -- Techos 2026-12-13 (log 054940): 0,6 normal / 1,2 con deuda o
 -- ventana ancha, igual en solape y tras present. Antes 1,2/2,5
 -- (y 4,0 ancha en solape) gastaban 3-4 ms en los fotogramas que
@@ -103,7 +112,6 @@ local state = {
   lastHz = nil,
   lastPresentEnd = nil,
   intervalEma = nil,
-  missed = 0,
   logStarted = false,
   logBuffer = nil, -- últimas líneas de ritmo.log en memoria (ver logLine)
   lastModeKey = nil, -- modo+cap+panel+origen ya logueados
@@ -116,6 +124,7 @@ local state = {
   solapeSinDescontarMs = 0, -- GC+bombeo en solape dentro de noteWork
   pumpSolapeUltimoMs = 0, -- bombeo GPU en solape del último frame
   pumpSolapeEsteFrame = false,
+  pumpTrasEsteFrameMs = 0, -- bombeo en serie tras present (ver slack)
   contadorPump = 0, -- turnos GC/bombeo en ventana estrecha
 }
 
@@ -157,6 +166,62 @@ local function restoActivo()
     restoHabilitado = envFlag("POKEPORT_RESTO_LOG") ~= "0"
   end
   return restoHabilitado
+end
+
+-- Presupuesto del fotograma en segundos: manda el mayor de cap
+-- y panel. Con cap120 en panel60 el fotograma dura 16,7 ms, no
+-- 8,3; con cap30 en panel60 dura 33,3. Antes cada sitio lo
+-- calculaba a su manera (restoNotePlan y plan() usaban 1/cap a
+-- secas): en cap>panel todo fotograma normal salía "vblank
+-- perdido" y el clasificador contaba ruido, no pérdidas.
+local function presupuestoSegundos(cap, hz)
+  cap, hz = tonumber(cap), tonumber(hz)
+  local presupuesto = 0
+  if cap and cap > 0 then presupuesto = math.max(presupuesto, 1 / cap) end
+  if hz and hz > 0 then presupuesto = math.max(presupuesto, 1 / hz) end
+  if presupuesto <= 0 then presupuesto = 1 / 60 end
+  return presupuesto
+end
+FramePacing.presupuestoSegundos = presupuestoSegundos
+
+-- Clasificador único de vblanks perdidos contra el presupuesto
+-- que manda. Intervalo > 1,4 presupuestos = al menos un vblank
+-- perdido; cuántos, por redondeo a múltiplos del presupuesto
+-- menos el fotograma debido. Causa, sin inventar precisión:
+-- fase (present anterior -> llamada a present) dentro del
+-- presupuesto = se llegó a tiempo y present/GPU/compositor
+-- perdió el refresco; fase fuera con update+dibujo por encima
+-- del presupuesto = trabajo; fase fuera con trabajo dentro =
+-- espera antes del trabajo (sleep/eventos/GC/tras present).
+-- La GPU muestreada y diferida no atribuye fotogramas sueltos:
+-- solo entra en la lectura agregada de la ventana.
+function FramePacing.classifyLostVblank(intervalMs, phaseMs,
+    budgetMs, workMs)
+  intervalMs, phaseMs = tonumber(intervalMs), tonumber(phaseMs)
+  budgetMs, workMs = tonumber(budgetMs), tonumber(workMs)
+  if not intervalMs or not budgetMs or budgetMs <= 0 then
+    return nil, 0
+  end
+  if intervalMs <= budgetMs * 1.4 then return nil, 0 end
+  local vblanks = math.max(1,
+    math.floor(intervalMs / budgetMs + 0.5) - 1)
+  if phaseMs and phaseMs <= budgetMs then
+    return "present", vblanks
+  end
+  if workMs and workMs > budgetMs then
+    return "work", vblanks
+  end
+  return "wait", vblanks
+end
+
+-- Nombre histórico para llamantes/tests existentes: present es
+-- llegar a tiempo; trabajo y espera son llegar tarde.
+function FramePacing.clasificaVblank(intervaloMs, faseMs, presupuestoMs)
+  local cause, vblanks = FramePacing.classifyLostVblank(
+    intervaloMs, faseMs, presupuestoMs, nil)
+  if cause == "present" then return "aTiempo", vblanks end
+  if cause then return "tarde", vblanks end
+  return nil, 0
 end
 
 local function restoNuevo()
@@ -205,18 +270,26 @@ local function restoNuevo()
     sumaEventosYExceso = 0, nEventosYExceso = 0,
     sumaSleepYEventos = 0, nSleepYEventos = 0,
     sumaExcesoTrasSleep = 0, nExceso = 0,
-    perdidosATiempo = 0, perdidosTarde = 0,
+    perdidosATiempo = 0, perdidosTarde = 0, sumaVblanks = 0,
+    lostWorkFrames = 0, lostWorkVblanks = 0,
+    lostWaitFrames = 0, lostWaitVblanks = 0,
+    lostPresentFrames = 0, lostPresentVblanks = 0,
+    lateLightFrames = 0, noVsyncFrames = 0,
+    sumLostWorkMs = 0, sumLostPhaseMs = 0,
+    sumLostPresentMs = 0,
     descartados = 0,
     -- [reparacion-142] Peor fotograma de la ventana y
     -- escalares del fotograma en curso (sin asignar tablas
     -- por fotograma; se copian solo si supera 33,4 ms).
     fUpdate = 0, fDibujo = 0, fGcSolape = 0, fPump = 0,
+    fFlush = 0,
     fGc = 0, peorMs = 0, peorUpdate = 0, peorDibujo = 0,
     peorPresent = 0, peorFase = 0, peorGc = 0, peorPump = 0,
     peorFotograma = 0,
   }
 end
 local fotogramaTotal = 0 -- presentados en la sesión
+local sessionLostVblanks = 0 -- total canónico, solo noteRestoPresent
 local function reloj()
   if love and love.timer and love.timer.getTime then
     return love.timer.getTime()
@@ -247,22 +320,26 @@ function FramePacing.reset()
   state.workEma, state.lastMode, state.heapAtCycleEndKB = nil, nil, nil
   state.frames, state.gcMsTotal, state.gcMsWorst, state.gcCycles = 0, 0, 0, 0
   state.sleeps, state.sleepMsTotal = 0, 0
-  state.lastPresentEnd, state.intervalEma, state.missed = nil, nil, 0
+  state.lastPresentEnd, state.intervalEma = nil, nil
   state.presentEmaMs, state.presentSamples = nil, 0
   state.presentUltimoMs = nil
   state.gcSolapeEsteFrame, state.ultimoPresentFin = false, nil
   state.workDevEmaMs, state.solapeSinDescontarMs = nil, 0
   state.pumpSolapeUltimoMs, state.pumpSolapeEsteFrame = 0, false
+  state.pumpTrasEsteFrameMs = 0
   state.contadorPump = 0
   GcSolape.reset()
   ventanaSeq = 0
   fotogramaTotal = 0
+  sessionLostVblanks = 0
   telemetriaMsUltima = nil
   contextoRestoFn = nil
   resto = restoNuevo()
   restoHabilitado = nil
   envCache = {}
   frameCapMod = nil
+  if gpuTimersMod then gpuTimersMod.reset() end
+  gpuTimersMod = nil
   state.logStarted, state.logBuffer, state.lastModeKey = false, nil, nil
   state.lastModeCap, state.lastModeHz = nil, nil
   state.lastModeOrigen, state.lastModeMotivo = nil, nil
@@ -280,6 +357,7 @@ end
 -- media serie tras el vencimiento.
 function FramePacing.noteWork(seconds)
   if type(seconds) ~= "number" or seconds <= 0 or seconds > 1 then return end
+  state.pumpTrasEsteFrameMs = 0
   if state.solapeSinDescontarMs > 0 then
     seconds = math.max(0.0001,
       seconds - state.solapeSinDescontarMs / 1000)
@@ -319,36 +397,33 @@ function FramePacing.workEma()
 end
 
 -- Log en español por stdout y, si hay love.filesystem, a
--- logs/ritmo.log en la carpeta de guardado: print() solo no llega a
--- ningún log de sesión (perf.log es del mod), así que la ausencia de
--- [ritmo] allí no probaba que el ritmo no entrara. Todo con pcall:
--- sin filesystem (tests, luajit pelado) degrada a solo print.
+-- logs/ritmo.log en la carpeta de guardado: print() solo no
+-- llega a ningún log de sesión. Todo con pcall: sin filesystem
+-- (tests, luajit pelado) degrada a solo print.
 --
--- [cap-1718] Sesión 2026-12-12 17:18: ritmo.log llegó con UNA línea
--- (modo=software cap=30) pese a miles de fotogramas: ni [resto] ni el
--- resumen cada 300. La primera línea se escribía con write (truncando
--- el fichero en cada arranque del proceso, p. ej. al volver al
--- lanzador cerrando la ventana) y el resto dependía de append, sin
--- comprobar su resultado. Ahora: al arrancar se lee la cola del
--- fichero anterior, se guarda en memoria acotada y cada línea nueva
--- reescribe esa cola con write (una escritura pequeña cada 300
--- fotogramas, sin spam y sin depender de append). Si write no está,
--- se cae a append como antes.
-local LOG_MAX_LINES = 240 -- cola conservada entre sesiones
-local function logSeed()
-  if state.logBuffer then return end
-  state.logBuffer = {}
-  if not (love and love.filesystem and love.filesystem.read) then return end
-  local ok, contenido = pcall(love.filesystem.read, "logs/ritmo.log")
-  if not ok or type(contenido) ~= "string" then return end
-  for linea in (contenido .. "\n"):gmatch("(.-)\n") do
-    if linea ~= "" then state.logBuffer[#state.logBuffer + 1] = linea end
-  end
-  while #state.logBuffer > LOG_MAX_LINES do
-    table.remove(state.logBuffer, 1)
-  end
-end
-
+-- Truncado por sesión (2026-12-16): antes se sembraba el buffer
+-- con la cola de la sesión anterior (240 líneas) y cada línea
+-- reescribía eso; el ritmo.log de la sesión 10:56 empezaba con
+-- líneas de una sesión cap15 anterior comiendo cuota y
+-- mezclando sesiones en el mismo fichero. Ahora la primera
+-- línea del proceso empieza buffer nuevo con marcador de
+-- arranque fechado y el fichero es solo de esta sesión; el
+-- buffer en memoria se reescribe entero con write cada línea
+-- (cada 300 fotogramas, sin depender de append, que era el
+-- fallo [cap-1718] de la sesión con una sola línea). Dentro de
+-- la sesión se acota a LOG_MAX_LINES conservando el marcador.
+-- Volver al lanzador dentro del mismo proceso no trunca: el
+-- módulo sigue cargado y la sesión continúa; truncar es por
+-- arranque de proceso, que es cuando empieza sesión de log.
+-- Pero un proceso posterior trivial (lanzador/importador/
+-- inactivo en modo software cap 30 al cerrar) truncaba la
+-- sesión jugada y la evidencia se perdía (sesión 200015:
+-- ritmo.log quedó con 2 líneas cap 30). Ahora, antes de
+-- truncar, si el ritmo.log existente parece sesión jugada
+-- (trae [gpu] o resumen, o más de 10 líneas) se guarda
+-- entero en logs/ritmo-anterior.log; un fichero trivial no
+-- pisa ese anterior guardado.
+local LOG_MAX_LINES = 240 -- líneas por sesión, marcador incluido
 local function logLine(line)
   print(line)
   if not (love and love.filesystem
@@ -356,24 +431,104 @@ local function logLine(line)
     return
   end
   pcall(function()
-    logSeed()
     if not state.logStarted then
       state.logStarted = true
+      state.logBuffer = {}
       if love.filesystem.createDirectory then
         love.filesystem.createDirectory("logs")
       end
-      state.logBuffer[#state.logBuffer + 1] =
-        "[ritmo] --- arranque del motor (se conserva la cola anterior) ---"
+      local fecha = "sin-dato"
+      if os and os.date then
+        local ok, f = pcall(os.date, "%Y-%m-%d %H:%M:%S")
+        if ok and type(f) == "string" then fecha = f end
+      end
+      local anteriorGuardado = false
+      if love.filesystem.read and love.filesystem.write then
+        local okRead, previo = pcall(love.filesystem.read,
+          "logs/ritmo.log")
+        if okRead and type(previo) == "string"
+            and #previo > 0 then
+          local _, lineas = previo:gsub("\n", "\n")
+          local jugada = previo:find("[gpu]", 1, true)
+            or previo:find("resumen fotogramas=", 1, true)
+            or lineas > 10
+          if jugada then
+            -- [falsos-verdes] pcall ok no es escritura ok:
+            -- love.filesystem.write devuelve false+motivo sin lanzar.
+            local okWrite, resWrite = pcall(love.filesystem.write,
+              "logs/ritmo-anterior.log", previo)
+            anteriorGuardado = okWrite and resWrite ~= false
+            if not anteriorGuardado then
+              print("[ritmo] sesion-anterior=no-guardada motivo="
+                .. tostring(resWrite))
+            end
+          end
+        end
+      end
+      state.logBuffer[1] = "[ritmo] --- arranque del motor "
+        .. fecha .. " (ritmo.log de esta sesión, truncado"
+        .. (anteriorGuardado
+          and "; sesión anterior en ritmo-anterior.log" or "")
+        .. ") ---"
     end
+    local primera = #state.logBuffer == 1
     state.logBuffer[#state.logBuffer + 1] = line
-    while #state.logBuffer > LOG_MAX_LINES do
-      table.remove(state.logBuffer, 1)
-    end
-    if love.filesystem.write then
-      love.filesystem.write("logs/ritmo.log",
+    -- Escritura incremental: reescribir el buffer entero (hasta
+    -- 240 líneas) en cada logLine era 4 reescrituras completas
+    -- en el mismo fotograma cada 300 (resto + resumen +
+    -- gc-solape + gpu), dentro del wrapper de present/plan y
+    -- empujando el fotograma siguiente. La primera línea
+    -- trunca con write (marcador + línea, como siempre); las
+    -- demás van por append de una línea, con fallback a la
+    -- reescritura entera si append falla o devuelve falso
+    -- (el fallo [cap-1718] no vuelve: append roto = write).
+    -- El recorte a LOG_MAX_LINES se hace por lotes: al pasar
+    -- de LOG_MAX_LINES+60 se reescribe una vez recortado, no
+    -- en cada línea.
+    -- [falsos-verdes] Todo write se comprueba: si la primera
+    -- escritura (truncado) devuelve false, antes se latcheaba
+    -- logStarted y los append siguientes se pegaban al ritmo.log de
+    -- la sesion anterior mezclando sesiones sin una linea de aviso.
+    local function writeBuffer()
+      local okW, resW = pcall(love.filesystem.write, "logs/ritmo.log",
         table.concat(state.logBuffer, "\n") .. "\n")
-    else
-      love.filesystem.append("logs/ritmo.log", line .. "\n")
+      if not okW or resW == false then
+        if not state.logWriteWarned then
+          state.logWriteWarned = true
+          print("[ritmo] escritura=no motivo=" .. tostring(resW)
+            .. " (ritmo.log puede ser de la sesion anterior)")
+        end
+        return false
+      end
+      return true
+    end
+    if primera and love.filesystem.write then
+      if not writeBuffer() then
+        -- No latchear: la siguiente linea reintenta el truncado.
+        state.logStarted = false
+        state.logBuffer = nil
+      end
+    elseif #state.logBuffer > LOG_MAX_LINES + 60
+        and love.filesystem.write then
+      while #state.logBuffer > LOG_MAX_LINES do
+        table.remove(state.logBuffer, 2) -- el marcador no se cae
+      end
+      writeBuffer()
+    elseif love.filesystem.append then
+      local okAppend, resAppend = pcall(
+        love.filesystem.append, "logs/ritmo.log", line .. "\n")
+      if (not okAppend or resAppend == false)
+          and love.filesystem.write then
+        while #state.logBuffer > LOG_MAX_LINES do
+          table.remove(state.logBuffer, 2)
+        end
+        writeBuffer()
+      end
+    elseif love.filesystem.write then
+      while #state.logBuffer > LOG_MAX_LINES do
+        table.remove(state.logBuffer, 2)
+      end
+      writeBuffer()
     end
   end)
 end
@@ -431,20 +586,31 @@ end
 local function maybeLogStats()
   if state.frames % LOG_EVERY_FRAMES ~= 0 then return end
   logLine(("[ritmo] resumen fotogramas=%d modo=%s cap=%s panel=%s "
-    .. "trabajoEMA=%sms intervaloEMA=%sms perdidos=%d gcTotal=%sms "
+    .. "trabajoEMA=%sms intervaloEMA=%sms gcTotal=%sms "
     .. "gcPeor=%sms gcCiclos=%d sleeps=%d sleepTotal=%sms"):format(
     state.frames, tostring(state.lastMode), tostring(state.lastCap),
     state.lastHz and (tostring(state.lastHz) .. "Hz") or "sin-dato",
     state.workEma and ("%.2f"):format(state.workEma * 1000) or "sin-dato",
     state.intervalEma and ("%.2f"):format(state.intervalEma * 1000)
       or "sin-dato",
-    state.missed,
     ("%.1f"):format(state.gcMsTotal), ("%.2f"):format(state.gcMsWorst),
     state.gcCycles, state.sleeps, ("%.1f"):format(state.sleepMsTotal)))
   -- [basura-0233] Gasto/peor paso del GC en solape, junto al
   -- resumen [ritmo] (la guarda por peor paso vive en GcSolape).
   if GcSolape.lineaLog then
     logLine(GcSolape.lineaLog(state.frames))
+  end
+  -- Temporizadores GPU por fase (GpuTimers): misma ventana de
+  -- 300 fotogramas que el resumen; lectura diferida, la línea
+  -- nombra gpuMs por fase o el motivo de no-disponible.
+  local gpu = gpuTimers()
+  if gpu and gpu.lineaLog then
+    -- Intervalo present medio (EMA) de la misma ventana: la
+    -- guardia de suma de GpuTimers lo usa para nombrar si el
+    -- span de fases no puede ser exclusivo en este driver.
+    local linea = gpu.lineaLog(state.intervalEma
+      and state.intervalEma * 1000 or nil)
+    if linea then logLine(linea) end
   end
 end
 
@@ -500,6 +666,25 @@ local function restoMedias()
     excesoTrasSleepMs = media(resto.sumaExcesoTrasSleep, resto.nExceso),
     perdidosATiempo = resto.perdidosATiempo,
     perdidosTarde = resto.perdidosTarde,
+    sumaVblanks = resto.sumaVblanks,
+    lostWorkFrames = resto.lostWorkFrames,
+    lostWorkVblanks = resto.lostWorkVblanks,
+    lostWaitFrames = resto.lostWaitFrames,
+    lostWaitVblanks = resto.lostWaitVblanks,
+    lostPresentFrames = resto.lostPresentFrames,
+    lostPresentVblanks = resto.lostPresentVblanks,
+    lateLightFrames = resto.lateLightFrames,
+    noVsyncFrames = resto.noVsyncFrames,
+    budgetMs = resto.presupuesto and resto.presupuesto * 1000 or nil,
+    lostWorkMeanMs = media(resto.sumLostWorkMs,
+      resto.lostWorkFrames + resto.lostWaitFrames
+        + resto.lostPresentFrames),
+    lostPhaseMeanMs = media(resto.sumLostPhaseMs,
+      resto.lostWorkFrames + resto.lostWaitFrames
+        + resto.lostPresentFrames),
+    lostPresentMeanMs = media(resto.sumLostPresentMs,
+      resto.lostWorkFrames + resto.lostWaitFrames
+        + resto.lostPresentFrames),
     descartados = resto.descartados,
     gcPeorMs = state.gcMsWorst,
     fotogramaTotal = fotogramaTotal,
@@ -607,7 +792,7 @@ local function restoLinea()
     .. "+gcMotor+sleepTrasGc+eventosYExceso) "
     .. "updateTramos(logica=%s musica=%s restoUpdate=%s) "
     .. "tramos=%s sinAtribuir=%s origenCap=%s "
-    .. "vblanksPerdidos llegandoATiempo=%d llegandoTarde=%d "
+    .. "vblanksPerdidos=%d llegandoATiempo=%d llegandoTarde=%d "
     .. "descartados=%d fotograma=%d trabajo=%.2f "
     .. "gcPeor=%s tardios(aTiempo=%d tarde=%d "
     .. "aTiempoPerdido=%d) costeTelemetria=%s "
@@ -631,7 +816,8 @@ local function restoLinea()
     f(m.huecoMotorMs), f(m.updateLogicaMs), f(m.updateMusicaMs),
     f(m.updateRestoMs), f(m.tramosMs), f(m.sinAtribuirMs),
     tostring(m.capOrigen or "sin-dato"),
-    m.perdidosATiempo, m.perdidosTarde, m.descartados,
+    m.sumaVblanks or 0, m.perdidosATiempo, m.perdidosTarde,
+    m.descartados,
     m.fotogramaTotal or 0,
     m.updateMotorMs + m.dibujoMotorMs, f(m.gcPeorMs),
     math.max(0, m.frames - m.perdidosTarde
@@ -646,6 +832,94 @@ local function restoLinea()
       m.peorFaseMs or 0, m.peorGcMs or 0,
       m.peorPumpMs or 0) or "ninguno>33.4",
     lectura)
+end
+
+-- Una sola línea agregada por ventana de 300 fotogramas y solo
+-- si hubo pérdidas: [resto] ya sale siempre y [gpu] trae el
+-- desglose por fases; repetir esto por fotograma o en ventanas
+-- limpias sería el ruido que Yols pidió quitar. La causa por
+-- fotograma sale del clasificador único; la GPU de la ventana
+-- (muestreada 1/10 y leída diferida) solo matiza si la causa
+-- present parece cola GPU o present/compositor, sin atribuir
+-- un fotograma concreto a una fase concreta.
+local GPU_SCENE_PHASES = { "sombras", "terreno", "edificios",
+  "proxy", "arboles", "personajes", "hierba", "agua" }
+local function vblankLine()
+  local m = restoMedias()
+  if not m or (m.sumaVblanks or 0) <= 0 then return nil end
+  local function f(v)
+    return v and ("%.2f"):format(v) or "sin-dato"
+  end
+  local gpuSceneMs, gpuTopName, gpuTopMs, gpuSamples = nil, nil, nil, 0
+  local gpuZeros = 0
+  local gpu = gpuTimers()
+  local gpuStats = gpu and gpu.stats and gpu.stats() or nil
+  if gpuStats and gpuStats.disponible and gpuStats.fases then
+    local total, measured = 0, false
+    for _, name in ipairs(GPU_SCENE_PHASES) do
+      local phase = gpuStats.fases[name]
+      if phase and phase.mediaMs then
+        total = total + phase.mediaMs
+        measured = true
+        gpuSamples = gpuSamples + (phase.segmentos or phase.n or 0)
+        gpuZeros = gpuZeros + (phase.ceros or 0)
+        if not gpuTopMs or phase.mediaMs > gpuTopMs then
+          gpuTopName, gpuTopMs = name, phase.mediaMs
+        end
+      end
+    end
+    if measured then gpuSceneMs = total end
+  end
+  local lostFrames = m.lostWorkFrames + m.lostWaitFrames
+    + m.lostPresentFrames
+  local reading
+  if m.lostWorkVblanks >= m.lostWaitVblanks
+      and m.lostWorkVblanks >= m.lostPresentVblanks
+      and m.lostWorkVblanks > 0 then
+    reading = "manda trabajo serial CPU (update+dibujo+flush+solape) sobre el presupuesto"
+  elseif m.lostWaitVblanks >= m.lostPresentVblanks
+      and m.lostWaitVblanks > 0 then
+    reading = "manda espera antes del trabajo (sleep/eventos/GC/tras present)"
+  elseif gpuSceneMs and gpuSamples > 0
+      and gpuZeros * 2 > gpuSamples then
+    reading = "manda present llegando a tiempo; span GPU no fiable por mayoría de segmentos a cero"
+  elseif gpuSceneMs and m.budgetMs
+      and gpuSceneMs >= m.budgetMs * 0.75 then
+    reading = "manda present llegando a tiempo con GPU de escena alta: probable cola GPU"
+  elseif gpuSceneMs then
+    reading = "manda present llegando a tiempo con GPU de escena contenida: probable present/compositor"
+  else
+    reading = "manda present llegando a tiempo; GPU sin dato en la ventana, no se separa de compositor"
+  end
+  return ("[vblanks] ventana=#%d %df presupuesto=%sms "
+    .. "perdidos=%d fotogramasPerdidos=%d/%d "
+    .. "causa(trabajo=%df/%dv esperaAntes=%df/%dv "
+    .. "presentGpuCompositor=%df/%dv) "
+    .. "enPerdidos(trabajoSerial=%sms fasePresent=%sms present=%sms) "
+    .. "ventana(trabajoSerial=%sms present=%sms cuadro=%sms) "
+    .. "gpuEscenaSpan=%sms/f gpuMayor=%s gpuSegmentos=%d "
+    .. "gpuCeros=%d/%d tardeLeve=%df sinVsync=%df "
+    .. "descartados=%d cuadra=%s "
+    .. "| lectura: %s"):format(
+    m.ventanaId or 0, m.frames, f(m.budgetMs),
+    m.sumaVblanks, lostFrames, m.frames,
+    m.lostWorkFrames, m.lostWorkVblanks,
+    m.lostWaitFrames, m.lostWaitVblanks,
+    m.lostPresentFrames, m.lostPresentVblanks,
+    f(m.lostWorkMeanMs), f(m.lostPhaseMeanMs),
+    f(m.lostPresentMeanMs),
+    f(m.updateMotorMs + m.dibujoMotorMs + (m.flushMs or 0)
+      + (m.gcSolapeMs or 0) + (m.pumpSolapeMs or 0)),
+    f(m.presentMs),
+    f(m.cuadroMs), f(gpuSceneMs),
+    gpuTopName and (gpuTopName .. ":" .. f(gpuTopMs) .. "ms/f")
+      or "sin-dato",
+    gpuSamples, gpuZeros, gpuSamples,
+    m.lateLightFrames or 0, m.noVsyncFrames or 0,
+    m.descartados or 0,
+    (m.lostWorkVblanks + m.lostWaitVblanks
+      + m.lostPresentVblanks == m.sumaVblanks) and "si" or "no",
+    reading)
 end
 
 -- [resto-1294] Marcas que main.lua llama desde los wrappers que ya
@@ -703,7 +977,7 @@ function FramePacing.noteRestoUpdate(inicio, fin, activo)
   resto.planAhora, resto.sleepTrasGc = nil, nil
   resto.fUpdate = restoSuma("sumaUpdate", inicio, fin) or 0
   resto.fDibujo, resto.fGcSolape = 0, 0
-  resto.fPump, resto.fGc = 0, 0
+  resto.fPump, resto.fGc, resto.fFlush = 0, 0, 0
   resto.updateFin = fin
 end
 
@@ -721,6 +995,7 @@ end
 function FramePacing.noteRestoFlush(ms)
   if not restoActivo() or not resto.activo then return end
   if type(ms) == "number" and ms >= 0 and ms <= 250 then
+    resto.fFlush = ms
     resto.sumaFlush = resto.sumaFlush + ms
     resto.nFlush = resto.nFlush + 1
   end
@@ -763,6 +1038,7 @@ function FramePacing.noteRestoPresent(inicio, fin)
       state.presentSamples = state.presentSamples + 1
       state.presentUltimoMs = esperaMs
       state.ultimoPresentFin = fin
+      state.pumpTrasEsteFrameMs = 0
     end
   end
   if not restoActivo() or not resto.activo then return end
@@ -781,17 +1057,45 @@ function FramePacing.noteRestoPresent(inicio, fin)
       resto.ultimoPresentFin, fin)
     if fase and intervalo then
       resto.nIntervalo = resto.nIntervalo + 1
-      -- Vblank perdido: el intervalo supera 1,4 presupuestos. Si la
-      -- fase (cuándo se llamó a present desde el present anterior)
-      -- cabía en el presupuesto, se llegó a tiempo y aun así se
-      -- perdió: espera de GPU/compositor. Si no cabía, se llegó
-      -- tarde por trabajo o sleep.
-      local presupuestoMs = resto.presupuesto and resto.presupuesto * 1000
-      if presupuestoMs and intervalo > presupuestoMs * 1.4 then
-        if fase <= presupuestoMs then
+      local workMs = (resto.fUpdate or 0) + (resto.fDibujo or 0)
+        + (resto.fFlush or 0) + (resto.fGcSolape or 0)
+        + (resto.fPump or 0)
+      local budgetMs = resto.presupuesto
+        and resto.presupuesto * 1000 or nil
+      if budgetMs and intervalo > budgetMs
+          and intervalo <= budgetMs * 1.4 then
+        resto.lateLightFrames = resto.lateLightFrames + 1
+      end
+      local cause, vblanks = FramePacing.classifyLostVblank(
+        intervalo, fase,
+        resto.presupuesto and resto.presupuesto * 1000, workMs)
+      local vsyncProven = resto.vsync and resto.hz
+        and (resto.gated ~= false
+          or ((state.presentSamples or 0) >= PRESENT_MUESTRAS_MIN
+            and (state.presentEmaMs or 0)
+              >= PRESENT_ESPERA_MIN_MS))
+      if cause and not vsyncProven then
+        resto.noVsyncFrames = resto.noVsyncFrames + 1
+        cause = nil
+      end
+      if cause then
+        sessionLostVblanks = sessionLostVblanks + vblanks
+        resto.sumaVblanks = resto.sumaVblanks + vblanks
+        resto.sumLostWorkMs = resto.sumLostWorkMs + workMs
+        resto.sumLostPhaseMs = resto.sumLostPhaseMs + fase
+        resto.sumLostPresentMs = resto.sumLostPresentMs + presentMs
+        if cause == "present" then
           resto.perdidosATiempo = resto.perdidosATiempo + 1
+          resto.lostPresentFrames = resto.lostPresentFrames + 1
+          resto.lostPresentVblanks = resto.lostPresentVblanks + vblanks
+        elseif cause == "work" then
+          resto.perdidosTarde = resto.perdidosTarde + 1
+          resto.lostWorkFrames = resto.lostWorkFrames + 1
+          resto.lostWorkVblanks = resto.lostWorkVblanks + vblanks
         else
           resto.perdidosTarde = resto.perdidosTarde + 1
+          resto.lostWaitFrames = resto.lostWaitFrames + 1
+          resto.lostWaitVblanks = resto.lostWaitVblanks + vblanks
         end
       end
     end
@@ -819,6 +1123,8 @@ function FramePacing.noteRestoPresent(inicio, fin)
     local t0 = reloj()
     local linea = restoLinea()
     if linea then logLine(linea) end
+    local vblanks = vblankLine()
+    if vblanks then logLine(vblanks) end
     telemetriaMsUltima = (reloj() - t0) * 1000
     -- Ventana nueva sin cortar la cadena del fotograma en curso.
     local cadena = {
@@ -853,14 +1159,7 @@ local function restoNotePlan(sleep, mode, opts, origen)
   resto.capOrigen = origen or capOrigenDe(resto.cap, opts)
   resto.planAhora = type(opts.now) == "number" and opts.now or nil
   resto.sleepTrasGc = nil -- lo fija restoNoteGc al acabar el GC
-  local cap, hz = resto.cap or 0, resto.hz
-  if cap > 0 then
-    resto.presupuesto = 1 / cap
-  elseif hz and hz > 0 then
-    resto.presupuesto = 1 / hz
-  else
-    resto.presupuesto = 1 / 60
-  end
+  resto.presupuesto = presupuestoSegundos(resto.cap, resto.hz)
   if resto.ultimoPresentFin and type(opts.now) == "number" then
     if restoSuma("sumaTrasPresent", resto.ultimoPresentFin, opts.now) then
       resto.nTrasPresent = resto.nTrasPresent + 1
@@ -930,11 +1229,9 @@ function FramePacing.plan(opts)
       else
         state.intervalEma = interval
       end
-      local budget = cap > 0 and (1 / cap)
-        or (hz and hz > 0 and (1 / hz) or (1 / 60))
-      if interval > budget * 1.4 then
-        state.missed = state.missed + 1
-      end
+      -- Sin contador de perdidos aquí: el único canónico es
+      -- noteRestoPresent (en juego, por causa y en vblanks).
+      -- Contar también en plan() duplicaba población/unidad.
     end
   end
   state.lastPresentEnd = presentEnd
@@ -1006,17 +1303,32 @@ function FramePacing.plan(opts)
     or (state.presentSamples >= PRESENT_MUESTRAS_MIN
       and state.presentEmaMs ~= nil
       and state.presentEmaMs >= PRESENT_ESPERA_MIN_MS)
-  -- Margen por varianza solo con freno probado: empezar antes hace
-  -- que present espere más, no que el cuadro crezca; sin freno
-  -- (vsync sin efecto) empezar antes subiría la tasa sobre el cap.
-  local workPlan = work
+  -- Margen por varianza solo con freno probado. Ojo al signo según
+  -- el objetivo: en el clásico (acabar justo antes del vencimiento)
+  -- el margen adelanta el arranque y present espera el resto; en
+  -- rejilla el peligro es el contrario, acabar ANTES del vblank
+  -- anterior al debido y voltear ahí (intervalo de medio presupuesto,
+  -- cap roto y dt alternando: cap60/panel120 con trabajo EMA 6,1 ms
+  -- y desviación 2,1 acababa a los 6,3 ms, antes del vblank de los
+  -- 8,3, y volteaba a 120 Hz; cap30/panel60 acababa a los 14,7 de
+  -- 16,7). La fórmula anterior sumaba el margen al trabajo también
+  -- en rejilla, empujando el fin justo al otro lado del borde.
+  -- En rejilla el margen retrasa el arranque: el fin esperado queda
+  -- tras el vblank anterior con guarda+desviación de colchón, y un
+  -- fotograma ligero (trabajo EMA-desviación) aún acaba tras él;
+  -- uno pesado acaba más tarde dentro de la ventana y present
+  -- espera igual al vencimiento debido. Sin freno (vsync sin
+  -- efecto) no hay margen: empezar antes subiría la tasa del cap.
+  local margenVarianza = 0
   if frenoProbado and state.workDevEmaMs then
-    workPlan = work + math.min(0.002, state.workDevEmaMs / 1000)
-    if workPlan > budget then workPlan = budget end
+    margenVarianza = math.min(0.002, state.workDevEmaMs / 1000)
   end
+  local workPlan = work + margenVarianza
+  if workPlan > budget then workPlan = budget end
   if opts.vsyncOn and frenoProbado and panelPeriod
       and budget > panelPeriod * 1.05 then
-    target = presentEnd + budget - panelPeriod - workPlan
+    target = presentEnd + budget - panelPeriod
+      + GUARD + margenVarianza - work
   else
     target = presentEnd + budget - workPlan - GUARD
   end
@@ -1038,7 +1350,15 @@ end
 -- are about to take, or the part of the panel period work does not use.
 function FramePacing.slack(opts)
   opts = opts or {}
-  if opts.sleep and opts.sleep > 0 then return opts.sleep end
+  -- El bombeo en serie tras present ya gastó parte de esta misma
+  -- holgura antes de que main.lua pregunte por el GC: descontarlo
+  -- entero. Antes solo entraba en la EMA de trabajo con peso 0,1,
+  -- así que un bombeo de 2 ms reducía la holgura 0,2 ms y el GC
+  -- volvía a gastar de un hueco ya pagado, empujando la fase.
+  local pumpTras = (state.pumpTrasEsteFrameMs or 0) / 1000
+  if opts.sleep and opts.sleep > 0 then
+    return math.max(0, opts.sleep - pumpTras)
+  end
   local hz = tonumber(opts.hz)
   local cap = tonumber(opts.cap) or 0
   -- El presupuesto del fotograma es el mayor de cap y panel: con cap 60
@@ -1046,10 +1366,7 @@ function FramePacing.slack(opts)
   -- periodo del panel daba hueco cero siempre y el GC acotado nunca
   -- corría en ese régimen (toda la deuda caía en el colector automático
   -- dentro del trabajo). Con cap por encima del panel manda el panel.
-  local period = nil
-  if cap > 0 then period = 1 / cap end
-  if hz and hz > 0 then period = math.max(period or 0, 1 / hz) end
-  if not period then period = 1 / 60 end
+  local period = presupuestoSegundos(cap, hz)
   local work = state.workEma or period * 0.5
   -- [reparacion-128] Slack real: el GC tras present corre dentro
   -- del periodo siguiente (logs 000817: gcMotor 1,32-1,37 ms en
@@ -1057,9 +1374,22 @@ function FramePacing.slack(opts)
   -- margen para varianza/eventos, el presupuesto sobreestima el
   -- hueco y el present siguiente llega tarde tras el vblank.
   -- Dormir para alinear empeora: la palanca es llegar antes.
-  local slack = period - work - 0.002
+  local slack = period - work - 0.002 - pumpTras
   if slack < 0 then slack = 0 end
   return slack
+end
+
+-- ¿El dt anterior perdió un fotograma entero del presupuesto que
+-- manda (el mayor de cap y panel, como en slack)? main.lua lo
+-- comparaba solo con el periodo del panel: con cap60 en panel120
+-- el dt normal de 16,7 ms salía "perdido" cada fotograma y el GC
+-- tras present doblaba su techo (0,6 -> 1,2 ms) compitiendo con
+-- la fase siguiente sin que hubiera vblank perdido que pagar.
+function FramePacing.missedFrame(dt, cap, hz)
+  dt, cap, hz = tonumber(dt), tonumber(cap), tonumber(hz)
+  if not dt or dt <= 0 then return false end
+  if not ((cap and cap > 0) or (hz and hz > 0)) then return false end
+  return dt >= presupuestoSegundos(cap, hz) * 1.8
 end
 
 local function tuneGc(gc)
@@ -1099,7 +1429,7 @@ function FramePacing.gcStep(slackSeconds, opts)
     -- presupuesto sigue acotado por la fracción de holgura de abajo.
     if (tonumber(slackSeconds) or 0) < 0.008 then
       state.gcSolapeEsteFrame = false
-      restoNoteGc(0, (opts.clock or os.clock)())
+      restoNoteGc(0, (opts.clock or reloj)())
       return 0, false
     end
     state.gcSolapeEsteFrame = false
@@ -1159,25 +1489,18 @@ function FramePacing.gcStep(slackSeconds, opts)
     return 0, false
   end
 
-  local start = clock()
-  local deadline = start + budgetMs / 1000
-  local done = false
-  while true do
-    local ok, finished = pcall(gc, "step", GC_CHUNK_KB)
-    if not ok then break end
-    if finished then
-      done = true
-      state.gcCycles = state.gcCycles + 1
-      if heapKB then
-        local okAfter, after = pcall(gc, "count")
-        state.heapAtCycleEndKB = (okAfter and type(after) == "number")
-          and after or heapKB
-      end
-      break
+  -- Paso adaptativo compartido con el solape (GcSolape es el
+  -- dueño único del bucle de pasos: trozo según coste medido y
+  -- parada antes de un paso que no cabe en el presupuesto).
+  local spentMs, done = GcSolape.ejecutarPresupuesto(budgetMs, gc, clock)
+  if done then
+    state.gcCycles = state.gcCycles + 1
+    if heapKB then
+      local okAfter, after = pcall(gc, "count")
+      state.heapAtCycleEndKB = (okAfter and type(after) == "number")
+        and after or heapKB
     end
-    if clock() >= deadline then break end
   end
-  local spentMs = (clock() - start) * 1000
   state.gcMsTotal = state.gcMsTotal + spentMs
   if spentMs > state.gcMsWorst then state.gcMsWorst = spentMs end
   restoNoteGc(spentMs, clock())
@@ -1205,12 +1528,13 @@ function FramePacing.gcSolape(opts)
   if type(gc) == "function" then tuneGc(gc) end
   local cap = tonumber(opts.cap) or 0
   local hz = tonumber(opts.hz)
-  local periodoMs = 1000 / 60
-  if cap > 0 then
-    periodoMs = 1000 / cap
-  elseif hz and hz > 0 then
-    periodoMs = 1000 / hz
-  end
+  -- Periodo que manda = mayor de cap y panel (presupuestoSegundos,
+  -- como slack/missedFrame): cap120 en panel60 presenta cada
+  -- 16,7 ms, no cada 8,3; con 1000/cap la ventana de solape se
+  -- cerraba a mitad de periodo y GC/bombeo perdian el hueco real
+  -- (la deuda caia en el colector automatico dentro del trabajo).
+  -- cap60/panel120 y DISPLAY no cambian: ya daban 16,7 y 1/hz.
+  local periodoMs = presupuestoSegundos(cap, hz) * 1000
   local deuda = false
   if type(gc) == "function" and state.heapAtCycleEndKB then
     local ok, count = pcall(gc, "count")
@@ -1282,12 +1606,13 @@ function FramePacing.presupuestoPumpSolape(opts)
   end
   local cap = tonumber(opts.cap) or 0
   local hz = tonumber(opts.hz)
-  local periodoMs = 1000 / 60
-  if cap > 0 then
-    periodoMs = 1000 / cap
-  elseif hz and hz > 0 then
-    periodoMs = 1000 / hz
-  end
+  -- Periodo que manda = mayor de cap y panel (presupuestoSegundos,
+  -- como slack/missedFrame): cap120 en panel60 presenta cada
+  -- 16,7 ms, no cada 8,3; con 1000/cap la ventana de solape se
+  -- cerraba a mitad de periodo y GC/bombeo perdian el hueco real
+  -- (la deuda caia en el colector automatico dentro del trabajo).
+  -- cap60/panel120 y DISPLAY no cambian: ya daban 16,7 y 1/hz.
+  local periodoMs = presupuestoSegundos(cap, hz) * 1000
   local deuda = false
   local gc = opts.gc or collectgarbage
   if type(gc) == "function" and state.heapAtCycleEndKB then
@@ -1341,8 +1666,11 @@ function FramePacing.pumpSolapeUltimoMs()
 end
 
 -- Trabajo en serie tras present() que noteWork no ve (bombeo de
--- subida GPU en el wrapper de present): si no entra en la EMA, la
--- holgura se sobreestima y pump+GC gastan de un hueco que no hay.
+-- subida GPU en el wrapper de present): se anota el gasto de este
+-- fotograma y slack() lo descuenta entero de la holgura que queda
+-- para el GC. No entra en la EMA de trabajo: la EMA es update+dibujo
+-- y plan() la usa para situar el fin del trabajo; meter el bombeo
+-- ahí adelantaba ese fin en rejilla justo hacia el vblank anterior.
 -- También con ms=0 (main.lua anota cada present): pumpTrasPresent
 -- deja de ser sin-dato cuando el bombeo no entra (ya corrió en
 -- solape, sin cola o sin holgura) y pasa a 0,00 medido.
@@ -1355,9 +1683,7 @@ function FramePacing.noteTrabajoExtra(ms)
       resto.pumpTrasConGasto = resto.pumpTrasConGasto + 1
     end
   end
-  if ms > 0 and state.workEma then
-    state.workEma = state.workEma + (ms / 1000) * 0.1
-  end
+  state.pumpTrasEsteFrameMs = ms
 end
 
 --- [reparacion-142] Id de ventana/fotograma para alinear
@@ -1385,13 +1711,15 @@ function FramePacing.stats()
     sleeps = state.sleeps,
     sleepMsTotal = state.sleepMsTotal,
     intervalEmaMs = state.intervalEma and state.intervalEma * 1000 or nil,
-    missed = state.missed,
+    missed = sessionLostVblanks,
     presentEmaMs = state.presentEmaMs,
     presentSamples = state.presentSamples,
     workDevEmaMs = state.workDevEmaMs,
     gcSolape = GcSolape.stats(),
+    gpu = gpuTimers() and gpuTimers().stats() or nil,
     resto = restoMedias(),
     restoLinea = restoLinea(),
+    vblankLine = vblankLine(),
   }
 end
 

@@ -410,7 +410,7 @@ local function buildRows(game)
         Letterbox.setMode(o.uiLetterbox)
         return true
       end },
-    { id = "shaderfx", label = Strings("SHADER FX"),
+    { id = "shaderfx", label = Strings("RETRO FILTER"),
       value = function(g)
         return shaderfxLabel(ShaderFX.activeEntry("main"))
       end,
@@ -420,7 +420,7 @@ local function buildRows(game)
     -- The secondary slot: same picker screen, opened on "secondary" instead
     -- -- its own row so both slots are visible/settable independently
     -- without a submenu inside a submenu.
-    { id = "shaderfx2", label = Strings("SHADER FX 2"),
+    { id = "shaderfx2", label = Strings("RETRO FILTER 2"),
       value = function(g)
         return shaderfxLabel(ShaderFX.activeEntry("secondary"))
       end,
@@ -748,7 +748,7 @@ local GROUPS = {
   { id = "group.speed", label = "SPEED",
     members = { "textSpeed", "speedOverworld", "speedBattle", "speedMenu" } },
   { id = "group.graphics", label = "GRAPHICS",
-    members = { "colors", "uiLetterbox", "shaderfx", "shaderfx2" } },
+    members = { "TERRARIUM:far_proxy", "colors", "uiLetterbox", "shaderfx", "shaderfx2" } },
   -- A mod's Pipelines row splices in after TILT and is in no group, so it
   -- stays on the top level rather than being swallowed into this page.
   { id = "group.extras", label = "EXTRAS",

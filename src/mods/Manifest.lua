@@ -345,7 +345,9 @@ function Manifest.validate(raw, path)
   local permissions, permissionSet = {}, {}
   for _, name in ipairs(array(raw.permissions)) do
     if Manifest.PERMISSIONS[name] then
-      permissions[#permissions + 1] = name
+      if not permissionSet[name] then
+        permissions[#permissions + 1] = name
+      end
       permissionSet[name] = true
     else
       violation(strict, raw.id, ("unknown permission %q"):format(tostring(name)))
@@ -366,7 +368,12 @@ function Manifest.validate(raw, path)
   -- opt in to networking is a bug in the manifest itself.
   local logUrl = nil
   if raw.log_url ~= nil then
-    if strict and not permissionSet.network then
+    if not strict then
+      -- api 1: el campo no existia; se ignora pero se nombra, no se
+      -- traga en silencio dejando al autor creyendo que reporta.
+      violation(strict, raw.id,
+        "log_url ignored: needs api 2 and the network permission")
+    elseif strict and not permissionSet.network then
       violation(strict, raw.id, "log_url requires the network permission")
     elseif strict and (type(raw.log_url) ~= "string"
         or not raw.log_url:match("^https://")) then

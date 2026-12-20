@@ -80,7 +80,13 @@ local function mesherFacade()
 end
 
 local function buildChunk(payload)
-  local blocks, err = NativeMesher.api.resolveFlat(payload.flat, payload.opts)
+  -- resolveFlat(flat, rect, opts): antes se pasaba opts en el
+  -- hueco de rect y opts quedaba nil. Hoy rect no se usa y opts
+  -- no trae tick (no cruza el canal), asi que no se perdia nada
+  -- visible; pero el dia que resolveFlat use rect/opts, la via
+  -- worker habria recibido los datos cambiados en silencio.
+  local blocks, err = NativeMesher.api.resolveFlat(
+    payload.flat, payload.rect, payload.opts)
   if not blocks then return nil, err end
   local out = {}
   for i = 1, #blocks do

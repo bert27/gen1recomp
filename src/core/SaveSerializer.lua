@@ -9,20 +9,50 @@ local SaveSerializer = {}
 
 -- ------- writer
 
-local function serialize(v, indent)
+-- Tope del lector (MAX_DEPTH abajo): el escritor lo respeta o produciria
+-- un fichero que el propio motor ya no puede leer (clase TAX6: escritor
+-- que instala lo que su validador rechaza).
+local MAX_DEPTH = 128
+
+local function serialize(v, indent, seen)
   indent = indent or 0
   local pad = string.rep("  ", indent)
   local t = type(v)
-  if t == "number" or t == "boolean" then
+  if t == "number" then
+    -- inf/nan se escribian como "inf"/"-nan", que la gramatica del lector
+    -- rechaza: mejor fallar al escribir que guardar un save ilegible.
+    if v ~= v or v == math.huge or v == -math.huge then
+      error("cannot serialize non-finite number")
+    end
+    return tostring(v)
+  elseif t == "boolean" then
     return tostring(v)
   elseif t == "string" then
     return string.format("%q", v)
   elseif t == "table" then
+    if indent >= MAX_DEPTH then
+      error("cannot serialize table nested deeper than " .. MAX_DEPTH)
+    end
+    seen = seen or {}
+    if seen[v] then error("cannot serialize cyclic table") end
+    seen[v] = true
     local keys = {}
-    for k in pairs(v) do table.insert(keys, k) end
+    for k in pairs(v) do
+      local tk = type(k)
+      -- El lector solo reconstruye claves string/number/boolean; una clave
+      -- tabla volveria con otra identidad y una funcion ni se parsea.
+      if tk ~= "string" and tk ~= "number" and tk ~= "boolean" then
+        error("cannot serialize " .. tk .. " table key")
+      end
+      if tk == "number" and (k ~= k or k == math.huge or k == -math.huge) then
+        error("cannot serialize non-finite number table key")
+      end
+      table.insert(keys, k)
+    end
     table.sort(keys, function(a, b)
       local ta, tb = type(a), type(b)
       if ta ~= tb then return ta < tb end
+      if ta == "boolean" then return (a and 1 or 0) < (b and 1 or 0) end
       return a < b
     end)
     if next(v) == nil then return "{}" end
@@ -34,8 +64,10 @@ local function serialize(v, indent)
       else
         key = "[" .. serialize(k) .. "]"
       end
-      table.insert(parts, pad .. "  " .. key .. " = " .. serialize(v[k], indent + 1))
+      table.insert(parts, pad .. "  " .. key .. " = "
+        .. serialize(v[k], indent + 1, seen))
     end
+    seen[v] = nil
     return "{\n" .. table.concat(parts, ",\n") .. ",\n" .. pad .. "}"
   end
   error("cannot serialize " .. t)
@@ -49,6 +81,9 @@ end
 if jit and jit.off then jit.off(serialize, true) end
 
 function SaveSerializer.encode(data)
+  if type(data) ~= "table" then
+    error("cannot serialize " .. type(data) .. " as save root")
+  end
   return "return " .. serialize(data) .. "\n"
 end
 
@@ -62,8 +97,8 @@ local ESCAPES = {
 }
 
 -- recursion cap: a crafted file nesting thousands of braces must fail
--- closed, not blow the interpreter stack
-local MAX_DEPTH = 128
+-- closed, not blow the interpreter stack (MAX_DEPTH vive arriba, junto al
+-- escritor, para que ambos lados compartan el mismo numero)
 
 local function fail(state, why)
   error(("parse error at byte %d: %s"):format(state.pos, why), 0)

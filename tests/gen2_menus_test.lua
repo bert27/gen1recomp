@@ -1101,8 +1101,8 @@ check("and TILT follows VOID FILL", OptionsMenu.ROWS[zoomIndex + 2].label,
 -- By sequence rather than by offset, so inserting a row in the display block
 -- moves the whole run instead of breaking six separate index assertions.
 do
-  local run = { "TILT", "COLOR", "UI LETTERBOX", "SHADER FX",
-                "SHADER FX 2", "VIDEO MODE", "FAITHFUL RATIO", "SCREEN POS",
+  local run = { "TILT", "COLOR", "UI LETTERBOX", "RETRO FILTER",
+                "RETRO FILTER 2", "VIDEO MODE", "FAITHFUL RATIO", "SCREEN POS",
                 "TOUCH PAD" }
   for at, want in ipairs(run) do
     check("display block order: " .. want,
