@@ -28,6 +28,7 @@ local ShadowDynamic = require(
 
 local Submit = {}
 local deps = nil -- costura de tests: { graphics=, env= }
+local _simpleResScratch = { draws = 0, vertices = 0 }
 local totals = { submits = 0, draws = 0, rejected = 0,
   lastReason = nil, porPase = {} }
 
@@ -87,9 +88,11 @@ local function submitSimple(g, lote, pase)
   if type(items) ~= "table" or #items < 1 then
     return reject("lote-vacio")
   end
+  local nItems = #items
   local vertices = 0
   Validate.clearSeen()
-  for i, item in ipairs(items) do
+  for i = 1, nItems do
+    local item = items[i]
     if type(item) ~= "table" or not isMesh(item.mesh) then
       Validate.clearSeen(); return reject("item-" .. i .. "-sin-malla")
     end
@@ -121,7 +124,8 @@ local function submitSimple(g, lote, pase)
   -- si el siguiente item repite malla, cur ya se sabe sin
   -- getTexture. Nada del mod corre entre items del lote.
   local lastMesh, lastTex, lastTexKnown = nil, nil, false
-  for _, item in ipairs(items) do
+  for i = 1, nItems do
+    local item = items[i]
     local mesh, prevTex, touched = item.mesh, nil, false
     if item.texture ~= nil then
       local ok, cur = true, nil
@@ -189,9 +193,11 @@ local function submitSimple(g, lote, pase)
     end
   end
   totals.submits = totals.submits + 1
-  totals.draws = totals.draws + #items
-  anotarPase(pase or "terreno", #items)
-  return true, { draws = #items, vertices = vertices }
+  totals.draws = totals.draws + nItems
+  anotarPase(pase or "terreno", nItems)
+  _simpleResScratch.draws = nItems
+  _simpleResScratch.vertices = vertices
+  return true, _simpleResScratch
 end
 
 --- mesher:submitDrawBatch(pase, lote)

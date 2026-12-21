@@ -49,6 +49,10 @@ local CharactersValidate = require("src.mods.DrawBatchCharactersValidate")
 local validate = CharactersValidate.validate
 local deps = nil -- costura de tests: { graphics = }
 local scratchUniforme, scratchEstado = {}, {}
+local _resOkScratch = { draws = 0, items = 0, omitidos = 0,
+  evitados = 0, vertices = 0 }
+local _resParcialScratch = { drawn = 0, aplicados = 0,
+  omitidos = 0, evitados = 0 }
 -- Clave debil: reutilizar la entrada no retiene mallas liberadas.
 local scratchTextura = setmetatable({}, { __mode = "k" })
 -- Generacion del segmento en curso: las entradas de estado/textura
@@ -150,24 +154,30 @@ function Characters.submit(g, lote)
   local gen = scratchGen
   local ultimoUniforme, ultimoEstado, ultimaTextura =
     scratchUniforme, scratchEstado, scratchTextura
-  for i, item in ipairs(lote.items) do
+  local items = lote.items
+  local nItems = #items
+  for i = 1, nItems do
+    local item = items[i]
+    local tipo = item.tipo
     local ok, errItem = true, nil
-    if item.tipo == "uniforme" then
+    if tipo == "uniforme" then
+      local nombre = item.nombre
       if item._omitir then
         omitidos = omitidos + 1
-      elseif ultimoUniforme[item.nombre] ~= nil
-          and valorUniformeIgual(ultimoUniforme[item.nombre],
+      elseif ultimoUniforme[nombre] ~= nil
+          and valorUniformeIgual(ultimoUniforme[nombre],
             item.fila ~= nil and item.fila or item.valor) then
         evitados = evitados + 1
       elseif item.fila ~= nil then
-        ok, errItem = pcall(sh.send, sh, item.nombre, "row", item.fila)
-        if ok then ultimoUniforme[item.nombre] = item.fila end
+        ok, errItem = pcall(sh.send, sh, nombre, "row", item.fila)
+        if ok then ultimoUniforme[nombre] = item.fila end
       else
-        ok, errItem = pcall(sh.send, sh, item.nombre, item.valor)
-        if ok then ultimoUniforme[item.nombre] = item.valor end
+        ok, errItem = pcall(sh.send, sh, nombre, item.valor)
+        if ok then ultimoUniforme[nombre] = item.valor end
       end
-    elseif item.tipo == "textura" then
-      local previa = ultimaTextura[item.mesh]
+    elseif tipo == "textura" then
+      local mesh = item.mesh
+      local previa = ultimaTextura[mesh]
       if previa and previa.gen == gen
           and previa.texture == item.texture
           and previa.filtro == item.filtro
@@ -179,15 +189,16 @@ function Characters.submit(g, lote)
         ok = applyTexture(item)
         if not ok then errItem = "textura-no-aplicada" end
         if ok then
-          local e = ultimaTextura[item.mesh] or {}
+          local e = previa or {}
           e.gen = gen
           e.texture, e.filtro, e.aniso = item.texture, item.filtro, item.aniso
           e.wrapS, e.wrapT = item.wrapS, item.wrapT
-          ultimaTextura[item.mesh] = e
+          ultimaTextura[mesh] = e
         end
       end
-    elseif item.tipo == "estado" then
-      local previo = ultimoEstado[item.nombre]
+    elseif tipo == "estado" then
+      local nombre = item.nombre
+      local previo = ultimoEstado[nombre]
       if previo and previo.gen == gen and previo.a == item.a
           and previo.b == item.b then
         evitados = evitados + 1
@@ -195,20 +206,21 @@ function Characters.submit(g, lote)
         local okCall, resState = pcall(applyState, g, item)
         ok = okCall and resState == true
         if ok then
-          local e = ultimoEstado[item.nombre] or {}
+          local e = previo or {}
           e.gen = gen
           e.a, e.b = item.a, item.b
-          ultimoEstado[item.nombre] = e
+          ultimoEstado[nombre] = e
         end
       end
-    elseif item.tipo == "dibujo" then
+    elseif tipo == "dibujo" then
       local mesh = item.mesh
       local conRango = item.first ~= nil or item.count ~= nil
       if conRango and not pcall(mesh.setDrawRange, mesh,
           item.first or 1, item.count) then
-        return false, "item-" .. i .. "-setDrawRange-fallo",
-          { drawn = drawn, aplicados = i - 1,
-            omitidos = omitidos, evitados = evitados }
+        local p = _resParcialScratch
+        p.drawn, p.aplicados, p.omitidos, p.evitados =
+          drawn, i - 1, omitidos, evitados
+        return false, "item-" .. i .. "-setDrawRange-fallo", p
       end
       local n = item.instancias or lote.instancias
       if n then
@@ -226,15 +238,17 @@ function Characters.submit(g, lote)
     end
     if not ok then
       -- Motivo con el error real, no solo el generico.
+      local p = _resParcialScratch
+      p.drawn, p.aplicados, p.omitidos, p.evitados =
+        drawn, i - 1, omitidos, evitados
       return false, "item-" .. i .. "-fallo-en-lote: "
-        .. tostring(errItem or "sin-detalle"),
-        { drawn = drawn, aplicados = i - 1,
-          omitidos = omitidos, evitados = evitados }
+        .. tostring(errItem or "sin-detalle"), p
     end
   end
-  return true, { draws = draws, items = #lote.items,
-    omitidos = omitidos, evitados = evitados,
-    vertices = vertices }
+  local r = _resOkScratch
+  r.draws, r.items, r.omitidos, r.evitados, r.vertices =
+    draws, nItems, omitidos, evitados, vertices
+  return true, r
 end
 
 function Characters._setDepsForTest(d)

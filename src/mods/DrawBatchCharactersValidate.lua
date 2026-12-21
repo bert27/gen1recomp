@@ -64,7 +64,9 @@ local function validate(lote)
   end
   local sh = lote.shader
   local draws = 0
-  for i, item in ipairs(items) do
+  local nItems = #items
+  for i = 1, nItems do
+    local item = items[i]
     if type(item) ~= "table" then
       return "item-" .. i .. "-invalido"
     end
