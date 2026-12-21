@@ -568,7 +568,7 @@ local GROUPS = {
     members = { "uiLayout", "videoMode", "orientation", "faithfulRes", "screenPos", "fpsCap",
       "vsync", "logicClock" } },
   { id = "group.graphics", label = Strings.source("GRAPHICS"),
-    members = { "TERRARIUM:far_proxy", "color", "uiLetterbox", "shaderfx", "shaderfx2", "frame" } },
+    members = { "TERRARIUM:far_proxy", "TERRARIUM:gap_fill", "color", "uiLetterbox", "shaderfx", "shaderfx2", "frame" } },
   { id = "group.audio", label = Strings.source("AUDIO"),
     members = { "sound", "musicVol", "sfxVol", "musicFilter", "audioMode" } },
   { id = "group.battle", label = Strings.source("BATTLE OPTIONS"),
