@@ -242,16 +242,24 @@ local function inicializar()
   end
   estado.bitsContador = bitsDe(GL_TIMESTAMP)
   estado.bitsElapsed = bitsDe(GL_TIME_ELAPSED)
+  local envVal = os and os.getenv and os.getenv("POKEPORT_GPU_TIMERS")
+  local permitirElapsed = (envVal == "1" or envVal == "elapsed")
   if gl.counter and estado.bitsContador ~= 0 then
     estado.modo = "timestamp"
-  elseif gl.beginQuery and gl.endQuery
+  elseif permitirElapsed and gl.beginQuery and gl.endQuery
       and estado.bitsElapsed ~= 0 then
     estado.modo = "elapsed"
   else
-    estado.motivo = "driver sin bits de contador GPU "
-      .. "(TIMESTAMP bits=" .. tostring(estado.bitsContador)
-      .. " TIME_ELAPSED bits=" .. tostring(estado.bitsElapsed)
-      .. ": ni marcas ni elapsed, no se mide)"
+    if gl.beginQuery and gl.endQuery and estado.bitsElapsed ~= 0 then
+      estado.motivo = "GL_TIME_ELAPSED desactivado por defecto "
+        .. "(TIMESTAMP bits=0; provoca pausas de 90-200ms en macOS; "
+        .. "usa POKEPORT_GPU_TIMERS=1 para activarlo)"
+    else
+      estado.motivo = "driver sin bits de contador GPU "
+        .. "(TIMESTAMP bits=" .. tostring(estado.bitsContador)
+        .. " TIME_ELAPSED bits=" .. tostring(estado.bitsElapsed)
+        .. ": ni marcas ni elapsed, no se mide)"
+    end
     estado.latcheado = true
     estado.intentos = REINTENTOS_MAX
     return false
