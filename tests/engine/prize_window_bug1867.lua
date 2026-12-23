@@ -243,6 +243,37 @@ do
   end
 end
 
+do
+  -- Mods may offer a fourth prize; it must not collide with NO THANKS.
+  local game = mkGame(9999)
+  local picked
+  local window = PrizeCounter.new(game, {
+    { name = "CHIKORITA", cost = 6500 },
+    { name = "CYNDAQUIL", cost = 6500 },
+    { name = "TOTODILE", cost = 6500 },
+    { name = "LARVITAR", cost = 6500 },
+  }, { onPick = function(row) picked = row end })
+  calls = {}
+  window:draw()
+  check(found("box", function(c)
+    return c[2] == 0 and c[3] == 2 and c[4] == 18 and c[5] == 12
+  end) ~= nil, "four prizes grow the prize box to 18x12")
+  check(found("draw", function(c)
+    return c[2] == "LARVITAR" and c[4] == 80
+  end) ~= nil, "the fourth prize sits on its own row")
+  check(found("draw", function(c)
+    return c[2] == "NO THANKS" and c[4] == 96
+  end) ~= nil, "NO THANKS moves below the fourth prize")
+  pressed = "down"
+  for _ = 1, 6 do window:update(1 / 60) end
+  eq(window.index, 5, "Down stops on NO THANKS below four prizes")
+  window.index = 4
+  pressed = "a"
+  window:update(1 / 60)
+  pressed = nil
+  eq(picked and picked.name, "LARVITAR", "the fourth prize can be picked")
+end
+
 package.loaded["src.render.Font"] = realFont
 package.loaded["src.render.TextBox"] = realTextBox
 package.loaded["src.core.Sound"] = nil
