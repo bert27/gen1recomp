@@ -346,7 +346,9 @@ function UnionCenters.apply(data)
         c.toId = ids[c.to]
         setBlock(def, c.bx, c.by, c.toId)
       end
-      table.remove(def.objects, plan.receptionist.objIndex)
+      -- Temporalmente comentado para mantener visible la recepcionista de planta baja
+      -- mientras terminamos de probar las escaleras y el segundo piso moderno.
+      -- table.remove(def.objects, plan.receptionist.objIndex)
       def.warps[#def.warps + 1] = { x = plan.stairs.x, y = plan.stairs.y,
                                     destMap = UnionCenters.FLOOR_2F, destWarp = 1 }
       plan.warp = #def.warps
