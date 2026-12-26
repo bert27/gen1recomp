@@ -241,7 +241,8 @@ end
 -- tossable, the way the PACK's sell gate treats it.
 function ItemPcMenu:cantToss(id)
   local def = self:def(id)
-  return def ~= nil and def.canToss == false
+  return def ~= nil and (def.canToss == false or def.tossable == false
+    or def.keyItem == true or def.bagPocket == "key" or def.pocket == "key")
 end
 
 -- engine/events/pokecenter_pc.asm:647

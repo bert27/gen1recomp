@@ -222,7 +222,7 @@ local function toss(game)
       if leftOnCancel(item, list) then return end
       list.hollowIndex = list.index -- home/list_menu.asm:91
       local def = game.data.items[item.value]
-      if (def and def.keyItem) or item.value:find("^HM_") then
+      if (def and (def.keyItem or def.tossable == false or def.bagPocket == "key" or def.pocket == "key")) or item.value:find("^HM_") then
         list.footer = romText(game.data, "_TooImportantToTossText", nil)
         return
       end

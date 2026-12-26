@@ -745,9 +745,8 @@ function BagMenu.new(game, opts)
               list.items = fresh
               list.index = math.min(list.index, math.max(1, #list.items))
             end
-            -- KeyItemFlags + HMs decide tossability (not price:
-            -- MOON STONE is price 0 but tossable)
-            if not def or def.keyItem or id:find("^HM_") then
+            -- KeyItemFlags, HMs, tossable=false y bolsillo key deciden si se puede tirar
+            if not def or def.keyItem or def.tossable == false or def.bagPocket == "key" or def.pocket == "key" or id:find("^HM_") then
               showMessages(game, { romText(game.data, "_TooImportantToTossText", nil) },
                 function() itemMenuLoop(1) end)
               return
