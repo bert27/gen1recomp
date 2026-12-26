@@ -2693,6 +2693,8 @@ local function statusMissText(self, record, user, target)
     return self:romLine("_DidntAffectText", displayName(self, target))
   elseif kind == "butItFailed" then
     return self:romLine("_ButItFailedText")
+  elseif kind == "attackMissed" then
+    return self:romLine("_AttackMissedText", displayName(self, user))
   elseif kind == "evadedAttack" then
     return self:romLine("_EvadedAttackText", displayName(self, target))
   end
