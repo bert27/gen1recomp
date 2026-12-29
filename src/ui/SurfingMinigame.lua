@@ -23,6 +23,7 @@ local Font = require("src.render.Font")
 local PixelCanvas = require("src.render.PixelCanvas")
 local Strings = require("src.core.Strings")
 local Music = require("src.core.Music")
+local SurfingAssets = require("src.ui.surfing_minigame_assets")
 local Sound = require("src.core.Sound")
 local bit = require("bit")
 
@@ -544,28 +545,15 @@ function SurfingMinigame.new(game, onDone, skipTitle)
   self.tallyStep = 0
   self.tallyTimer = 0
 
-  -- Load sheets safely across all GameVersion prefix paths
-  local function sheet(path)
-    if not (love and love.graphics and love.graphics.newImage) then return nil end
-    local GameVersion = require("src.core.GameVersion")
-    local prefix = (GameVersion and GameVersion.cachePrefix and GameVersion.cachePrefix(game and game.version)) or "yellow/"
-    local filename = path:match("([^/]+)$") or path
-    local paths = {
-      prefix .. path,
-      path,
-      "yellow/assets/generated/minigame/" .. filename,
-      "assets/generated/minigame/" .. filename,
-    }
-    for _, p in ipairs(paths) do
-      local ok, img = pcall(love.graphics.newImage, p)
-      if ok and img then return img end
-    end
-    return nil
-  end
-  self.bg = sheet("assets/generated/minigame/surf_1a.png")
-  self.ob = sheet("assets/generated/minigame/surf_1b.png")
-  self.intro = sheet("assets/generated/minigame/surf_1c.png")
-  self.titleBg = sheet("assets/generated/minigame/title_bg.png")
+  -- Hojas gráficas: caché de Amarilla o, en instalación solo Azul, la
+  -- copia canónica del mod morebuildings (ver surfing_minigame_assets).
+  -- Si falta alguna, el módulo lo registra en el log con el motivo.
+  local sheets, missingSheets = SurfingAssets.load(game)
+  self.bg = sheets.bg
+  self.ob = sheets.ob
+  self.intro = sheets.intro
+  self.titleBg = sheets.titleBg
+  self.missingSheets = missingSheets
 
   if self.bg then
     self.tq = {}
