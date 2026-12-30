@@ -125,23 +125,18 @@ function Damage.critRoll(ruleset, attacker, moveId, rng, highCrit)
   return rng(0, 255) < b
 end
 
--- Exact number of the 256 RNG outcomes that pass MoveHitTest.  Keeping the
--- threshold public lets read-only UIs preview the same rules the roll uses.
+-- Umbral exacto RNG de MoveHitTest; público para previsualizar la tirada.
 function Damage.accuracyThreshold(ruleset, move, attacker, defender)
-  -- X ACCURACY sets USING_X_ACCURACY: the move simply never misses
-  -- (MoveHitTest returns before any accuracy math, 1/256 included)
+  -- Precisión X nunca falla, incluido el 1/256.
   if attacker.xAccuracy then return 256 end
   local acc = math.floor(move.accuracy * 255 / 100)
   local accuracyStage = attacker.stages and attacker.stages.accuracy or 0
   local evasionStage = defender.stages and defender.stages.evasion or 0
-  -- CalcHitChance scales by the accuracy stage and the evasion stage as
-  -- two separate ratio multiplications, clamping each result
+  -- Cada etapa multiplica por separado y se limita a 255.
   acc = math.min(255, Stats.applyStage(acc, accuracyStage))
   acc = math.min(255, Stats.applyStage(acc, -evasionStage))
-  if not ruleset.oneIn256Miss and move.accuracy >= 100
-     and accuracyStage >= evasionStage then
-    return 256
-  end
+  -- Sin 1/256, un 255 ya modificado es seguro (Hipnosis a etapas máximas).
+  if not ruleset.oneIn256Miss and acc == 255 then return 256 end
   return acc
 end
 
@@ -149,7 +144,7 @@ function Damage.accuracyChance(ruleset, move, attacker, defender)
   return Damage.accuracyThreshold(ruleset, move, attacker, defender) * 100 / 256
 end
 
--- Accuracy test: rand(0..255) < the shared ruleset-aware threshold.
+-- Tirada de precisión contra el umbral compartido según reglamento.
 function Damage.accuracyRoll(ruleset, move, attacker, defender, rng)
   rng = rng or love.math.random
   local acc = Damage.accuracyThreshold(ruleset, move, attacker, defender)

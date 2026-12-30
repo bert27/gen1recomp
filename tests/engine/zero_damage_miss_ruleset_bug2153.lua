@@ -53,5 +53,45 @@ T.eq(Damage.accuracyThreshold(modern, { accuracy = 100 }, atk, dfn), 256,
 T.eq(Damage.accuracyThreshold(faithful, { accuracy = 100 }, atk, dfn), 255,
   "gen1_faithful keeps it")
 
+-- El 255 seguro se decide tras aplicar etapas, no por la precisión base.
+local function staged(accuracyStage, evasionStage, xAccuracy)
+  return { stages = { accuracy = accuracyStage }, xAccuracy = xAccuracy },
+    { stages = { evasion = evasionStage } }
+end
+local roll255 = function() return 255 end
+local maxAtk, maxDef = staged(6, -6)
+T.eq(Damage.accuracyThreshold(modern, { accuracy = 60 }, maxAtk, maxDef), 256,
+  "modern_clean Hypnosis at max stages cannot roll the 1/256 miss")
+T.eq(Damage.accuracyRoll(modern, { accuracy = 60 }, maxAtk, maxDef, roll255),
+  true, "modern_clean Hypnosis hits on roll 255 at max stages")
+T.eq(Damage.accuracyThreshold(faithful, { accuracy = 60 }, maxAtk, maxDef), 255,
+  "gen1_faithful Hypnosis at max stages keeps the 1/256 miss")
+T.eq(Damage.accuracyRoll(faithful, { accuracy = 60 }, maxAtk, maxDef, roll255),
+  false, "gen1_faithful Hypnosis misses on roll 255 at max stages")
+T.eq(Damage.accuracyRoll(faithful, { accuracy = 60 }, maxAtk, maxDef,
+  function() return 254 end), true,
+  "gen1_faithful Hypnosis hits on roll 254 at max stages")
+T.eq(Damage.accuracyThreshold(modern, { accuracy = 95 }, maxAtk, maxDef), 256,
+  "modern_clean sub-100 accuracy is certain once stages cap it at 255")
+T.eq(Damage.accuracyThreshold(modern, { accuracy = 30 }, maxAtk, maxDef), 256,
+  "modern_clean OHKO base accuracy is certain once stages cap it at 255")
+
+-- La evasión que baja el valor modificado conserva la posibilidad de fallar.
+local neutralAtk, evasiveDef = staged(0, 1)
+T.eq(Damage.accuracyThreshold(modern, { accuracy = 100 }, neutralAtk,
+  evasiveDef), 168, "modern_clean 100 accuracy still respects +1 evasion")
+T.eq(Damage.accuracyRoll(modern, { accuracy = 100 }, neutralAtk, evasiveDef,
+  roll255), false, "modern_clean 100 accuracy can miss against +1 evasion")
+local maxEvasiveAtk, maxEvasiveDef = staged(6, 6)
+T.eq(Damage.accuracyThreshold(modern, { accuracy = 100 }, maxEvasiveAtk,
+  maxEvasiveDef), 63, "modern_clean separate stage caps preserve +6 evasion")
+
+-- Precisión X sigue siendo segura incluso con reglamento fiel y etapas malas.
+local xAtk, xDef = staged(-6, 6, true)
+T.eq(Damage.accuracyThreshold(faithful, { accuracy = 30 }, xAtk, xDef), 256,
+  "X Accuracy bypasses the faithful 1/256 miss")
+T.eq(Damage.accuracyRoll(faithful, { accuracy = 30 }, xAtk, xDef, roll255),
+  true, "X Accuracy hits on roll 255")
+
 Data.moves.FIX_WEAK_FIRE = nil
 T.finish("zero-damage miss is ruleset-gated (#2153)")
