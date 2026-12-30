@@ -9,6 +9,10 @@ FixedStep.STEP = 1 / 60
 FixedStep.MAX_ACCUM = 0.25
 FixedStep.WORK_FRACTION = 0.75
 FixedStep.clock = nil
+-- Pasos lógicos totales desde el arranque, en Gen 1 y Gen 2: la
+-- presentación de batalla (reloj Stadium 2) consume este contador
+-- para avanzar con la cola y el sonido, no con el tiempo real.
+FixedStep.totalSteps = 0
 local MAX_ACCUM = FixedStep.MAX_ACCUM
 local SMOOTH_FRAMES = 4
 local SMOOTH_MAX = 1 / 60 * 2.5
@@ -108,6 +112,7 @@ function FixedStep:update(dt, speed)
     self.suppressCatchup = false
     self.dtHistory, self.dtSum = nil, 0
     self.accum = self.STEP * RESEED_PHASE
+    FixedStep.totalSteps = FixedStep.totalSteps + 1
     self.callback(self.STEP)
     self.frameBreak = false
     return
@@ -157,6 +162,7 @@ function FixedStep:update(dt, speed)
   local deadline = clock and (clock() + workBudget(self, frameDt)) or nil
   while self.accum >= self.STEP - STEP_EPS do
     self.accum = self.accum - self.STEP
+    FixedStep.totalSteps = FixedStep.totalSteps + 1
     self.callback(self.STEP)
     if self.frameBreak then
       self.frameBreak = false
