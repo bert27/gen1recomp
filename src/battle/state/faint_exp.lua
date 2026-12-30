@@ -237,6 +237,8 @@ end
 
 function BattleState:enemyMonFainted()
   self:awardExp()
+  -- Doble debilitamiento: el blackout ya decidido manda sobre el premio.
+  if self.result == "lose" then return end
 
   if self.kind == "trainer" then
     -- EnemySendOutFirstMon / AnyEnemyPokemonAliveCheck (core.asm): scan

@@ -125,17 +125,16 @@ function Damage.critRoll(ruleset, attacker, moveId, rng, highCrit)
   return rng(0, 255) < b
 end
 
--- Umbral exacto RNG de MoveHitTest; público para previsualizar la tirada.
-function Damage.accuracyThreshold(ruleset, move, attacker, defender)
-  -- Precisión X nunca falla, incluido el 1/256.
-  if attacker.xAccuracy then return 256 end
-  local acc = math.floor(move.accuracy * 255 / 100)
+function Damage.accuracyThreshold(ruleset, move, attacker, defender, rawByte)
+  if attacker.xAccuracy then return 256 end -- Precisión X nunca falla.
+  local acc = rawByte or math.floor(move.accuracy * 255 / 100)
   local accuracyStage = attacker.stages and attacker.stages.accuracy or 0
   local evasionStage = defender.stages and defender.stages.evasion or 0
-  -- Cada etapa multiplica por separado y se limita a 255.
   acc = math.min(255, Stats.applyStage(acc, accuracyStage))
   acc = math.min(255, Stats.applyStage(acc, -evasionStage))
-  -- Sin 1/256, un 255 ya modificado es seguro (Hipnosis a etapas máximas).
+  -- Polvo Brillo (Cristal) resta 20 tras el tope: puede hacer fallar.
+  local held = defender.mon and (defender.mon.heldItem or defender.mon.item)
+  if held == "BRIGHTPOWDER" then acc = math.max(0, acc - 20) end
   if not ruleset.oneIn256Miss and acc == 255 then return 256 end
   return acc
 end

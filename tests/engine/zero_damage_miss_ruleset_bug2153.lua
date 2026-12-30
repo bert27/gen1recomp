@@ -93,5 +93,17 @@ T.eq(Damage.accuracyThreshold(faithful, { accuracy = 30 }, xAtk, xDef), 256,
 T.eq(Damage.accuracyRoll(faithful, { accuracy = 30 }, xAtk, xDef, roll255),
   true, "X Accuracy hits on roll 255")
 
+-- Polvo Brillo resta 20 tras el tope y Precisión X lo salta.
+local powderDef = { stages = { evasion = -6 },
+  mon = { heldItem = "BRIGHTPOWDER" } }
+T.eq(Damage.accuracyThreshold(modern, { accuracy = 60 }, maxAtk, powderDef),
+  235, "BrightPowder subtracts 20 after the stage cap")
+T.eq(Damage.accuracyRoll(modern, { accuracy = 60 }, maxAtk, powderDef,
+  function() return 240 end), false,
+  "BrightPowder can make a capped move miss")
+local xPowderAtk = { stages = { accuracy = -6 }, xAccuracy = true }
+T.eq(Damage.accuracyThreshold(modern, { accuracy = 60 }, xPowderAtk,
+  powderDef), 256, "X Accuracy bypasses BrightPowder")
+
 Data.moves.FIX_WEAK_FIRE = nil
 T.finish("zero-damage miss is ruleset-gated (#2153)")
