@@ -35,13 +35,11 @@
 -- a 300 win does so half the time), r in 211..chance allows a match, the
 -- rest can't win.
 --
--- Presentation follows pokered's flow: PromptUserToPlaySlots asks "Want to
--- play?" first; MainSlotMachineLoop shows the static SlotMachineMap frame
--- (gfx/slots/slots.tilemap, via field.slotSymbols.tilemap), a "Bet how many
--- coins?" prompt with the ×3/×2/×1 menu (cursor defaults to ×3), flashes the
--- screen on a win (SlotReward*Func b flips of rBGP, 5 frames each) and drips
--- the payout one coin per 8 frames (4 for a 7/BAR) with a jingle and a
--- symbol-palette flicker, then asks "One more go?".
+-- Presentation is a modern casino cabinet drawn in code (marquee bulbs,
+-- credit/payout panels, big reels with per-reel stop lights, paytable and
+-- a readable bottom box; true-color zone, no new assets).  The flow is
+-- pokered's: bet prompt (cursor defaults to x3), win flash, payout drip
+-- one coin per 8 frames (4 for a 7/BAR) with a jingle, then "One more go?".
 
 local Font = require("src.render.Font")
 local Sound = require("src.core.Sound")
@@ -52,33 +50,13 @@ local SlotMachine = {}
 SlotMachine.__index = SlotMachine
 SlotMachine.isOpaque = true
 
--- rBGP/rOBP0 `xor $40` from the default $e4 shows the darkest shade (3) one
--- step lighter (shade 2): the win-screen and payout flash
--- (SlotMachine_CheckForMatches .flashScreenLoop / SlotMachine_PayCoinsToPlayer).
-local FLASH_MAP = { [0] = 0, [1] = 1, [2] = 2, [3] = 2 }
-
--- SGB: PalPacket_Slots + BlkPacket_Slots row bands.  While self.flash is set
--- the bands are permuted like pokered's rBGP flip so the machine flashes.
+-- Presentación moderna en color real: la zona trueColor deja pasar el
+-- dibujo sin el remapeo de sombras SGB (los modos mono forzados siguen
+-- mandando en el render).  El destello de premio lo hacen las bombillas
+-- del marco, no la permutación de paleta del original.
 function SlotMachine:sgbPalettes(game)
   local P = require("src.render.PaletteFX")
-  local s1 = P.pal(game.data, "SLOTS1")
-  if not s1 then return nil end
-  -- self.flash "all" flips every band (the win-screen rBGP flash); "reels"
-  -- flips only the symbol window (the payout-time rOBP0 symbol flicker, which
-  -- the s1 zone at cols 4-15 / rows 4-9 covers).
-  local function fx(c, reel)
-    if c and self.flash and (self.flash == "all" or reel) then
-      return P.permute(c, FLASH_MAP)
-    end
-    return c
-  end
-  return {
-    P.zone(fx(P.pal(game.data, "SLOTS2")), 0, 0, 19, 11),
-    P.zone(fx(P.pal(game.data, "SLOTS3")), 0, 4, 19, 9),
-    P.zone(fx(P.pal(game.data, "SLOTS4")), 0, 6, 19, 7),
-    P.zone(fx(s1, true), 4, 4, 15, 9),
-    P.zone(fx(s1), 0, 12, 19, 17),
-  }
+  return { P.trueColorZone(0, 0, 19, 17) }
 end
 
 local PAYOUT = { ["7"] = 300, BAR = 100, CHERRY = 8,
@@ -124,7 +102,8 @@ function SlotMachine.evaluate(wheels, stops, bet)
       local b = at(wheels[2], stops[2], line[2])
       local c = at(wheels[3], stops[3], line[3])
       if a == b and b == c then
-        return { payout = PAYOUT[a] or 15, symbol = a }
+        return { payout = PAYOUT[a] or 15, symbol = a,
+                 line = { line[1], line[2], line[3] } }
       end
     end
   end
@@ -353,6 +332,7 @@ function SlotMachine:resolveWin(win)
     flashes = (pay == 8) and 2 or 4 -- b = $2 (cherry) / $4 (15)
   end
   self.win = win
+  self.winLine = win.line
   self.payoutRemaining = pay
   self.payoutDisplay = pay
   -- SlotReward300Func prints "Yeah!" (text_pause) before the flash; the port
@@ -373,6 +353,7 @@ end
 function SlotMachine:resolveLose()
   -- NotThisTimeText, then MainSlotMachineLoop asks "One more go?"
   self.winSymbol = nil
+  self.winLine = nil
   -- engine/slots/slot_machine.asm:411
   self.message = require("src.render.TextBox").strip(
     romText(self.game.data, "_NotThisTimeText", nil))
@@ -388,6 +369,7 @@ function SlotMachine:enterBet()
   self.bet = 3
   self.message = nil
   self.winSymbol = nil
+  self.winLine = nil
   self.betPrompt = nil
   self.payoutDisplay = 0
 end
@@ -442,6 +424,7 @@ function SlotMachine:updateYesNo(onYes)
 end
 
 function SlotMachine:update(dt)
+  self.uiTick = (self.uiTick or 0) + 1
   local input = self.game.input
   local save = self.game.save
 
@@ -590,13 +573,50 @@ function SlotMachine:update(dt)
   end
 end
 
--- reel symbol screen x (wBaseCoordX $30/$50/$70 minus the OAM 8px offset)
--- and the reel window's vertical clip (rows 4-9 of the machine frame).
-local SYM_X = { 40, 72, 104 }
-local WIN_TOP, WIN_BOT = 32, 80
+-- ===== Presentación moderna (160x144) =====
+-- Mueble de casino dibujado por código, sin assets nuevos: marquesina con
+-- bombillas animadas, paneles de crédito/premio, tres rodillos grandes con
+-- luz de parada por rodillo, tabla de premios y caja inferior legible.
+-- La lógica (ruedas, paradas, pagos, suerte oculta) no cambia.
+local REEL_X = { 23, 63, 103 }   -- ventana de cada rodillo (ancho 34)
+local REEL_W = 34
+local WIN_TOP, WIN_BOT = 38, 98  -- ventana vertical (3 filas de 20)
+local ROW_H = 20
+local SYM_SCALE = 1.25           -- símbolo ROM de 16px -> 20px
 
--- Lazily load the symbol sheet (symbols.png, OAM wheel tiles) and the static
--- machine frame sheet (red_slots_1.png, a tileCols-wide tile atlas).
+local C = {
+  bgTop = { 0.10, 0.05, 0.28 }, bgBot = { 0.32, 0.08, 0.42 },
+  gold = { 1.00, 0.78, 0.25 }, goldDark = { 0.72, 0.48, 0.10 },
+  panel = { 0.08, 0.06, 0.20 }, panelEdge = { 0.45, 0.30, 0.85 },
+  reelBg = { 0.97, 0.96, 0.92 }, reelShade = { 0.82, 0.80, 0.74 },
+  white = { 1, 1, 1 }, ink = { 0.10, 0.08, 0.22 },
+  pink = { 1.00, 0.35, 0.65 }, cyan = { 0.30, 0.85, 1.00 },
+  green = { 0.35, 0.95, 0.45 }, red = { 0.95, 0.25, 0.30 },
+}
+
+local function set(c, a) love.graphics.setColor(c[1], c[2], c[3], a or 1) end
+
+-- Texto moderno con la fuente TTF de LÖVE: el glifo ROM es negro y el
+-- tinte no lo aclara, así que títulos/paneles van en TTF coloreable y el
+-- mensaje inferior conserva la fuente del juego sobre fondo crema.
+local fonts = {}
+local function text(str, x, y, size, color, align)
+  if not fonts[size] then fonts[size] = love.graphics.newFont(size) end
+  local f = fonts[size]
+  local prev = love.graphics.getFont()
+  love.graphics.setFont(f)
+  set(color)
+  if align == "center" then x = x - f:getWidth(str) / 2
+  elseif align == "right" then x = x - f:getWidth(str) end
+  love.graphics.print(str, x, y)
+  if prev then love.graphics.setFont(prev) end
+end
+
+local function roundRect(x, y, w, h, r, mode)
+  love.graphics.rectangle(mode or "fill", x, y, w, h, r, r)
+end
+
+-- Lazily load the symbol sheet (symbols.png, OAM wheel tiles).
 function SlotMachine:loadArt()
   local art = self.game.data.field.slotSymbols
   if not art then return nil end
@@ -604,49 +624,93 @@ function SlotMachine:loadArt()
     local ok, img = pcall(love.graphics.newImage, art.sheet)
     if ok then self.symbolImg = img else self.symbolImgFailed = true end
   end
-  if art.tilemap and not self.bgImg and not self.bgImgFailed then
-    local ok, img = pcall(love.graphics.newImage, art.tilemap.sheet)
-    if ok then self.bgImg = img else self.bgImgFailed = true end
-  end
   return art
 end
 
--- The three spinning strips over the reel windows.  Each strip scrolls in
--- half-symbol (8px) steps like SlotMachine_AnimWheel; even drawn offsets show
--- three full symbols with wheel[(o+1)/2] on the bottom row.
-function SlotMachine:drawReels(art)
-  for w = 1, 3 do
-    local x = SYM_X[w]
-    local wheel = self.wheels[w]
-    local period = math.max(#wheel - 3, 1) -- 15 real symbols + 3 wrap entries
-    local d = (self.offset[w] - 1) % 30    -- drawn strip offset
-    local k = math.floor(d / 2)
-    for j = k - 1, k + 3 do
-      local yTop = (WIN_BOT - 16) - 16 * j + 8 * d
-      local clipTop = math.max(yTop, WIN_TOP)
-      local clipBot = math.min(yTop + 16, WIN_BOT)
-      if clipBot > clipTop then
-        local sym = wheel[(j % period) + 1]
-        local rect = self.symbolImg and art.symbols[sym]
-        if rect then
-          love.graphics.setColor(1, 1, 1, 1)
-          love.graphics.draw(self.symbolImg,
-            love.graphics.newQuad(rect.x, rect.y + (clipTop - yTop),
-                                  rect.w, clipBot - clipTop,
-                                  self.symbolImg:getDimensions()),
-            x, clipTop)
-        elseif yTop >= WIN_TOP and yTop + 16 <= WIN_BOT then
-          love.graphics.setColor(0, 0, 0, 1)
-          Font.draw(SHORT[sym] or sym, x, yTop)
-        end
-      end
-    end
-  end
-  love.graphics.setColor(1, 1, 1, 1)
+local function wheelStopped(self, w)
+  if self.stage == "bet" or self.stage == "onemore"
+     or self.stage == "message" or self.stage == "flash"
+     or self.stage == "payout" then return true end
+  if w == 3 then return self.stopping >= 3 and self.offset[3] % 2 == 1 end
+  return self.stopping >= w and (self.slip[w] or 0) == 0
 end
 
--- The lower dialogue box and, when a prompt is up, the ×3/×2/×1 or YES/NO
--- menu on the right (like MainSlotMachineLoop's TextBoxBorder + menus).
+-- Los tres rodillos: tira que se desplaza en medios símbolos como el
+-- original, símbolos grandes, sombra superior/inferior para dar cilindro
+-- y resaltado dorado de la línea ganadora.
+function SlotMachine:drawReels(art)
+  local spinning = self.stage == "spinup" or self.stage == "spin"
+                   or self.stage == "reroll"
+  for w = 1, 3 do
+    local x = REEL_X[w]
+    -- marco y fondo del rodillo
+    set(C.goldDark) roundRect(x - 2, WIN_TOP - 2, REEL_W + 4, WIN_BOT - WIN_TOP + 4, 4)
+    set(C.reelBg) roundRect(x, WIN_TOP, REEL_W, WIN_BOT - WIN_TOP, 3)
+    local wheel = self.wheels[w]
+    local period = math.max(#wheel - 3, 1)
+    local d = (self.offset[w] - 1) % 30
+    local k = math.floor(d / 2)
+    local cx = x + REEL_W / 2
+    love.graphics.setScissor(x, WIN_TOP, REEL_W, WIN_BOT - WIN_TOP)
+    for j = k - 1, k + 3 do
+      -- fila j: centro en WIN_BOT-10 -20*j +10*d (medio símbolo = 10px)
+      local cy = (WIN_BOT - ROW_H / 2) - ROW_H * j + (ROW_H / 2) * d
+      local sym = wheel[(j % period) + 1]
+      local rect = self.symbolImg and art and art.symbols[sym]
+      if rect then
+        local tint = sym == "7" and { 1, 0.30, 0.30 }
+          or sym == "BAR" and { 0.35, 0.55, 1 }
+          or sym == "CHERRY" and { 1, 0.45, 0.60 } or C.white
+        set(tint, spinning and not wheelStopped(self, w) and 0.88 or 1)
+        self.reelQuad = self.reelQuad or love.graphics.newQuad(0, 0, 16, 16,
+          self.symbolImg:getDimensions())
+        self.reelQuad:setViewport(rect.x, rect.y, rect.w, rect.h,
+          self.symbolImg:getDimensions())
+        love.graphics.draw(self.symbolImg, self.reelQuad,
+          cx - 8 * SYM_SCALE, cy - 8 * SYM_SCALE, 0, SYM_SCALE, SYM_SCALE)
+      else
+        set(C.ink)
+        local label = SHORT[sym] or sym
+        Font.draw(label, cx - Font.width(label) / 2, cy - 4)
+      end
+    end
+    -- sombra de cilindro arriba/abajo
+    set(C.ink, 0.18)
+    love.graphics.rectangle("fill", x, WIN_TOP, REEL_W, 7)
+    love.graphics.rectangle("fill", x, WIN_BOT - 7, REEL_W, 7)
+    love.graphics.setScissor()
+    -- separadores de fila y línea central
+    set(C.reelShade)
+    love.graphics.rectangle("fill", x, WIN_TOP + ROW_H, REEL_W, 1)
+    love.graphics.rectangle("fill", x, WIN_TOP + 2 * ROW_H, REEL_W, 1)
+    -- luz de parada sobre el rodillo
+    local stopped = wheelStopped(self, w)
+    set(stopped and C.green or C.red)
+    love.graphics.circle("fill", cx, WIN_TOP - 6, 3)
+    set(C.white, 0.85)
+    love.graphics.circle("fill", cx - 1, WIN_TOP - 7, 1)
+  end
+  -- línea ganadora: trazo dorado pulsante uniendo los tres símbolos
+  if self.winLine and (self.stage == "flash" or self.stage == "message"
+                       or self.stage == "payout") then
+    local pulse = 0.65 + 0.35 * math.sin((self.uiTick or 0) * 0.35)
+    local pts = {}
+    for w = 1, 3 do
+      local row = self.winLine[w] -- 0 abajo, 1 centro, 2 arriba
+      pts[#pts + 1] = REEL_X[w] + REEL_W / 2
+      pts[#pts + 1] = WIN_BOT - ROW_H / 2 - row * ROW_H
+    end
+    set(C.gold, pulse)
+    love.graphics.setLineWidth(3)
+    love.graphics.line(pts)
+    love.graphics.setLineWidth(1)
+    for w = 1, 3 do
+      love.graphics.circle("line", pts[w * 2 - 1], pts[w * 2], 12)
+    end
+  end
+  set(C.white)
+end
+
 local function romLines(game, label)
   local lines = {}
   local text = require("src.render.TextBox").strip(romText(game.data, label, nil))
@@ -656,6 +720,8 @@ local function romLines(game, label)
   return lines
 end
 
+-- Caja inferior moderna: mensaje a la izquierda y, según la fase, fichas
+-- de apuesta x1/x2/x3 o SÍ/NO a la derecha con la opción encendida.
 function SlotMachine:drawBottom()
   local lines
   if self.stage == "bet" and self.betPrompt then
@@ -664,121 +730,110 @@ function SlotMachine:drawBottom()
       if line ~= "" then lines[#lines + 1] = line end
     end
   elseif self.stage == "bet" then
-    -- engine/slots/slot_machine.asm:159
     lines = romLines(self.game, "_BetHowManySlotMachineText")
   elseif self.stage == "onemore" then
-    -- engine/slots/slot_machine.asm:171
     lines = romLines(self.game, "_OneMoreGoSlotMachineText")
   elseif self.stage == "flash" then
-    -- engine/slots/slot_machine.asm:163, :612
     lines = romLines(self.game, self.yeah and "_YeahText" or "_StartSlotMachineText")
   elseif self.stage == "spinup" or self.stage == "spin"
          or self.stage == "reroll" then
     lines = romLines(self.game, "_StartSlotMachineText")
-  elseif self.message then -- message / payout: the wrapped prompt text
+  elseif self.message then
     lines = {}
     for line in (self.message .. "\n"):gmatch("(.-)\n") do
       if line ~= "" then lines[#lines + 1] = line end
     end
   end
   if not lines then return end
-  Font.drawBox(0, 12, 20, 6)
-  local firstX = 8
+  set(C.reelBg) roundRect(4, 109, 152, 33, 5)
+  set(C.goldDark) roundRect(4, 109, 152, 33, 5, "line")
+  local firstX = 10
   local art = self.winSymbol and self.message and self.symbolImg
               and self:loadArt()
   local rect = art and art.symbols and art.symbols[self.winSymbol]
   if rect and self.stage ~= "flash" then
-    love.graphics.setColor(1, 1, 1, 1)
+    set(C.white)
     self.winQuad = self.winQuad or love.graphics.newQuad(0, 0, 16, 16,
       self.symbolImg:getDimensions())
     self.winQuad:setViewport(rect.x, rect.y, rect.w, rect.h,
       self.symbolImg:getDimensions())
-    love.graphics.draw(self.symbolImg, self.winQuad, 2 * 8, 13 * 8)
-    firstX = 5 * 8
+    love.graphics.draw(self.symbolImg, self.winQuad, 10, 115, 0, 1.25, 1.25)
+    firstX = 34
   end
-  love.graphics.setColor(0, 0, 0, 1)
-  Font.draw(lines[1] or "", firstX, 14 * 8)
-  Font.draw(lines[2] or "", 8, 16 * 8)
-  -- engine/slots/slot_machine.asm:631-632
+  set(C.ink)
+  Font.draw(lines[1] or "", firstX, 114)
+  Font.draw(lines[2] or "", firstX, 126)
   if self.winSymbol and self.stage == "message"
      and (self.arrowTimer or 0) % 60 < 30 then
-    Font.drawCode(0xEE, 18 * 8, 16 * 8)
+    Font.drawCode(0xEE, 146, 131)
   end
   if self.stage == "bet" then
-    -- hlcoord 14,11 with b=5 c=4 -- engine/slots/slot_machine.asm:83-86
-    Font.drawBox(14, 11, 6, 7)
-    love.graphics.setColor(0, 0, 0, 1)
-    -- engine/slots/slot_machine.asm:150-153
-    Font.draw("×3", 16 * 8, 12 * 8)
-    Font.draw("×2", 16 * 8, 14 * 8)
-    Font.draw("×1", 16 * 8, 16 * 8)
-    Font.drawCode(0xED, 15 * 8, (12 + 2 * self.betIndex) * 8)
+    -- fichas de apuesta: la elegida encendida en dorado
+    for i, bet in ipairs({ 1, 2, 3 }) do
+      local x = 104 + (i - 1) * 18
+      local on = self.bet == bet
+      set(on and C.gold or { 0.78, 0.72, 0.95 })
+      love.graphics.circle("fill", x + 7, 126, 8)
+      set(on and C.ink or C.white)
+      Font.draw("×" .. bet, x + 1, 122)
+    end
   elseif self.stage == "onemore" then
-    -- hlcoord 14,12 with the YES_NO_MENU 4x3 body
-    -- engine/slots/slot_machine.asm:136-138, data/yes_no_menu_strings.asm:10
-    Font.drawBox(14, 12, 6, 5)
-    love.graphics.setColor(0, 0, 0, 1)
-    Font.draw(Strings("YES"), 16 * 8, 13 * 8)
-    Font.draw(Strings("NO"), 16 * 8, 15 * 8)
-    Font.drawCode(0xED, 15 * 8, (13 + (self.yesno == 1 and 0 or 2)) * 8)
+    for i, label in ipairs({ Strings("YES"), Strings("NO") }) do
+      local x = 104 + (i - 1) * 28
+      local on = self.yesno == i
+      set(on and C.gold or { 0.78, 0.72, 0.95 })
+      roundRect(x, 124, 26, 15, 4)
+      set(on and C.ink or C.white)
+      Font.draw(label, x + 13 - Font.width(label) / 2, 128)
+    end
   end
-  love.graphics.setColor(1, 1, 1, 1)
+  set(C.white)
 end
 
 function SlotMachine:draw()
   local art = self:loadArt()
-  local tm = art and art.tilemap
-  if not (tm and self.bgImg) then return self:drawPlain(art) end
-
-  -- static machine frame (SlotMachineMap): blit each tile id from the
-  -- red_slots_1.png tile atlas; below it stays white for the dialogue box
-  love.graphics.setColor(1, 1, 1, 1)
-  love.graphics.rectangle("fill", 0, 0, 160, 144)
-  local iw, ih = self.bgImg:getDimensions()
-  self.bgQuads = self.bgQuads or {}
-  for row = 1, tm.rows do
-    local cells = tm.tiles[row]
-    for col = 1, tm.cols do
-      local id = cells[col]
-      local q = self.bgQuads[id]
-      if not q then
-        q = love.graphics.newQuad((id % tm.tileCols) * 8,
-              math.floor(id / tm.tileCols) * 8, 8, 8, iw, ih)
-        self.bgQuads[id] = q
-      end
-      love.graphics.draw(self.bgImg, q, (col - 1) * 8, (row - 1) * 8)
-    end
+  local tick = self.uiTick or 0
+  local celebrating = self.stage == "flash" or self.stage == "payout"
+  -- fondo degradado del mueble
+  for i = 0, 17 do
+    local t = i / 17
+    love.graphics.setColor(
+      C.bgTop[1] + (C.bgBot[1] - C.bgTop[1]) * t,
+      C.bgTop[2] + (C.bgBot[2] - C.bgTop[2]) * t,
+      C.bgTop[3] + (C.bgBot[3] - C.bgTop[3]) * t, 1)
+    love.graphics.rectangle("fill", 0, i * 8, 160, 8)
   end
-
-  self:drawReels(art)
-
-  -- credit / payout numbers (SlotMachine_PrintCreditCoins @5,1 as BCD, and
-  -- SlotMachine_PrintPayoutCoins @11,1 with leading zeroes)
-  love.graphics.setColor(1, 1, 1, 1)
-  love.graphics.rectangle("fill", 40, 8, 32, 8)
-  love.graphics.rectangle("fill", 88, 8, 32, 8)
-  love.graphics.setColor(0, 0, 0, 1)
-  -- engine/slots/slot_machine.asm:645-649
-  Font.draw(("%04d"):format(math.min(9999, coins(self))), 40, 8)
-  Font.draw(("%04d"):format(self.payoutDisplay or 0), 88, 8)
-  love.graphics.setColor(1, 1, 1, 1)
-
-  self:drawBottom()
-end
-
--- Fallback layout for stale builds without the extracted machine frame.
-function SlotMachine:drawPlain(art)
-  love.graphics.setColor(1, 1, 1, 1)
-  love.graphics.rectangle("fill", 0, 0, 160, 144)
-  love.graphics.setColor(0, 0, 0, 1)
-  Font.draw(Strings("SLOT MACHINE"), 32, 4)
-  Font.draw(Strings("COINS %4d", coins(self)), 8, 16)
+  -- bombillas de marquesina: alternan; en premio corren el doble de rápido
+  local speed = celebrating and 4 or 12
+  local phase = math.floor(tick / speed) % 2
+  for i = 0, 19 do
+    local on = (i % 2) == phase
+    set(on and C.gold or C.pink, on and 1 or 0.45)
+    love.graphics.circle("fill", 4 + i * 8, 4, 2.5)
+  end
+  for i = 0, 16 do
+    local on = (i % 2) ~= phase
+    set(on and C.cyan or C.gold, on and 0.9 or 0.4)
+    love.graphics.circle("fill", 4, 12 + i * 8, 2)
+    love.graphics.circle("fill", 156, 12 + i * 8, 2)
+  end
+  -- título en banda dorada
+  set(C.gold) roundRect(28, 7, 104, 13, 5)
+  text(Strings("SLOT MACHINE"), 80, 8, 11, C.ink, "center")
+  -- paneles crédito / premio
+  local function panel(x, label, value, accent)
+    set(C.panel) roundRect(x, 21, 70, 12, 4)
+    set(accent) roundRect(x, 21, 70, 12, 4, "line")
+    text(label, x + 4, 24, 7, accent)
+    text(("%04d"):format(value), x + 66, 23, 10, C.white, "right")
+  end
+  panel(8, Strings("CREDIT"), math.min(9999, coins(self)), C.cyan)
+  panel(82, Strings("PAYOUT"), self.payoutDisplay or 0, C.gold)
   if art then self:drawReels(art) end
-  love.graphics.setColor(0, 0, 0, 1)
-  Font.draw(">", 12, 56)
-  Font.draw("<", 140, 56)
-  love.graphics.setColor(1, 1, 1, 1)
+  -- tabla de premios
+  text("7:300  BAR:100  CHR:8  *:15", 80, 100, 7, C.gold, "center")
   self:drawBottom()
+  set(C.white)
 end
 
 return SlotMachine
