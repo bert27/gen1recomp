@@ -44,6 +44,21 @@ local function battleAfterAiSwitch()
   check(#b.enemyParty >= 2, "the trainer has a reserve to switch to")
   b.participants = { [Game.save.party[1]] = true, [Game.save.party[2]] = true }
   b:executeAction(b.enemy, b.player, { special = "aiSwitch", index = 2 })
+  -- The outgoing mon is retained while the withdraw line presents; the
+  -- swap (and the participant reset) lands in the queued act after it.
+  local outgoing = b.enemy
+  check(b.queue[1] and b.queue[1].event
+    and b.queue[1].event.kind == "recall"
+    and b.queue[1].event.side == "enemy",
+    "withdraw row carries the structured recall code")
+  for _ = 1, 8 do
+    local row = table.remove(b.queue, 1)
+    if not row then break end
+    b.nextInsert = 0
+    if row.fn then row.fn() end
+    if b.enemy ~= outgoing then break end
+  end
+  check(b.enemy ~= outgoing, "enemy swapped after the recall row")
   return Game, b
 end
 
@@ -71,6 +86,12 @@ do
   local Game2 = freshGame()
   local b2 = BattleState.newTrainer(Game2, "OPP_AGATHA", 1)
   b2:executeAction(b2.enemy, b2.player, { special = "aiSwitch", index = 2 })
+  for _ = 1, 8 do
+    local row = table.remove(b2.queue, 1)
+    if not row then break end
+    b2.nextInsert = 0
+    if row.fn then row.fn() end
+  end
   b2.participants = { [Game2.save.party[1]] = true }
   b2.enemy.mon.hp = 0
   local ref = Game2.save.party[1].exp

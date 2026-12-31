@@ -13,8 +13,11 @@ function M.install(BattleState, S)
 -- message/action queue
 -- ---------------------------------------------------------------------
 
-function BattleState:say(text)
-  table.insert(self.queue, { text = text })
+-- `event` is the structured turn-event code (src.battle.TurnEvent) the
+-- producer stamps at enqueue time; presentation reads kind+side from it
+-- instead of matching the localized text.
+function BattleState:say(text, event)
+  table.insert(self.queue, { text = text, event = event })
 end
 
 -- A message whose ROM tail is `text_end` / `done` rather than `prompt`:
@@ -23,8 +26,9 @@ end
 -- runs ManualTextScroll (home/text.asm:434-446), so these pages never wait
 -- on the player.  autoDelay is the frame hold before the queue moves on
 -- (0 = the next row starts immediately, as PrintText returning does) (#765).
-function BattleState:sayAuto(text, delay)
-  table.insert(self.queue, { text = text, auto = true, autoDelay = delay or 0 })
+function BattleState:sayAuto(text, delay, event)
+  table.insert(self.queue,
+    { text = text, auto = true, autoDelay = delay or 0, event = event })
 end
 
 -- Message that opens YES/NO once typed out, keeping the text visible
@@ -47,10 +51,10 @@ end
 -- ball-shake row with its wNumShakes repeat count, `ball` marks a toss
 -- row with the thrown ball item (wCurItem -- a Master/Ultra toss
 -- flickers the OBJ palette, DoBallTossSpecialEffects)
-function BattleState:animNext(name, isPlayer, shakes, ball)
+function BattleState:animNext(name, isPlayer, shakes, ball, event)
   self.nextInsert = (self.nextInsert or 0) + 1
   local row = { anim = name, attackerIsPlayer = isPlayer, shakes = shakes,
-                ball = ball }
+                ball = ball, event = event }
   table.insert(self.queue, self.nextInsert, row)
   return row
 end
@@ -87,9 +91,9 @@ end
 
 -- insert message right after the currently-executing queue item (the
 -- counter is reset by updateQueue before each fn item runs)
-function BattleState:sayNext(text)
+function BattleState:sayNext(text, event)
   self.nextInsert = (self.nextInsert or 0) + 1
-  table.insert(self.queue, self.nextInsert, { text = text })
+  table.insert(self.queue, self.nextInsert, { text = text, event = event })
 end
 
 function BattleState:sayNextWaitSfx(text, sfx)
@@ -109,10 +113,11 @@ function BattleState:waitSfxNext(src)
 end
 
 -- sayNext for a page that ends in `text_end` (see sayAuto) (#765)
-function BattleState:sayNextAuto(text, delay)
+function BattleState:sayNextAuto(text, delay, event)
   self.nextInsert = (self.nextInsert or 0) + 1
   table.insert(self.queue, self.nextInsert,
-               { text = text, auto = true, autoDelay = delay or 0 })
+               { text = text, auto = true, autoDelay = delay or 0,
+                 event = event })
 end
 
 -- sound_level_up then text_end, no prompt -- home/text.asm:506-531 (the sfx
