@@ -23,10 +23,17 @@
 --    time -- past any match the luck flags forbid (without consuming the
 --    counter), or toward a match while wSlotMachineRerollCounter (4) lasts.
 --
--- Payouts/paylines follow SlotMachine_CheckForMatches: bet 1 plays the
--- middle row, bet 2 adds top and bottom, bet 3 adds both diagonals,
--- checked in pokered's order with the FIRST match taken; 7-7-7 pays 300,
--- BAR 100, CHERRY 8, anything else 15.
+-- Paylines follow SlotMachine_CheckForMatches: bet 1 plays the middle
+-- row, bet 2 adds top and bottom, bet 3 adds both diagonals, checked in
+-- pokered's order.  Unlike pokered, EVERY active line pays and the lines
+-- add up; 7-7-7 pays 300, BAR 100, CHERRY 8, anything else 15.  A cherry
+-- pair on reels 1-2 of an active line (third reel anything but cherry)
+-- pays 4 per line; a single cherry pays nothing.  The pair is a
+-- consolation the hidden luck never forbids: wheel 3 cannot remove it, so
+-- forbidding it could only hang the reroll or deny a visible pair.  When
+-- the flags allow a win, a pair-only spin still spends the usual reroll
+-- charges rolling wheel 3 toward a triple, exactly as the original
+-- no-match spin did, and collects the pair if the charges run out.
 --
 -- Hidden luck (SlotMachine_SetFlags + game_corner_slots.asm): one machine
 -- per Game Corner visit is "lucky" (seven-and-bar mode chance 5/256 vs
@@ -39,7 +46,11 @@
 -- credit/payout panels, big reels with per-reel stop lights, paytable and
 -- a readable bottom box; true-color zone, no new assets).  The flow is
 -- pokered's: bet prompt (cursor defaults to x3), win flash, payout drip
--- one coin per 8 frames (4 for a 7/BAR) with a jingle, then "One more go?".
+-- one coin per 8 frames (4 for a 7/BAR) with a jingle, then "One more
+-- go?".  Left/right on the bet or one-more prompt toggles a combinations
+-- help panel; holding A or START during the payout collects 5 coins per
+-- frame instead of dripping.  Wheels, stops and hidden luck are Gen 1's,
+-- unchanged.
 
 local Font = require("src.render.Font")
 local Sound = require("src.core.Sound")
@@ -61,6 +72,42 @@ end
 
 local PAYOUT = { ["7"] = 300, BAR = 100, CHERRY = 8,
                  MOUSE = 15, FISH = 15, BIRD = 15 }
+-- Pareja de cerezas en los rodillos 1-2 de una línea activa: la mitad del
+-- trío de cerezas (8), para que la tercera cereza valga otro tanto.  Con
+-- apuesta x3 una sola pareja ya devuelve 4 (ganancia neta de 1, no una
+-- pérdida disfrazada) y tres líneas de pareja suman 12, por debajo de
+-- cualquier trío de 15.  Una cereza suelta no paga: por línea contaría
+-- varias veces la misma casilla (la central está en 3 líneas) y pagaría
+-- en casi todas las tiradas.
+local CHERRY_PAIR_PAYOUT = 4
+-- Cobro rápido manteniendo A o START: monedas por fotograma.
+local FAST_COLLECT_BATCH = 5
+-- Válvula anti-cuelgue del reroll prohibido: tras una vuelta completa del
+-- rodillo 3 (15 símbolos) sin posición aceptable se paga solo la parte
+-- permitida.  Con las ruedas reales no debería alcanzarse nunca; existe
+-- para que ninguna combinación de líneas pueda colgar la máquina.
+local MAX_FORBIDDEN_ROLLS = 15
+SlotMachine.PAYOUT = PAYOUT
+SlotMachine.CHERRY_PAIR_PAYOUT = CHERRY_PAIR_PAYOUT
+SlotMachine.FAST_COLLECT_BATCH = FAST_COLLECT_BATCH
+-- Tabla de combinaciones para la ayuda (izquierda/derecha) y para el hook
+-- de presentación del mod: una sola fuente, sin duplicar pagos.
+SlotMachine.PAYTABLE = {
+  { symbol = "7",      count = 3, payout = PAYOUT["7"] },
+  { symbol = "BAR",    count = 3, payout = PAYOUT.BAR },
+  { symbol = "MOUSE",  count = 3, payout = PAYOUT.MOUSE },
+  { symbol = "FISH",   count = 3, payout = PAYOUT.FISH },
+  { symbol = "BIRD",   count = 3, payout = PAYOUT.BIRD },
+  { symbol = "CHERRY", count = 3, payout = PAYOUT.CHERRY },
+  { symbol = "CHERRY", count = 2, payout = CHERRY_PAIR_PAYOUT },
+}
+function SlotMachine.helpLines()
+  local rows = {}
+  for i, row in ipairs(SlotMachine.PAYTABLE) do
+    rows[i] = { symbol = row.symbol, count = row.count, payout = row.payout }
+  end
+  return rows
+end
 local SHORT = { ["7"] = " 7 ", BAR = "BAR", CHERRY = "CHR",
                 MOUSE = "MSE", FISH = "FSH", BIRD = "BRD" }
 
@@ -83,8 +130,9 @@ end
 
 -- Paylines in pokered's check order (SlotMachine_CheckForMatches): a
 -- 3-coin bet tries both diagonals first, then falls into the 2-coin
--- checks (top row, bottom row), then the 1-coin middle row.  The FIRST
--- matching line wins.  Entries are row offsets from the bottom.
+-- checks (top row, bottom row), then the 1-coin middle row.  Entries are
+-- row offsets from the bottom.  The order only breaks ties for the
+-- headline symbol/line; every active line pays.
 local LINES = {
   { 0, 1, 2, bet = 3 }, -- wheel1 bottom / wheel2 middle / wheel3 top
   { 2, 1, 0, bet = 3 }, -- wheel1 top / wheel2 middle / wheel3 bottom
@@ -93,21 +141,55 @@ local LINES = {
   { 1, 1, 1, bet = 1 }, -- middle row
 }
 
+-- Resume una lista de líneas premiadas en el objeto `win` que consumen
+-- flash, sonido, mensaje y cobro: total sumado, líneas para resaltar y
+-- símbolo titular (el de mayor pago; empate = orden de pokered).
+local function summarize(entries)
+  if #entries == 0 then return nil end
+  local win = { payout = 0, lines = entries, triples = 0, cherryPairs = 0,
+                hasSeven = false, hasBar = false }
+  for _, entry in ipairs(entries) do
+    win.payout = win.payout + entry.payout
+    if entry.kind == "triple" then
+      win.triples = win.triples + 1
+      if entry.symbol == "7" then win.hasSeven = true end
+      if entry.symbol == "BAR" then win.hasBar = true end
+    else
+      win.cherryPairs = win.cherryPairs + 1
+    end
+    if not win.best or entry.payout > win.best.payout then
+      win.best = entry
+    end
+  end
+  win.symbol = win.best.symbol
+  win.line = win.best.line -- compatibilidad: línea titular
+  return win
+end
+
 -- stops = {pos1, pos2, pos3} (1-based bottom-row positions); returns the
--- first matching line's payout+symbol, like SlotMachine_CheckForMatches.
+-- summed win over every active line, or nil.  Each entry is
+-- { kind = "triple"|"cherryPair", symbol, payout, line = {r1,r2,r3},
+--   cells = 3|2 } where cells says how many reels to highlight (a pair
+-- only lights reels 1-2).  A cherry triple pays its 8 once, never 8+4.
 function SlotMachine.evaluate(wheels, stops, bet)
+  local entries = {}
   for _, line in ipairs(LINES) do
     if bet >= line.bet then
       local a = at(wheels[1], stops[1], line[1])
       local b = at(wheels[2], stops[2], line[2])
       local c = at(wheels[3], stops[3], line[3])
       if a == b and b == c then
-        return { payout = PAYOUT[a] or 15, symbol = a,
-                 line = { line[1], line[2], line[3] } }
+        entries[#entries + 1] = { kind = "triple", symbol = a,
+          payout = PAYOUT[a] or 15, cells = 3,
+          line = { line[1], line[2], line[3] } }
+      elseif a == "CHERRY" and b == "CHERRY" then
+        entries[#entries + 1] = { kind = "cherryPair", symbol = "CHERRY",
+          payout = CHERRY_PAIR_PAYOUT, cells = 2,
+          line = { line[1], line[2], line[3] } }
       end
     end
   end
-  return nil
+  return summarize(entries)
 end
 
 -- SlotMachine_StopWheel1Early: true = stop at this centred position.
@@ -151,18 +233,47 @@ function SlotMachine.stopWheel2Early(wheels, pos1, pos2, sevenBar)
 end
 
 -- One SlotMachine_CheckForMatches decision at the current stops:
---  "accept"  -- pay out `win`
---  "roll"    -- a match the flags forbid: roll wheel 3 down one symbol
---             and try again (does NOT consume the reroll counter)
---  "nomatch" -- nothing lined up (the caller consumes
---             wSlotMachineRerollCounter to keep rolling toward a match
---             when the flags allow a win)
+--  "accept"  -- pay out `win` (the summed total over all active lines)
+--  "roll"    -- a triple the flags forbid is on screen: roll wheel 3 down
+--             one symbol and try again (does NOT consume the reroll
+--             counter), even if other lines already pay, so a forbidden
+--             triple is never left visible and unpaid
+--  "upgrade" -- only cherry pair(s) pay and the flags allow a win: the
+--             caller consumes wSlotMachineRerollCounter to keep rolling
+--             wheel 3 toward a triple, collecting the pair(s) if the
+--             charges run out (the pair cannot be lost by rolling)
+--  "nomatch" -- nothing lined up (the caller consumes the reroll counter
+--             to keep rolling toward a match when the flags allow a win)
+-- `win` also carries allowedPayout/forbiddenPayout and the allowed line
+-- entries, so the anti-hang valve can pay only the allowed part.  Cherry
+-- pairs are always allowed; other triples need canWin or sevenBar; a
+-- 7/BAR triple needs sevenBar, exactly as Gen 1's flags dictate.
 function SlotMachine.checkForMatch(wheels, stops, bet, canWin, sevenBar)
   local win = SlotMachine.evaluate(wheels, stops, bet)
   if not win then return "nomatch" end
-  if not (canWin or sevenBar) then return "roll", win end
-  if not sevenBar and (win.symbol == "7" or win.symbol == "BAR") then
-    return "roll", win
+  local allowed, forbiddenPayout = {}, 0
+  for _, entry in ipairs(win.lines) do
+    local ok
+    if entry.kind == "cherryPair" then
+      ok = true
+    elseif entry.symbol == "7" or entry.symbol == "BAR" then
+      ok = sevenBar and true or false
+    else
+      ok = (canWin or sevenBar) and true or false
+    end
+    entry.allowed = ok
+    if ok then
+      allowed[#allowed + 1] = entry
+    else
+      forbiddenPayout = forbiddenPayout + entry.payout
+    end
+  end
+  win.allowedLines = allowed
+  win.allowedPayout = win.payout - forbiddenPayout
+  win.forbiddenPayout = forbiddenPayout
+  if forbiddenPayout > 0 then return "roll", win end
+  if win.triples == 0 and (canWin or sevenBar) then
+    return "upgrade", win
   end
   return "accept", win
 end
@@ -181,6 +292,9 @@ function SlotMachine.new(game, lucky)
   self.bet = 3
   self.payoutDisplay = 0 -- wPayoutCoins (shown in the top payout box)
   self.flash = false
+  self.helpOpen = false -- panel de combinaciones (izquierda/derecha)
+  self.winLines = nil   -- líneas premiadas de la última tirada
+  self.forbiddenRolls = 0 -- rerolls seguidos por trío prohibido
   -- wSlotMachineWheelXOffset: 29 matches pokered after LoadSlotMachineTiles
   -- draws offset $1c (wheel[15] centred on the bottom row).
   self.offset = { 29, 29, 29 }
@@ -286,10 +400,33 @@ function SlotMachine:checkForMatches()
                                                 self.bet, self.canWin,
                                                 self.sevenBar)
   if action == "accept" then
+    self.forbiddenRolls = 0
     self:resolveWin(win)
     return
   end
-  if action == "nomatch" then
+  if action == "roll" then
+    -- Trío prohibido en pantalla: rodar sin gastar cargas, como Gen 1.
+    self.forbiddenRolls = (self.forbiddenRolls or 0) + 1
+    if self.forbiddenRolls > MAX_FORBIDDEN_ROLLS then
+      -- Vuelta completa sin posición aceptable: pagar solo lo permitido
+      -- (parejas y tríos permitidos) antes que colgar la máquina.
+      self.forbiddenRolls = 0
+      local allowedWin = summarize(win.allowedLines or {})
+      if allowedWin then self:resolveWin(allowedWin)
+      else self:resolveLose() end
+      return
+    end
+  elseif action == "upgrade" then
+    -- Solo parejas y la suerte permite ganar: gastar cargas buscando el
+    -- trío como hacía el no-match original; al agotarse se cobra la pareja.
+    self.forbiddenRolls = 0
+    self.reroll = self.reroll - 1
+    if self.reroll == 0 then
+      self:resolveWin(win)
+      return
+    end
+  elseif action == "nomatch" then
+    self.forbiddenRolls = 0
     if not (self.canWin or self.sevenBar) then
       self:resolveLose()
       return
@@ -306,38 +443,54 @@ function SlotMachine:checkForMatches()
 end
 
 function SlotMachine:resolveWin(win)
+  -- Compatibilidad con wins antiguos {symbol, payout, line} sin líneas.
+  if not win.lines then
+    win = summarize({ { kind = "triple", symbol = win.symbol,
+                        payout = win.payout, cells = 3, line = win.line } })
+  end
   local sym, pay = win.symbol, win.payout
   -- SlotReward{300,100,8,15}Func side effects run first (before the flash),
-  -- and set b = the number of screen flashes.
+  -- and set b = the number of screen flashes.  Sound/flash follow the
+  -- headline (best) line; the luck side effects follow mere presence, so
+  -- a BAR line summed with a 7 line still clears the flags for good, and
+  -- a small multi-line win burns ONE allow-matches charge, not one per
+  -- line, keeping the hidden luck exactly Gen 1's.
   local flashes
   if sym == "7" then
     Sound.play(self.game.data, "Get_Item2")
+    flashes = 20 -- b = $14
+  elseif sym == "BAR" then
+    Sound.play(self.game.data, "Get_Key_Item")
+    flashes = 8 -- b = $8
+  else
+    flashes = (sym == "CHERRY") and 2 or 4 -- b = $2 (cherry) / $4 (15)
+  end
+  if win.hasSeven then
     -- SlotReward300Func: "Yeah!", the jackpot always ends an
     -- allow-matches streak, and half the time resets the luck flags
     if love.math.random(0, 255) >= 128 then
       self.canWin, self.sevenBar = false, false
     end
     self.allowMatchesCounter = 0
-    flashes = 20 -- b = $14
-  elseif sym == "BAR" then
-    Sound.play(self.game.data, "Get_Key_Item")
+  end
+  if win.hasBar then
     -- SlotReward100Func always clears the luck flags
     self.canWin, self.sevenBar = false, false
-    flashes = 8 -- b = $8
-  else
+  end
+  if not (win.hasSeven or win.hasBar) then
     -- SlotReward8Func/SlotReward15Func burn one allow-matches charge
     if self.allowMatchesCounter > 0 then
       self.allowMatchesCounter = self.allowMatchesCounter - 1
     end
-    flashes = (pay == 8) and 2 or 4 -- b = $2 (cherry) / $4 (15)
   end
   self.win = win
   self.winLine = win.line
+  self.winLines = win.lines
   self.payoutRemaining = pay
   self.payoutDisplay = pay
   -- SlotReward300Func prints "Yeah!" (text_pause) before the flash; the port
   -- shows it in the box while the screen flashes.  LinedUpText follows.
-  self.yeah = (sym == "7")
+  self.yeah = win.hasSeven and true or false
   -- engine/slots/slot_machine.asm:479-489
   self.winSymbol = sym
   self.message = require("src.render.TextBox").strip(
@@ -354,6 +507,7 @@ function SlotMachine:resolveLose()
   -- NotThisTimeText, then MainSlotMachineLoop asks "One more go?"
   self.winSymbol = nil
   self.winLine = nil
+  self.winLines = nil
   -- engine/slots/slot_machine.asm:411
   self.message = require("src.render.TextBox").strip(
     romText(self.game.data, "_NotThisTimeText", nil))
@@ -370,6 +524,7 @@ function SlotMachine:enterBet()
   self.message = nil
   self.winSymbol = nil
   self.winLine = nil
+  self.winLines = nil
   self.betPrompt = nil
   self.payoutDisplay = 0
 end
@@ -387,6 +542,7 @@ end
 function SlotMachine:afterSpin()
   if coins(self) == 0 then
     self.winSymbol = nil
+    self.winLines = nil
     -- engine/slots/slot_machine.asm:130
     self.message = require("src.render.TextBox").strip(
       romText(self.game.data, "_OutOfCoinsSlotMachineText", nil))
@@ -400,10 +556,18 @@ end
 
 -- SlotMachine_PayCoinsToPlayer: credit one coin every 8 frames (4 for a
 -- 7/BAR), a jingle per coin, and flip the object palette every 5 coins.
+-- Monedas por fotograma de cobro: 1 en el goteo normal, un lote fijo
+-- manteniendo A o START.  Función pura para poder testearla.
+function SlotMachine.collectBatch(held)
+  return held and FAST_COLLECT_BATCH or 1
+end
+
 function SlotMachine:startPayout()
   self.stage = "payout"
-  local sym = self.win and self.win.symbol
-  self.dripFrames = (sym == "7" or sym == "BAR") and 4 or 8
+  local win = self.win
+  local big = win and (win.hasSeven or win.hasBar
+                       or win.symbol == "7" or win.symbol == "BAR")
+  self.dripFrames = big and 4 or 8
   self.dripTimer = 0
   self.dripFlash = 5 -- wAnimCounter
   self.flash = false
@@ -427,6 +591,25 @@ function SlotMachine:update(dt)
   self.uiTick = (self.uiTick or 0) + 1
   local input = self.game.input
   local save = self.game.save
+
+  -- Ayuda de combinaciones: izquierda/derecha la abre en la apuesta o en
+  -- el "¿otra vez?"; abierta, cualquier botón de cierre la cierra y se
+  -- traga la pulsación (no apuesta, no sale, no confirma).
+  if self.helpOpen then
+    if input:wasPressed("left") or input:wasPressed("right")
+       or input:wasPressed("a") or input:wasPressed("b")
+       or input:wasPressed("start") then
+      self.helpOpen = false
+      Sound.play(self.game.data, "Press_AB")
+    end
+    return
+  end
+  if (self.stage == "bet" or self.stage == "onemore")
+     and (input:wasPressed("left") or input:wasPressed("right")) then
+    self.helpOpen = true
+    Sound.play(self.game.data, "Press_AB")
+    return
+  end
 
   if self.stage == "message" then
     if self.exitTimer then
@@ -483,6 +666,25 @@ function SlotMachine:update(dt)
       self:afterSpin()
       return
     end
+    -- Cobro rápido: manteniendo A o START se cobra un lote por
+    -- fotograma, sin esperar al goteo.  El tope de 9999 se aplica igual
+    -- que moneda a moneda (lo que sobra del tope se pierde, como antes).
+    local held = input.isDown
+      and (input:isDown("a") or input:isDown("start"))
+    if held then
+      local batch = math.min(SlotMachine.collectBatch(true),
+                             self.payoutRemaining)
+      save.coins = math.min(9999, coins(self) + batch)
+      self.payoutRemaining = self.payoutRemaining - batch
+      self.payoutDisplay = self.payoutRemaining
+      Sound.play(self.game.data, "Slots_Reward")
+      self.dripFlash = self.dripFlash - batch
+      while self.dripFlash <= 0 do
+        self.dripFlash = self.dripFlash + 5
+        self.flash = self.flash and false or "reels"
+      end
+      return
+    end
     self.dripTimer = self.dripTimer + 1
     if self.dripTimer >= self.dripFrames then
       self.dripTimer = 0
@@ -522,6 +724,8 @@ function SlotMachine:update(dt)
       self.stopping = 0
       self.slip = { 4, 4 }
       self.reroll = 4
+      self.forbiddenRolls = 0
+      self.winLines = nil
       self.frame = 0
       self.spinupSteps = SPINUP_STEPS
       self.stage = "spinup"
@@ -690,23 +894,28 @@ function SlotMachine:drawReels(art)
     set(C.white, 0.85)
     love.graphics.circle("fill", cx - 1, WIN_TOP - 7, 1)
   end
-  -- línea ganadora: trazo dorado pulsante uniendo los tres símbolos
-  if self.winLine and (self.stage == "flash" or self.stage == "message"
-                       or self.stage == "payout") then
+  -- líneas ganadoras: trazo dorado pulsante por cada línea premiada; la
+  -- pareja de cerezas solo une los rodillos 1-2 (cells = 2)
+  if (self.winLines or self.winLine) and (self.stage == "flash"
+      or self.stage == "message" or self.stage == "payout") then
     local pulse = 0.65 + 0.35 * math.sin((self.uiTick or 0) * 0.35)
-    local pts = {}
-    for w = 1, 3 do
-      local row = self.winLine[w] -- 0 abajo, 1 centro, 2 arriba
-      pts[#pts + 1] = REEL_X[w] + REEL_W / 2
-      pts[#pts + 1] = WIN_BOT - ROW_H / 2 - row * ROW_H
-    end
+    local entries = self.winLines
+      or { { line = self.winLine, cells = 3 } }
     set(C.gold, pulse)
     love.graphics.setLineWidth(3)
-    love.graphics.line(pts)
-    love.graphics.setLineWidth(1)
-    for w = 1, 3 do
-      love.graphics.circle("line", pts[w * 2 - 1], pts[w * 2], 12)
+    for _, entry in ipairs(entries) do
+      local pts = {}
+      for w = 1, (entry.cells or 3) do
+        local row = entry.line[w] -- 0 abajo, 1 centro, 2 arriba
+        pts[#pts + 1] = REEL_X[w] + REEL_W / 2
+        pts[#pts + 1] = WIN_BOT - ROW_H / 2 - row * ROW_H
+      end
+      love.graphics.line(pts)
+      for w = 1, (entry.cells or 3) do
+        love.graphics.circle("line", pts[w * 2 - 1], pts[w * 2], 12)
+      end
     end
+    love.graphics.setLineWidth(1)
   end
   set(C.white)
 end
@@ -790,6 +999,32 @@ function SlotMachine:drawBottom()
   set(C.white)
 end
 
+-- Panel de combinaciones (izquierda/derecha en apuesta/otra vez).  Lo
+-- dibuja también el hook del mod llamando a este método, para que la
+-- tabla viva en un solo sitio (PAYTABLE) sea cual sea la presentación.
+function SlotMachine:drawHelp()
+  if not self.helpOpen then return end
+  set(C.ink, 0.72)
+  love.graphics.rectangle("fill", 0, 0, 160, 144)
+  set(C.panel) roundRect(18, 14, 124, 116, 6)
+  set(C.gold) roundRect(18, 14, 124, 116, 6, "line")
+  text(Strings("COMBINATIONS"), 80, 19, 11, C.gold, "center")
+  local y = 34
+  for _, row in ipairs(SlotMachine.helpLines()) do
+    local label = SHORT[row.symbol] or row.symbol
+    local combo = label
+    for _ = 2, row.count do combo = combo .. " " .. label end
+    if row.count == 2 then combo = combo .. " --" end
+    text(combo, 30, y, 9, C.white)
+    text(tostring(row.payout), 130, y, 9, C.gold, "right")
+    y = y + 10
+  end
+  text(Strings("All lines add up"), 80, y + 1, 8, C.cyan, "center")
+  text(Strings("Cherry pair: reels 1-2"), 80, y + 10, 8, C.cyan, "center")
+  text(Strings("Left/Right: close"), 80, 122, 8, C.white, "center")
+  set(C.white)
+end
+
 function SlotMachine:draw()
   local art = self:loadArt()
   local tick = self.uiTick or 0
@@ -830,9 +1065,11 @@ function SlotMachine:draw()
   panel(8, Strings("CREDIT"), math.min(9999, coins(self)), C.cyan)
   panel(82, Strings("PAYOUT"), self.payoutDisplay or 0, C.gold)
   if art then self:drawReels(art) end
-  -- tabla de premios
-  text("7:300  BAR:100  CHR:8  *:15", 80, 100, 7, C.gold, "center")
+  -- tabla de premios y pista de la ayuda
+  text("7:300 BAR:100 *:15 CHR3:8 CHR2:4 </>:HELP", 80, 100, 7, C.gold,
+       "center")
   self:drawBottom()
+  self:drawHelp()
   set(C.white)
 end
 

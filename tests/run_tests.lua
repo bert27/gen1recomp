@@ -648,12 +648,12 @@ local wDiag = { { "X", "Y", "FISH" }, { "A", "FISH", "B" }, { "FISH", "C", "D" }
 check(SlotMachine.evaluate(wDiag, { 1, 1, 1 }, 2) == nil, "bet 2 ignores diagonals")
 win = SlotMachine.evaluate(wDiag, { 1, 1, 1 }, 3)
 check(win and win.payout == 15, "bet 3 pays the FISH diagonal (15)")
--- matches are taken in pokered's line-check order, not by best payout
--- (SlotMachine_CheckForMatches: bet 2 checks the top row before the middle)
+-- every active line pays and the lines add up (top FISH 15 + middle
+-- 7-7-7 300); pokered's line-check order only breaks headline ties
 local wOrder = { { "X", "7", "FISH" }, { "Y", "7", "FISH" }, { "Z", "7", "FISH" } }
 win = SlotMachine.evaluate(wOrder, { 1, 1, 1 }, 2)
-check(win and win.payout == 15 and win.symbol == "FISH",
-      "first matching line wins (top row checked before middle)")
+check(win and win.payout == 315 and win.symbol == "7" and #win.lines == 2,
+      "all active lines add up (FISH top + 7 middle = 315)")
 
 -- wheel 1 stop rule (SlotMachine_StopWheel1Early): stop unless the centred
 -- middle symbol is a cherry; the seven-and-bar branch is pokered's bug and
