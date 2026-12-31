@@ -6,6 +6,7 @@
 -- back to the vanilla records, which is bit-identical behavior.
 
 local romText = require("src.core.RomText")
+local TurnEvent = require("src.battle.TurnEvent")
 
 local Status = {}
 
@@ -34,7 +35,7 @@ local function hasType(battler, wanted)
 end
 
 -- shared PSN/BRN residual: 1/16 max HP, multiplied (and advanced) by the
-local function damageOverTime(label)
+local function damageOverTime(label, kind)
   return function(battler, _, battle)
     local mon = battler.mon
     local base = math.max(1, math.floor(mon.stats.hp / 16))
@@ -44,7 +45,8 @@ local function damageOverTime(label)
       battler.toxicCounter = battler.toxicCounter + 1
     end
     mon.hp = math.max(0, mon.hp - dmg)
-    return { romLine(battle and battle.data, label, name(battler)) }
+    return { romLine(battle and battle.data, label, name(battler)) },
+      { TurnEvent.of(kind, battler) }
   end
 end
 
@@ -76,9 +78,11 @@ Status.RECORDS = {
       if battler.sleepTurns <= 0 then
         battler.mon.status = nil
         -- wakes, loses the turn
-        return false, { romLine(battle and battle.data, "_WokeUpText", name(battler)) }
+        return false, { romLine(battle and battle.data, "_WokeUpText", name(battler)) },
+          false, nil, "woke"
       end
-      return false, { romLine(battle and battle.data, "_FastAsleepText", name(battler)) }, false, "sleep"
+      return false, { romLine(battle and battle.data, "_FastAsleepText", name(battler)) },
+        false, "sleep", "asleep"
     end,
     onInflict = function(battle, target, opts, display)
       target.sleepTurns = battle.rng(1, 7)
@@ -91,7 +95,8 @@ Status.RECORDS = {
     catchBonus = 25, shakeBonus = 10,
     beforeMovePriority = 30,
     beforeMove = function(battler, _, battle)
-      return false, { romLine(battle and battle.data, "_IsFrozenText", name(battler)) }
+      return false, { romLine(battle and battle.data, "_IsFrozenText", name(battler)) },
+        false, nil, "frozen"
     end,
     canInflict = function(target) return not hasType(target, "ICE") end,
     onInflict = function(battle, _, _, display)
@@ -101,7 +106,7 @@ Status.RECORDS = {
   PSN = {
     id = "PSN", label = "PSN",
     catchBonus = 12, shakeBonus = 5,
-    residual = damageOverTime("_HurtByPoisonText"),
+    residual = damageOverTime("_HurtByPoisonText", "residual_poison"),
     canInflict = function(target) return not hasType(target, "POISON") end,
     onInflict = function(battle, target, opts, display)
       if opts.toxic then
@@ -115,7 +120,7 @@ Status.RECORDS = {
     id = "BRN", label = "BRN",
     catchBonus = 12, shakeBonus = 5,
     statPenalty = { stat = "attack", div = 2 },
-    residual = damageOverTime("_HurtByBurnText"),
+    residual = damageOverTime("_HurtByBurnText", "residual_burn"),
     canInflict = function(target) return not hasType(target, "FIRE") end,
     onInflict = function(battle, _, _, display)
       return { romLine(battle and battle.data, "_BurnedText", display) }
@@ -129,7 +134,8 @@ Status.RECORDS = {
     beforeMove = function(battler, rng, battle)
       -- cp 25 percent / jr nc: fully paralyzed on rand < 63 (63/256)
       if rng(0, 255) < 63 then
-        return false, { romLine(battle and battle.data, "_FullyParalyzedText", name(battler)) }
+        return false, { romLine(battle and battle.data, "_FullyParalyzedText", name(battler)) },
+          false, nil, "fully_paralyzed"
       end
       return true, {}
     end,
@@ -358,12 +364,16 @@ function Status.beforeMove(battler, rng, battle, selectedMoveId)
   end
   if battler.flinched then
     battler.flinched = false
-    return false, { romLine(battle and battle.data, "_FlinchedText", name(battler)) }
+    return false, { romLine(battle and battle.data, "_FlinchedText", name(battler)) },
+      nil, nil, nil, nil, { TurnEvent.of("flinched", battler) }
   end
   local record = Status.recordFor(battleStatuses(battle), mon.status)
   local handler = record and record.beforeMove
   local priority = handler and (record.beforeMovePriority or 0)
   local msgs = {}
+  -- events[i] is the structured code for msgs[i] (kind+side+photograph),
+  -- stamped here by the producer; nil where a message carries no event.
+  local events = {}
   local onomatopoeiaKind, onomatopoeiaIndex
   -- statusBlockedId names the status record whose OWN beforeMove roll
   -- stopped this move (PAR's 63/256 full-paralysis check today) -- not
@@ -374,9 +384,13 @@ function Status.beforeMove(battler, rng, battle, selectedMoveId)
   -- this structured id keeps working under any catalog.
   local statusBlockedId
   local function runStatus()
-    local canMove, statusMsgs, selfHit, kind = handler(battler, rng, battle)
+    local canMove, statusMsgs, selfHit, kind, eventKind =
+      handler(battler, rng, battle)
     for _, m in ipairs(statusMsgs or {}) do msgs[#msgs + 1] = m end
     if kind then onomatopoeiaKind, onomatopoeiaIndex = kind, #msgs end
+    if eventKind and #msgs > 0 then
+      events[#msgs] = TurnEvent.of(eventKind, battler)
+    end
     -- `record.id` is optional in the statuses registry (src/mods/Schemas.lua),
     -- and a mod's `override` replaces the record outright rather than merging,
     -- so fall back on the key the record was looked up under.
@@ -386,20 +400,23 @@ function Status.beforeMove(battler, rng, battle, selectedMoveId)
   if handler and priority > VOLATILE_PRIORITY then
     local canMove, selfHit = runStatus()
     if not canMove or selfHit then
-      return canMove, msgs, selfHit, onomatopoeiaKind, onomatopoeiaIndex, statusBlockedId
+      return canMove, msgs, selfHit, onomatopoeiaKind, onomatopoeiaIndex,
+        statusBlockedId, events
     end
     handler = nil
   end
   if battler.boundTurns and battler.boundTurns > 0 then
     battler.boundTurns = battler.boundTurns - 1
     msgs[#msgs + 1] = romLine(battle and battle.data, "_CantMoveText", name(battler))
-    return false, msgs, nil, onomatopoeiaKind, onomatopoeiaIndex
+    events[#msgs] = TurnEvent.of("cant_move", battler)
+    return false, msgs, nil, onomatopoeiaKind, onomatopoeiaIndex, nil, events
   end
   if battler.disabledTurns then
     battler.disabledTurns = battler.disabledTurns - 1
     if battler.disabledTurns <= 0 then
       battler.disabledTurns, battler.disabledSlot = nil, nil
       table.insert(msgs, romLine(battle and battle.data, "_DisabledNoMoreText", name(battler)))
+      events[#msgs] = TurnEvent.of("disabled_ended", battler)
     end
   end
   if battler.confusedTurns then
@@ -407,12 +424,15 @@ function Status.beforeMove(battler, rng, battle, selectedMoveId)
     if battler.confusedTurns <= 0 then
       battler.confusedTurns = nil
       table.insert(msgs, romLine(battle and battle.data, "_ConfusedNoMoreText", name(battler)))
+      events[#msgs] = TurnEvent.of("confusion_ended", battler)
     else
       table.insert(msgs, romLine(battle and battle.data, "_IsConfusedText", name(battler)))
+      events[#msgs] = TurnEvent.of("confused", battler)
       onomatopoeiaKind, onomatopoeiaIndex = "confused", #msgs
       -- cp 50 percent + 1 / jr c: hurt itself on rand >= 128 (128/256)
       if rng(0, 255) < 128 then
-        return false, msgs, true, onomatopoeiaKind, onomatopoeiaIndex -- hurt itself
+        return false, msgs, true, onomatopoeiaKind, onomatopoeiaIndex, nil,
+          events -- hurt itself
       end
     end
   end
@@ -436,47 +456,52 @@ function Status.beforeMove(battler, rng, battle, selectedMoveId)
       table.insert(msgs, romLine(battle and battle.data, "_MoveIsDisabledText", {
           USER = name(battler), ["RAM:wNameBuffer"] = shown,
         }))
-      return false, msgs, nil, onomatopoeiaKind, onomatopoeiaIndex
+      return false, msgs, nil, onomatopoeiaKind, onomatopoeiaIndex, nil, events
     end
   end
   if handler then
     local canMove, selfHit = runStatus()
     if not canMove or selfHit then
-      return canMove, msgs, selfHit, onomatopoeiaKind, onomatopoeiaIndex, statusBlockedId
+      return canMove, msgs, selfHit, onomatopoeiaKind, onomatopoeiaIndex,
+        statusBlockedId, events
     end
   end
-  return true, msgs, nil, onomatopoeiaKind, onomatopoeiaIndex
+  return true, msgs, nil, onomatopoeiaKind, onomatopoeiaIndex, nil, events
 end
 
 -- End-of-turn residual damage; opponent is needed for Leech Seed.
 -- Returns messages.
 function Status.residual(battler, opponent, battle)
-  local msgs = Status.residualStatus(battler, opponent, battle)
-  for _, m in ipairs(Status.residualSeed(battler, opponent, battle)) do
+  local msgs, events = Status.residualStatus(battler, opponent, battle)
+  local seedMsgs, seedEvents = Status.residualSeed(battler, opponent, battle)
+  for i, m in ipairs(seedMsgs) do
     msgs[#msgs + 1] = m
+    events[#msgs] = seedEvents and seedEvents[i] or nil
   end
-  return msgs
+  return msgs, events
 end
 
 -- engine/battle/core.asm:482-495
 function Status.residualStatus(battler, opponent, battle)
-  local msgs = {}
+  local msgs, events = {}, {}
   local mon = battler.mon
   -- the Haze move-forfeit only covers the turn Haze was used; if this
   -- mon had already moved, drop the flag before it leaks into next turn
   battler.skipMove = nil
   local record = Status.recordFor(battleStatuses(battle), mon.status)
   if record and record.residual then
-    for _, m in ipairs(record.residual(battler, opponent, battle) or {}) do
+    local recMsgs, recEvents = record.residual(battler, opponent, battle)
+    for i, m in ipairs(recMsgs or {}) do
       msgs[#msgs + 1] = m
+      events[#msgs] = recEvents and recEvents[i] or nil
     end
   end
-  return msgs
+  return msgs, events
 end
 
 -- engine/battle/core.asm:497-523
 function Status.residualSeed(battler, opponent, battle)
-  local msgs = {}
+  local msgs, events = {}, {}
   local mon = battler.mon
   if battler.leechSeeded and mon.hp > 0 and opponent.mon.hp > 0 then
     -- the shared Toxic counter multiplies (and advances on) the seed
@@ -491,8 +516,9 @@ function Status.residualSeed(battler, opponent, battle)
     mon.hp = mon.hp - dmg
     opponent.mon.hp = math.min(opponent.mon.stats.hp, opponent.mon.hp + dmg)
     table.insert(msgs, romLine(battle and battle.data, "_HurtByLeechSeedText", name(battler)))
+    events[#msgs] = TurnEvent.of("residual_leech_seed", battler)
   end
-  return msgs
+  return msgs, events
 end
 
 return Status

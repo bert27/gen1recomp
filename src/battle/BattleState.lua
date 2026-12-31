@@ -28,6 +28,7 @@ local Status = require("src.battle.Status")
 local Theme = require("src.ui.Theme")
 local Timing = require("src.core.Timing")
 local TrainerAI = require("src.battle.TrainerAI")
+local TurnEvent = require("src.battle.TurnEvent")
 local TurnOrder = require("src.battle.TurnOrder")
 local TypeChart = require("src.battle.TypeChart")
 local UIVisibility = require("src.battle.UIVisibility")
@@ -2082,7 +2083,8 @@ function BattleState:resolveSwitch(newMon)
     -- outgoing pic and holds 50 frames, then AnimateRetreatingPlayerMon
     -- runs before the mon is recalled
     self:sayNextAuto(self:withdrawText(self.player.name),
-                     Timing.SWITCH_PLAYER_MON)
+                     Timing.SWITCH_PLAYER_MON,
+                     TurnEvent.of("recall", self.player))
     self:queueRetreatAnim()
     self:actNext(function()
       self:restoreMimicked(self.player) -- the battle copy leaves with it
@@ -2099,7 +2101,8 @@ function BattleState:resolveSwitch(newMon)
       self:markParticipant()
       sendOutMonCursors(self)
       self.sendingOut = true
-      self:sayNextAuto(self:sendOutText(self.player.name))
+      self:sayNextAuto(self:sendOutText(self.player.name), nil,
+        TurnEvent.of("send_out", self.player))
       self:queueSendOutAnim(false)
     end)
   end)
@@ -2130,12 +2133,16 @@ function BattleState:residualFor(b, opp)
   -- engine/battle/core.asm:435-473
   if b.residualDone then return end
   b.residualDone = true
-  local msgs = Status.residualStatus(b, opp, self)
+  local msgs, events = Status.residualStatus(b, opp, self)
   local rec = Status.recordFor(self.data and self.data.statuses, b.mon.status)
-  for _, m in ipairs(msgs) do self:sayNext(prefixEnemy(self, m, b)) end
+  for i, m in ipairs(msgs) do
+    self:sayNext(prefixEnemy(self, m, b), events and events[i] or nil)
+  end
   -- engine/battle/core.asm:490-493
   if rec and rec.residual then
-    self:animNext("BURN_PSN_ANIM", b.isPlayer)
+    self:animNext("BURN_PSN_ANIM", b.isPlayer, nil, nil,
+      TurnEvent.of(b.mon.status == "BRN" and "residual_burn"
+        or "residual_poison", b))
   end
   if #msgs > 0 then self:drainNext() end
   self:actNext(function() self:residualSeedFor(b, opp) end)
@@ -2143,11 +2150,14 @@ end
 
 -- engine/battle/core.asm:497-530
 function BattleState:residualSeedFor(b, opp)
-  local msgs = Status.residualSeed(b, opp, self)
+  local msgs, events = Status.residualSeed(b, opp, self)
   if #msgs > 0 then
-    self:animNext("ABSORB", opp.isPlayer)
+    self:animNext("ABSORB", opp.isPlayer, nil, nil,
+      TurnEvent.of("residual_leech_seed", b))
     self:drainNext()
-    for _, m in ipairs(msgs) do self:sayNext(prefixEnemy(self, m, b)) end
+    for i, m in ipairs(msgs) do
+      self:sayNext(prefixEnemy(self, m, b), events and events[i] or nil)
+    end
   end
   if b.mon.hp <= 0 then self:waitNext(20) end
   self.sideToxic = self.sideToxic or {}
@@ -2249,7 +2259,8 @@ function BattleState:applyFieldResiduals()
         and (row.message == nil or type(row.message) == "string") then
       amount = math.min(amount, battler.mon.hp)
       if type(row.message) == "string" and row.message ~= "" then
-        self:sayNext(row.message)
+        self:sayNext(row.message,
+          type(row.event) == "table" and row.event or nil)
       end
       battler.mon.hp = battler.mon.hp - amount
       self:drainNext(battler, battler.mon.hp)
@@ -2305,8 +2316,19 @@ function BattleState:endOfTurn()
     local b, opp, side, oppAlive = pair[1], pair[2], pair[3], pair[4]
     if sweep and not b.residualDone and b.mon.hp > 0 and oppAlive then
       b.residualDone = true
-      local msgs = Status.residual(b, opp, self)
-      for _, m in ipairs(msgs) do self:sayNext(prefixEnemy(self, m, b)) end
+      local msgs, events = Status.residual(b, opp, self)
+      for i, m in ipairs(msgs) do
+        self:sayNext(prefixEnemy(self, m, b), events and events[i] or nil)
+      end
+      -- Same residual anim rows the Gen 1 timing queues, so presentation
+      -- has one structured residual beat in either ruleset.
+      for _, event in ipairs(events or {}) do
+        if event.kind == "residual_poison" or event.kind == "residual_burn" then
+          self:animNext("BURN_PSN_ANIM", b.isPlayer, nil, nil, event)
+        elseif event.kind == "residual_leech_seed" then
+          self:animNext("ABSORB", opp.isPlayer, nil, nil, event)
+        end
+      end
       if #msgs > 0 then self:drainNext() end -- poison/burn/seed HP moved
       if b.toxicCounter then
         self.sideToxic[side] = b.toxicCounter
@@ -2454,31 +2476,41 @@ function BattleState:executeAction(user, target, action)
       self.aiUses = (self.aiUses or 1) - 1
       local previous = self.enemy
       local oldName = self.enemy.name
-      self.enemyIndex = action.index
-      self.enemy = makeBattler(self.data, self.enemyParty[action.index], false)
-      -- EnemySendOutFirstMon (core.asm:1314-1315): clears player's trap
-      clearTrapping(self.player)
-      self:syncSides()
-      -- EnemySendOut (core.asm:1276-1289): only the mon on the field stays flagged
-      self.participants = {}
-      self:markParticipant()
-      Runtime.emit("battle.battler_switched", {
-        battle = self, side = self.sides[2], battler = self.enemy,
-        previous = previous,
-      })
-      self.aiUses = self:aiUsesFor()
-      markSeen(self.game, self.enemy.mon.species)
+      local index = action.index
+      -- The outgoing mon stays on the field while the withdraw line
+      -- presents (the player switch already defers its swap the same
+      -- way); swapping here showed the incoming mon under the recall
+      -- text and gave presentation no outgoing mon to recall.
       self:sayNext(self:romLine("_AIBattleWithdrawText",
-        self.trainer.name, oldName))
-      -- EnemySendOut falls into EnemySendOutFirstMon: TrainerSentOutText,
-      -- then AnimateSendingOutMon and PlayCry (core.asm:1276-1434)
-      self.enemySendingOut = true
-      self:sayNextAuto(self:romLine("_TrainerSentOutText",
-        self.trainer.name, self.enemy.name))
+        self.trainer.name, oldName), TurnEvent.of("recall", previous))
       self:actNext(function()
-        self.enemySendingOut = false
-        self:startGrowIn(self.enemy)
-        self:queueEnemySendOutCry(false)
+        self.enemyIndex = index
+        self.enemy = makeBattler(self.data, self.enemyParty[index], false)
+        -- EnemySendOutFirstMon (core.asm:1314-1315): clears player's trap
+        clearTrapping(self.player)
+        self:syncSides()
+        -- EnemySendOut (core.asm:1276-1289): only the mon on the field
+        -- stays flagged
+        self.participants = {}
+        self:markParticipant()
+        Runtime.emit("battle.battler_switched", {
+          battle = self, side = self.sides[2], battler = self.enemy,
+          previous = previous,
+        })
+        self.aiUses = self:aiUsesFor()
+        markSeen(self.game, self.enemy.mon.species)
+        -- EnemySendOut falls into EnemySendOutFirstMon:
+        -- TrainerSentOutText, then AnimateSendingOutMon and PlayCry
+        -- (core.asm:1276-1434)
+        self.enemySendingOut = true
+        self:sayNextAuto(self:romLine("_TrainerSentOutText",
+          self.trainer.name, self.enemy.name), nil,
+          TurnEvent.of("send_out", self.enemy))
+        self:actNext(function()
+          self.enemySendingOut = false
+          self:startGrowIn(self.enemy)
+          self:queueEnemySendOutCry(false)
+        end)
       end)
       return
     end
@@ -2492,7 +2524,8 @@ function BattleState:executeAction(user, target, action)
       -- 3392): sleep/freeze/held/flinch keep the mon recharging next turn
       if self:preRechargeChecks(user, target) then return end
       user.mustRecharge = nil
-      self:sayNext(self:romLine("_MustRechargeText", displayName(self, user)))
+      self:sayNext(self:romLine("_MustRechargeText", displayName(self, user)),
+        TurnEvent.of("recharge", user))
       return
     end
     if action.special == "bound" then
@@ -2534,7 +2567,7 @@ end
 -- (core.asm): side-specific SLP_*/CONF_* anims, not the Rest/Amnesia
 -- move rows.  Player sleep plays the anim before FastAsleepText;
 -- enemy sleep and both confusion sides print the text first.
-function BattleState:statusOnomatopoeia(user, kind)
+function BattleState:statusOnomatopoeia(user, kind, event)
   local isPlayer = user.isPlayer
   local anim
   if kind == "sleep" then
@@ -2545,11 +2578,13 @@ function BattleState:statusOnomatopoeia(user, kind)
   local text = kind == "sleep"
     and self:romLine("_FastAsleepText", displayName(self, user))
     or self:romLine("_IsConfusedText", displayName(self, user))
+  event = event or TurnEvent.of(kind == "sleep" and "asleep" or "confused",
+    user)
   if kind == "sleep" and isPlayer then
     self:animNext(anim, isPlayer)
-    self:sayNext(text)
+    self:sayNext(text, event)
   else
-    self:sayNext(text)
+    self:sayNext(text, event)
     self:animNext(anim, isPlayer)
   end
 end
@@ -2558,11 +2593,11 @@ end
 -- still-asleep/still-confused line). Wake / snap-out / flinch / etc. stay
 -- text-only (kind omitted) -- see Status.beforeMove's own doc comment for
 -- why `kind` is structured state, never derived from `msg`.
-function BattleState:sayStatusMsg(user, msg, kind)
+function BattleState:sayStatusMsg(user, msg, kind, event)
   if kind then
-    self:statusOnomatopoeia(user, kind)
+    self:statusOnomatopoeia(user, kind, event)
   else
-    self:sayNext(prefixEnemy(self, msg, user))
+    self:sayNext(prefixEnemy(self, msg, user), event)
   end
 end
 
@@ -2583,18 +2618,21 @@ function BattleState:preRechargeChecks(user, target)
     mon.sleepTurns = user.sleepTurns > 0 and user.sleepTurns or nil
     if user.sleepTurns <= 0 then
       mon.status = nil
-      self:sayNext(self:romLine("_WokeUpText", displayName(self, user)))
+      self:sayNext(self:romLine("_WokeUpText", displayName(self, user)),
+        TurnEvent.of("woke", user))
     else
       self:statusOnomatopoeia(user, "sleep")
     end
     return true
   end
   if mon.status == "FRZ" then
-    self:sayNext(self:romLine("_IsFrozenText", displayName(self, user)))
+    self:sayNext(self:romLine("_IsFrozenText", displayName(self, user)),
+      TurnEvent.of("frozen", user))
     return true
   end
   if target.trappingTurns then
-    self:sayNext(self:romLine("_CantMoveText", displayName(self, user)))
+    self:sayNext(self:romLine("_CantMoveText", displayName(self, user)),
+      TurnEvent.of("cant_move", user))
     return true
   end
   if user.flinched then
@@ -2602,7 +2640,8 @@ function BattleState:preRechargeChecks(user, target)
     -- player recharges, so the flinch eats the recharge turn and the
     -- flag survives (the Hyper Beam flinch glitch)
     user.flinched = false
-    self:sayNext(self:romLine("_FlinchedText", displayName(self, user)))
+    self:sayNext(self:romLine("_FlinchedText", displayName(self, user)),
+      TurnEvent.of("flinched", user))
     return true
   end
   return false
@@ -2611,12 +2650,15 @@ end
 -- Runs Status.beforeMove plus the shared interruption bookkeeping;
 -- returns true when the user's action is interrupted.
 function BattleState:statusInterrupt(user, target, selectedId)
-  local canMove, msgs, selfHit, onomatopoeiaKind, onomatopoeiaIndex, statusBlockedId =
+  local canMove, msgs, selfHit, onomatopoeiaKind, onomatopoeiaIndex,
+    statusBlockedId, events =
     Status.beforeMove(user, self.rng, self, selectedId)
   -- onomatopoeiaIndex: see Status.beforeMove's doc comment -- not
   -- necessarily the last message in `msgs`.
   for i, m in ipairs(msgs) do
-    self:sayStatusMsg(user, m, i == onomatopoeiaIndex and onomatopoeiaKind or nil)
+    self:sayStatusMsg(user, m,
+      i == onomatopoeiaIndex and onomatopoeiaKind or nil,
+      events and events[i] or nil)
   end
   if selfHit then
     -- confusion self-hit (core.asm:3428-3434): clears everything in
@@ -2628,7 +2670,8 @@ function BattleState:statusInterrupt(user, target, selectedId)
                                    { id = "CONFUSED", power = 40, type = "NORMAL", accuracy = 100 },
                                    { rng = self.rng, forceCrit = false, typeless = true,
                                      screens = target })
-    self:sayNext(self:romLine("_HurtItselfText"))
+    self:sayNext(self:romLine("_HurtItselfText"),
+      TurnEvent.of("hurt_itself", user))
     -- HandleSelfConfusionDamage (core.asm:3706-3714, enemy side :5807-5811)
     self:animNext("POUND", not user.isPlayer)
     self:clearVolatiles(user, true)
@@ -2832,12 +2875,14 @@ function BattleState:performMove(user, target, moveInst, isCalled)
     if chargeAnim then
       self:animNext(chargeAnim, user.isPlayer)
     end
+    local chargeEvent = TurnEvent.of("charge", user, { moveId = move.id })
     if move.chargeText then
-      self:sayNext(Strings(move.chargeText, displayName(self, user)))
+      self:sayNext(Strings(move.chargeText, displayName(self, user)),
+        chargeEvent)
     else
       -- engine/battle/effects.asm:1032-1054
       self:sayNext(romTexts(self:romLine("_ChargeMoveEffectText", displayName(self, user)),
-        self:romLine(CHARGE_TEXT[move.id] or "_DugAHoleText")))
+        self:romLine(CHARGE_TEXT[move.id] or "_DugAHoleText")), chargeEvent)
     end
     return
   end
@@ -2853,7 +2898,8 @@ function BattleState:performMove(user, target, moveInst, isCalled)
     if ENEMY_STAT_DOWN_MISS[move.effect] and not user.isPlayer
        and self.kind ~= "link" and self.rng(0, 255) < 64 then
       self:cancelMoveAnim()
-      self:sayNext(statusMissText(self, record, user, target))
+      self:sayNext(statusMissText(self, record, user, target),
+        TurnEvent.of("missed", user, { moveId = move.id }))
       return
     end
     -- accuracy-checked status effects run MoveHitTest, which has no
@@ -2868,7 +2914,10 @@ function BattleState:performMove(user, target, moveInst, isCalled)
       -- SleepEffect/PoisonEffect/... call PlayCurrentMoveAnimation only
       -- after the effect lands; a miss skips it
       self:cancelMoveAnim()
-      self:sayNext(statusMissText(self, record, user, target))
+      self:sayNext(statusMissText(self, record, user, target),
+        TurnEvent.of(record.missText == "didntAffect" and "immune" or "missed",
+          record.missText == "didntAffect" and target or user,
+          { moveId = move.id }))
       return
     end
     local msgs = record.run(ctx)
@@ -2892,7 +2941,7 @@ function BattleState:performMove(user, target, moveInst, isCalled)
           break
         end
       end
-      self:sayNext(msgs[1])
+      self:sayNext(msgs[1], msgs.events and msgs.events[1] or nil)
       self.nextInsert = (self.nextInsert or 0) + 1
       table.insert(self.queue, self.nextInsert, row)
       first = 2
@@ -2900,7 +2949,7 @@ function BattleState:performMove(user, target, moveInst, isCalled)
     -- engine/battle/move_effects/heal.asm:99
     if msgs.hpBarFirst then self:drainNext() end
     for i = first, #msgs do
-      self:sayNext(msgs[i])
+      self:sayNext(msgs[i], msgs.events and msgs.events[i] or nil)
     end
     if not msgs.hpBarFirst then self:drainNext() end
     return
@@ -2918,7 +2967,8 @@ end
 
 function BattleState:continueTrapping(user, target)
   -- engine/battle/core.asm:3642
-  self:sayNextAuto(self:romLine("_AttackContinuesText", displayName(self, user)))
+  self:sayNextAuto(self:romLine("_AttackContinuesText", displayName(self, user)),
+    nil, TurnEvent.of("trap", target, { moveId = user.trapMove }))
   -- .MultiturnMoveCheck (core.asm:3554-3566) prints AttackContinuesText
   -- then jumps to GetPlayerAnimationType, so the trapping move's full
   -- animation replays each locked turn (same damage, animation shown).
@@ -2976,11 +3026,13 @@ function BattleState:applyDamage(target, dmg)
     target.substitutePending = nil
     target.substituteHP = target.substituteHP - dmg
     -- engine/battle/core.asm:4857
-    self:sayNext(self:romLine("_SubstituteTookDamageText", displayName(self, target)))
+    self:sayNext(self:romLine("_SubstituteTookDamageText", displayName(self, target)),
+      TurnEvent.of("substitute_hit", target))
     if target.substituteHP <= 0 then
       target.substituteHP = nil
       -- engine/battle/core.asm:4884
-      self:sayNext(self:romLine("_SubstituteBrokeText", displayName(self, target)))
+      self:sayNext(self:romLine("_SubstituteBrokeText", displayName(self, target)),
+        TurnEvent.of("substitute_broke", target))
     end
     return dmg
   end
@@ -3006,9 +3058,11 @@ end
 function BattleState:handleBuildingRage(target)
   if not target.rageMove or target.mon.hp <= 0 then return end
   if (target.stages.attack or 0) >= 6 then return end
-  self:sayNext(self:romLine("_BuildingRageText", displayName(self, target)))
-  for _, m in ipairs(MoveEffects.changeStage(self, target, "attack", 1, false)) do
-    self:sayNext(m)
+  self:sayNext(self:romLine("_BuildingRageText", displayName(self, target)),
+    TurnEvent.of("rage", target, { stages = 1 }))
+  local msgs = MoveEffects.changeStage(self, target, "attack", 1, false)
+  for i, m in ipairs(msgs) do
+    self:sayNext(m, msgs.events and msgs.events[i] or nil)
   end
 end
 

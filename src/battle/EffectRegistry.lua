@@ -10,6 +10,7 @@ local Runtime = require("src.mods.Runtime")
 local StatusRegistry = require("src.battle.StatusRegistry")
 local romText = require("src.core.RomText")
 local Timing = require("src.core.Timing")
+local TurnEvent = require("src.battle.TurnEvent")
 
 local EffectRegistry = {}
 
@@ -65,8 +66,8 @@ function EffectRegistry.makeCtx(battle, user, target, move, moveInst, isCalled)
     isCalled = isCalled or false,
     field = battle.field,
     displayName = function(b) return displayName(battle.data, b) end,
-    say = function(text) battle:sayNext(text) end,
-    sayNext = function(text) battle:sayNext(text) end,
+    say = function(text, event) battle:sayNext(text, event) end,
+    sayNext = function(text, event) battle:sayNext(text, event) end,
     anim = function(animName, isPlayer)
       battle:animNext(animName, isPlayer == nil and user.isPlayer or isPlayer)
     end,
@@ -147,7 +148,8 @@ function EffectRegistry.runDamaging(battle, ctx, record)
     -- Explosion/Selfdestruct still animate on a miss (HandleIfPlayerMoveMissed)
     if not (record and record.explode) then battle:cancelMoveAnim() end
     missBeat(battle, record)
-    battle:sayNext(romLine(battle.data, "_AttackMissedText", displayName(battle.data, user)))
+    battle:sayNext(romLine(battle.data, "_AttackMissedText", displayName(battle.data, user)),
+      TurnEvent.of("missed", user, { moveId = move.id }))
     -- MoveHitTest's INVULNERABLE branch sets the same wMoveMissed as a
     -- failed accuracy roll (core.asm:5260), and the miss handler still
     -- runs the explode effect ("even if Explosion or Selfdestruct
@@ -175,7 +177,8 @@ function EffectRegistry.runDamaging(battle, ctx, record)
       -- Explosion/Selfdestruct still animate on a miss (HandleIfPlayerMoveMissed)
       if not (record and record.explode) then battle:cancelMoveAnim() end
       missBeat(battle, record)
-      battle:sayNext(romLine(battle.data, "_AttackMissedText", displayName(battle.data, user)))
+      battle:sayNext(romLine(battle.data, "_AttackMissedText", displayName(battle.data, user)),
+      TurnEvent.of("missed", user, { moveId = move.id }))
       explodeMissRage(battle, record, target)
       -- Jump Kick crash, Explode self-destruct
       if record and record.onMiss then record.onMiss(ctx, "accuracy") end
@@ -204,7 +207,8 @@ function EffectRegistry.runDamaging(battle, ctx, record)
     if not counterable or (battle.lastDamage or 0) == 0 then
       battle:cancelMoveAnim()
       missBeat(battle, record)
-      battle:sayNext(romLine(battle.data, "_AttackMissedText", displayName(battle.data, user)))
+      battle:sayNext(romLine(battle.data, "_AttackMissedText", displayName(battle.data, user)),
+      TurnEvent.of("missed", user, { moveId = move.id }))
       return
     end
     dmg = math.min(65535, battle.lastDamage * 2)
@@ -228,7 +232,8 @@ function EffectRegistry.runDamaging(battle, ctx, record)
     -- type immunity zeros damage and sets wMoveMissed in Gen 1, so no anim
     if not (record and record.explode) then battle:cancelMoveAnim() end
     missBeat(battle, record)
-    battle:sayNext(romLine(battle.data, "_DoesntAffectMonText", displayName(battle.data, target)))
+    battle:sayNext(romLine(battle.data, "_DoesntAffectMonText", displayName(battle.data, target)),
+      TurnEvent.of("immune", target, { moveId = move.id }))
     explodeMissRage(battle, record, target)
     if record and record.onMiss then record.onMiss(ctx, "immune") end
     return
@@ -237,7 +242,8 @@ function EffectRegistry.runDamaging(battle, ctx, record)
     -- 0.25x floored the damage to zero: the original registers a miss
     if not (record and record.explode) then battle:cancelMoveAnim() end
     missBeat(battle, record)
-    battle:sayNext(romLine(battle.data, "_AttackMissedText", displayName(battle.data, user)))
+    battle:sayNext(romLine(battle.data, "_AttackMissedText", displayName(battle.data, user)),
+      TurnEvent.of("missed", user, { moveId = move.id }))
     explodeMissRage(battle, record, target)
     if record and record.onMiss then record.onMiss(ctx, "floored") end
     return
@@ -394,8 +400,8 @@ function EffectRegistry.runDamaging(battle, ctx, record)
     if target.mon.status and target.mon.status ~= hadStatus then
       secondaryStatusFx(battle, user, target.mon.status)
     end
-    for _, m in ipairs(msgs) do
-      battle:sayNext(m)
+    for i, m in ipairs(msgs) do
+      battle:sayNext(m, msgs.events and msgs.events[i] or nil)
     end
   end
   if record == nil then

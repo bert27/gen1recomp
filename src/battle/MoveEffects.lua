@@ -15,6 +15,7 @@ local Damage = require("src.battle.Damage")
 local Logger = require("src.core.Logger")
 local Status = require("src.battle.Status")
 local StatusRegistry = require("src.battle.StatusRegistry")
+local TurnEvent = require("src.battle.TurnEvent")
 local TurnOrder = require("src.battle.TurnOrder")
 local TypeChart = require("src.battle.TypeChart")
 local Timing = require("src.core.Timing")
@@ -81,16 +82,21 @@ local function changeStage(battle, who, stat, delta, fromEnemy)
     Damage.reapplyBadgeBoosts(who, stat)
   end
   local data = battle.data
+  -- Structured code for presentation: side + applied stages, stamped at
+  -- enqueue time so no localized stat text is ever matched.
+  local event = TurnEvent.of("stat", who, { stages = new - cur, stat = stat })
   local name = displayName(data, who)
   local label = romLine(data, "StatModTextStrings." .. STAT_MOD_NAME[stat])
   -- engine/battle/effects.asm:516
   if delta > 0 then
     return { joined(romLine(data, "_MonsStatsRoseText", name, label),
-      delta >= 2 and romLine(data, "_GreatlyRoseText") or "", romLine(data, "_RoseText")) }
+      delta >= 2 and romLine(data, "_GreatlyRoseText") or "", romLine(data, "_RoseText")),
+      events = { event } }
   end
   -- engine/battle/effects.asm:718
   return { joined(romLine(data, "_MonsStatsFellText", name, label),
-    delta <= -2 and romLine(data, "_GreatlyFellText") or "", romLine(data, "_FellText")) }
+    delta <= -2 and romLine(data, "_GreatlyFellText") or "", romLine(data, "_FellText")),
+    events = { event } }
 end
 MoveEffects.changeStage = changeStage
 
@@ -159,7 +165,8 @@ local function statusSide(status, chance)
     -- target (regardless of the burn roll)
     if move and move.type == "FIRE" and target.mon.status == "FRZ" then
       target.mon.status = nil
-      return { romLine(battle.data, "_FireDefrostedText", displayName(battle.data, target)) }
+      return { romLine(battle.data, "_FireDefrostedText", displayName(battle.data, target)),
+        events = { TurnEvent.of("thawed", target) } }
     end
     if battle.rng(0, 255) >= chance then return {} end
     return inflictStatus(battle, target, status, {
@@ -200,7 +207,8 @@ local function confuse(battle, target, pierceSub)
     return butItFailed(battle)
   end
   target.confusedTurns = battle.rng(2, 5)
-  return { romLine(battle.data, "_BecameConfusedText", displayName(battle.data, target)) }
+  return { romLine(battle.data, "_BecameConfusedText", displayName(battle.data, target)),
+    events = { TurnEvent.of("became_confused", target) } }
 end
 
 -- ---------------------------------------------------------------------
@@ -363,7 +371,8 @@ MoveEffects.primary = {
       battle:actNext(function() user.substitutePending = nil end)
     end
     -- _SubstituteText
-    return { romLine(battle.data, "_SubstituteText") }
+    return { romLine(battle.data, "_SubstituteText"),
+      events = { TurnEvent.of("substitute_created", user) } }
   end,
 
   CONVERSION_EFFECT = function(battle, user, target)
@@ -767,11 +776,14 @@ MoveEffects.full = {
         end
         if ok then
           if move.id == "ROAR" then
-            ctx.say(romLine(ctx.battle.data, "_RanAwayScaredText", displayName(ctx.battle.data, target)))
+            ctx.say(romLine(ctx.battle.data, "_RanAwayScaredText", displayName(ctx.battle.data, target)),
+              TurnEvent.of("flee", target))
           elseif move.id == "WHIRLWIND" then
-            ctx.say(romLine(ctx.battle.data, "_WasBlownAwayText", displayName(ctx.battle.data, target)))
+            ctx.say(romLine(ctx.battle.data, "_WasBlownAwayText", displayName(ctx.battle.data, target)),
+              TurnEvent.of("flee", target))
           else
-            ctx.say(romLine(ctx.battle.data, "_RanFromBattleText", displayName(ctx.battle.data, user)))
+            ctx.say(romLine(ctx.battle.data, "_RanFromBattleText", displayName(ctx.battle.data, user)),
+              TurnEvent.of("flee", user))
           end
           battle.result = "run"
           battle.afterQueue = "finish"
