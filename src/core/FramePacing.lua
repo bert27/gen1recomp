@@ -837,7 +837,7 @@ end
 -- Una sola línea agregada por ventana de 300 fotogramas y solo
 -- si hubo pérdidas: [resto] ya sale siempre y [gpu] trae el
 -- desglose por fases; repetir esto por fotograma o en ventanas
--- limpias sería el ruido que Yols pidió quitar. La causa por
+-- limpias sería el ruido que el jugador pidió quitar. La causa por
 -- fotograma sale del clasificador único; la GPU de la ventana
 -- (muestreada 1/10 y leída diferida) solo matiza si la causa
 -- present parece cola GPU o present/compositor, sin atribuir

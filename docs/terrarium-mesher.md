@@ -97,7 +97,7 @@ the warning into an error).
 
 ## Mac dev build (hito Fase 1)
 
-On the Mac that already builds the game (Yols's):
+On the Mac that already builds the game (the maintainer's):
 
 ```sh
 # 1. The engine: this fork, branch feat/terrarium-mesher-native

@@ -49,7 +49,7 @@ local POOL_QUERIES = 384 -- segmentos edificios/proxy incluidos
 -- golpe en el fotograma que ya va tarde. 32 reparte el atraso
 -- entre polls (el log se retrasa un fotograma, nada visible).
 local MAX_FASES, MAX_POLL, REINTENTOS_MAX = 16, 32, 12
--- Orden fijo del desglose en [gpu]: las seis fases que Yols
+-- Orden fijo del desglose en [gpu]: las seis fases que el jugador
 -- pide ver siempre (sin-dato si no corrieron en la ventana),
 -- luego el resto registrado en su orden de llegada.
 local ORDEN_LOG = { "sombras", "terreno", "edificios",

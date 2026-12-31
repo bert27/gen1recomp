@@ -155,7 +155,7 @@ end
 function FrameCap.applyOptions(opts)
   local cap = opts and opts.fpsCap
   local origen
-  -- Migración única pedida por Yols (2026-12-12): el MAX FPS guardado
+  -- Migración única pedida por el jugador (2026-12-12): el MAX FPS guardado
   -- en 30 pasa a 60 y queda marcado en las opciones; si después elige
   -- 30 en el menú, la marca impide volver a pisar su elección.
   if opts and tonumber(cap) == 30 and not opts.fpsCap60Migrado then
