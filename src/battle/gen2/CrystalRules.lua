@@ -36,14 +36,16 @@ function Rules.install(Battle, Damage)
 
   -- engine/battle/effect_commands.asm:193
   Battle.STATUSES.freeze.beforeMove = function(battle, mon)
-    battle:emit({ kind = "message", text = text(battle, "FrozenSolidText", mon) })
+    battle:emit({ kind = "message", event = { kind = "frozen", side = battle:sideOf(mon) },
+      text = text(battle, "FrozenSolidText", mon) })
     return false
   end
 
   -- engine/battle/effect_commands.asm:323
   Battle.STATUSES.paralyze.beforeMove = function(battle, mon)
     if byte(battle) >= 63 then return true end
-    battle:emit({ kind = "message", text = text(battle, "FullyParalyzedText", mon) })
+    battle:emit({ kind = "message", event = { kind = "fully_paralyzed", side = battle:sideOf(mon) },
+      text = text(battle, "FullyParalyzedText", mon) })
     return false
   end
 
@@ -59,7 +61,8 @@ function Rules.install(Battle, Damage)
     end
     if state.recharge then
       state.recharge = nil
-      self:emit({ kind = "message", text = text(self, "MustRechargeText", mon) })
+      self:emit({ kind = "message", event = { kind = "recharge", side = self:sideOf(mon) },
+        text = text(self, "MustRechargeText", mon) })
       return spent()
     end
     local record = Battle.statusRecordFor(self.data, mon.status)
@@ -78,7 +81,8 @@ function Rules.install(Battle, Damage)
     end
     if state.flinched then
       state.flinched = nil
-      self:emit({ kind = "message", text = text(self, "FlinchedText", mon) })
+      self:emit({ kind = "message", event = { kind = "flinched", side = self:sideOf(mon) },
+        text = text(self, "FlinchedText", mon) })
       return spent()
     end
     -- engine/battle/effect_commands.asm:225
@@ -86,7 +90,7 @@ function Rules.install(Battle, Damage)
       state.disabledTurns = state.disabledTurns - 1
       if state.disabledTurns <= 0 then
         state.disabled, state.disabledTurns = nil, nil
-        self:emit({ kind = "message",
+        self:emit({ kind = "message", event = { kind = "disabled_ended", side = self:sideOf(mon) },
           text = text(self, "DisabledNoMoreText", mon) })
       end
     end
@@ -94,9 +98,11 @@ function Rules.install(Battle, Damage)
       state.confuseCount = state.confuseCount - 1
       if state.confuseCount <= 0 then
         state.confuseCount = nil
-        self:emit({ kind = "message", text = text(self, "ConfusedNoMoreText", mon) })
+        self:emit({ kind = "message", event = { kind = "confusion_ended", side = self:sideOf(mon) },
+          text = text(self, "ConfusedNoMoreText", mon) })
       else
-        self:emit({ kind = "message", text = text(self, "IsConfusedText", mon) })
+        self:emit({ kind = "message", event = { kind = "confused", side = self:sideOf(mon) },
+          text = text(self, "IsConfusedText", mon) })
         if byte(self) < 128 then
           state.flinched = nil
           self:confusionSelfHit(mon, moveId)
@@ -106,7 +112,8 @@ function Rules.install(Battle, Damage)
     end
     if state.attract then
       local partner = mon == self.player and self.enemy or self.player
-      self:emit({ kind = "message", text = self:romText("InLoveWithText", mon, partner) })
+      self:emit({ kind = "message", event = { kind = "attracted", side = self:sideOf(mon) },
+        text = self:romText("InLoveWithText", mon, partner) })
       if byte(self) >= 128 then
         self:emit({ kind = "message", text = text(self, "InfatuationText", mon) })
         return spent()
@@ -138,6 +145,7 @@ function Rules.install(Battle, Damage)
     if mon.status ~= "freeze" then return false end
     mon.status = nil
     self:emit({ kind = "status", side = self:sideOf(mon), status = nil,
+      event = { kind = "thawed", side = self:sideOf(mon) },
       text = text(self, "DefrostedOpponentText", mon) })
     return true
   end
@@ -351,7 +359,8 @@ function Rules.install(Battle, Damage)
     local maxHp = mon.maxHp or mon.stats.hp
     local item = self:itemDef(mon.item)
     if effect == "HELD_LEFTOVERS" and category ~= "healing" then
-      local healed = self:heal(mon, math.max(1, math.floor(maxHp / 16)))
+      local healed = self:heal(mon, math.max(1, math.floor(maxHp / 16)),
+        { event = { kind = "leftovers", side = self:sideOf(mon) } })
       if healed > 0 then
         self:emit({ kind = "message", text = text(self, "BattleText_TargetRecoveredWithItem", mon, item.name) })
       end
@@ -459,7 +468,8 @@ function Rules.install(Battle, Damage)
     damage = math.min(damage, Damage.MAX_DAMAGE - Damage.MIN_DAMAGE) + Damage.MIN_DAMAGE
     -- engine/battle/effect_commands.asm:586
     self.moveRuleLastDamage = 0
-    self:emit({ kind = "message", text = text(self, "HurtItselfText", mon) })
+    self:emit({ kind = "message", event = { kind = "hurt_itself", side = self:sideOf(mon) },
+      text = text(self, "HurtItselfText", mon) })
     mon.hp = math.max(0, mon.hp - damage)
     self:emit({ kind = "damage", side = self:sideOf(mon), amount = damage, hp = mon.hp,
       anim = "ANIM_HIT_CONFUSION", animSide = self:sideOf(mon) })

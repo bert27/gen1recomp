@@ -1263,15 +1263,18 @@ function Battle:dealDamage(attacker, defender, damage, opts)
     local absorbed = math.min(state.substitute, damage)
     state.substitute = state.substitute - absorbed
     self:emit({ kind = "message",
+      event = { kind = "substitute_hit", side = self:sideOf(defender) },
       text = self:romText("SubTookDamageText", attacker, defender) })
     if state.substitute <= 0 then
       state.substitute = nil
       self:emit({ kind = "message",
+        event = { kind = "substitute_broke", side = self:sideOf(defender) },
         text = self:romText("SubFadedText", attacker, defender) })
     end
     if state.rage and damage > 0 then
       state.rageCount = math.min(255, (state.rageCount or 0) + 1)
-      self:moveText("RageBuildingText", defender, attacker)
+      self:moveText("RageBuildingText", defender, attacker, nil,
+        { kind = "rage", side = self:sideOf(defender), stages = 1 })
     end
     return absorbed
   end
@@ -1330,7 +1333,8 @@ function Battle:dealDamage(attacker, defender, damage, opts)
   -- engine/battle/effect_commands.asm:2422
   if defenderState.rage and damage > 0 and (defender.hp or 0) > 0 then
     defenderState.rageCount = math.min(255, (defenderState.rageCount or 0) + 1)
-    self:moveText("RageBuildingText", defender, attacker)
+    self:moveText("RageBuildingText", defender, attacker, nil,
+        { kind = "rage", side = self:sideOf(defender), stages = 1 })
   end
   -- engine/battle/effect_commands.asm:2351
   if defender.hp <= 0 and defenderState.destinyBond and (opts.move or opts.checkFaint) then
@@ -1367,7 +1371,8 @@ function Battle:heal(mon, amount, opts)
   local healed = mon.hp - before
   if healed > 0 then
     self:emit({ kind = "heal", side = self:sideOf(mon), amount = healed,
-      hp = mon.hp, anim = opts and opts.anim })
+      hp = mon.hp, anim = opts and opts.anim,
+      event = opts and opts.event or nil })
   end
   return healed
 end
@@ -1669,6 +1674,8 @@ function Battle:useMove(attacker, defender, moveId)
     -- BattleCommand_Charge picks the line off the MOVE, not the shared
     -- EFFECT_FLY (`cp DIG`, effect_commands.asm:5464).
     self:emit({ kind = "message",
+      event = { kind = "charge", side = self:sideOf(attacker),
+        moveId = moveId },
       text = Effects.chargeText(self.data, def.effect, moveId, name) })
     return
   end
@@ -2054,8 +2061,10 @@ function Battle:useMove(attacker, defender, moveId)
     if landed > 0 and attacker.status == "freeze"
         and self:moveScriptHas(def.effect, "defrost") then
       attacker.status = nil
-      self:emit({ kind = "status", side = self:sideOf(attacker), status = nil })
-      self:moveText("WasDefrostedText", attacker, defender)
+      self:emit({ kind = "status", side = self:sideOf(attacker), status = nil,
+        event = { kind = "thawed", side = self:sideOf(attacker) } })
+      self:moveText("WasDefrostedText", attacker, defender, nil,
+        { kind = "thawed", side = self:sideOf(attacker) })
     end
     -- engine/battle/effect_commands.asm:5295
     if (defender.hp or 0) > 0
@@ -2335,8 +2344,8 @@ function Battle:playerName()
   return player and player.name
 end
 
-function Battle:moveText(label, attacker, defender, value)
-  self:emit({ kind = "message",
+function Battle:moveText(label, attacker, defender, value, event)
+  self:emit({ kind = "message", event = event,
     text = self:romText(label, attacker, defender or attacker, value) })
 end
 
@@ -2566,6 +2575,7 @@ for effect, weather in pairs(Effects.WEATHER) do
     self.weather = weather
     self.weatherTurns = Effects.WEATHER_TURNS
     self:emit({ kind = "weather", weather = weather,
+      event = { kind = "weather_start", side = "player", weather = weather },
       text = Effects.weatherText(self.data, "start", weather) })
   end
 end
@@ -3353,6 +3363,8 @@ Battle.MOVE_EFFECTS.EFFECT_FORCE_SWITCH = function(self, attacker, defender,
   self:emit({ kind = "send", side = self:sideOf(incoming), mon = incoming,
     hp = incoming.hp or 0, status = incoming.status or false,
     level = incoming.level, experience = incoming.experience,
+    event = { kind = "dragged_out", side = self:sideOf(incoming),
+      status = incoming.status },
     text = self:romText("DraggedOutText", incoming, incoming) })
   self:breakTrapsOnSend(incoming)
   self:spikesDamage(incoming)
@@ -3557,10 +3569,12 @@ Battle.STATUSES = {
         battle:volatile(mon).nightmare = nil
         -- engine/battle/effect_commands.asm:175-181
         battle:emit({ kind = "status", side = battle:sideOf(mon), status = nil,
+          event = { kind = "woke", side = battle:sideOf(mon) },
           text = battle:romText("WokeUpText", mon, mon) })
         return true
       end
       battle:emit({ kind = "message",
+        event = { kind = "asleep", side = battle:sideOf(mon) },
         text = battle:romText("FastAsleepText", mon, mon) })
       return false
     end,
@@ -3795,6 +3809,7 @@ function Battle:applyConfusion(mon, turns, source)
   state.confuseCount = turns or (rand(self.random, 4) + 2)
   local record = Battle.statusRecordFor(self.data, "confuse")
   self:emit({ kind = "message",
+    event = { kind = "became_confused", side = self:sideOf(mon) },
     text = (record and record.inflictText)
       and Strings("%s%s", self:battlerName(mon), Strings(record.inflictText))
       or self:romText((record and record.inflictLabel) or "BecameConfusedText",
@@ -3828,7 +3843,9 @@ function Battle:tickStatus(mon)
   -- (core.asm:970-976); a mod status the cart never had gets nothing.
   self:emit({ kind = "damage", side = self:sideOf(mon), amount = damage,
     hp = mon.hp, anim = Battle.RESIDUAL_ANIM[mon.status] or false,
-    animSide = self:sideOf(mon) })
+    animSide = self:sideOf(mon),
+    event = { kind = mon.status == "burn" and "residual_burn"
+      or "residual_poison", side = self:sideOf(mon) } })
 end
 
 -- Faint bookkeeping and experience.  Returns true when the battle ended.
@@ -4560,10 +4577,11 @@ function Battle:spikesDamage(mon)
   local damage = math.max(1, math.floor(maxHp / 8))
   mon.hp = math.max(0, mon.hp - damage)
   self:emit({ kind = "message",
+    event = { kind = "spikes", side = side },
     text = self:romText("BattleText_UserHurtBySpikes", mon, mon) })
   -- SpikesDamage is text, HP and a HUD redraw: no anim (core.asm:3902-3910).
   self:emit({ kind = "damage", side = side, amount = damage, hp = mon.hp,
-    anim = false })
+    anim = false, event = { kind = "spikes", side = side } })
 end
 
 -- CheckPlayerLockedIn (engine/battle/core.asm:533-556) quits ParsePlayerAction
@@ -4690,7 +4708,9 @@ function Battle:tryRun(pSpd)
   -- engine/battle/core.asm:2614
   if self:runRoll(pSpd or self:effectiveSpeed(self.player),
       self:effectiveSpeed(self.enemy)) then
-    self:emit({ kind = "run", text = self:romText("BattleText_GotAwaySafely") })
+    self:emit({ kind = "run", side = "player",
+      event = { kind = "flee", side = "player" },
+      text = self:romText("BattleText_GotAwaySafely") })
     self:endBattle("run")
     return true
   end
@@ -4772,6 +4792,7 @@ end
 function Battle:enemyFled()
   self:endBattle("fled")
   self:emit({ kind = "run", side = "enemy",
+    event = { kind = "flee", side = "enemy" },
     text = self:romText("BattleText_WildFled", nil, nil, self:monName(self.enemy)) })
   return true
 end
@@ -4878,8 +4899,10 @@ function Battle:switchEnemy(index)
   local outgoing = self.enemy
   local trainerName = (self.trainer and self.trainer.name) or "TRAINER"
   if outgoing.hp > 0 then
-    self:emit({ kind = "message", text = self:romLine("EnemyWithdrewText",
-      trainerName, self:monName(outgoing)) })
+    self:emit({ kind = "message",
+      event = { kind = "recall", side = "enemy" },
+      text = self:romLine("EnemyWithdrewText",
+        trainerName, self:monName(outgoing)) })
   end
   self.enemyIndex = index
   self.enemy = mon
@@ -5457,11 +5480,15 @@ function Battle:tickWeather()
   self.weatherTurns = self.weatherTurns - 1
   if self.weatherTurns <= 0 then
     self:emit({ kind = "weather", weather = nil,
+      event = { kind = "weather_end", side = "player",
+        weather = self.weather },
       text = Effects.weatherText(self.data, "end", self.weather) })
     self.weather = nil
     return
   end
   self:emit({ kind = "message",
+    event = { kind = "weather_turn", side = "player",
+      weather = self.weather },
     text = Effects.weatherText(self.data, "turn", self.weather) })
   if self.weather ~= "sandstorm" then return end
   for _, mon in ipairs({ self.player, self.enemy }) do
@@ -5474,7 +5501,8 @@ function Battle:tickWeather()
         mon.hp = math.max(0, mon.hp - damage)
         -- engine/battle/core.asm:1747
         self:emit({ kind = "damage", side = self:sideOf(mon),
-          amount = damage, hp = mon.hp, anim = "ANIM_IN_SANDSTORM" })
+          amount = damage, hp = mon.hp, anim = "ANIM_IN_SANDSTORM",
+          event = { kind = "sandstorm_hit", side = self:sideOf(mon) } })
         self:moveText("SandstormHitsText", mon)
       end
     end
@@ -5510,11 +5538,13 @@ function Battle:tickSeedAndCurse(mon)
     local damage = math.min(math.max(1, math.floor(maxHp / 8)), mon.hp)
     mon.hp = mon.hp - damage
     self:emit({ kind = "message",
+      event = { kind = "residual_leech_seed", side = self:sideOf(mon) },
       text = self:romText("LeechSeedSapsText", mon, mon) })
     -- ANIM_SAP plays between two SwitchTurnCore calls, from the seeder's side
     -- (core.asm:1013-1021).
     self:emit({ kind = "damage", side = self:sideOf(mon), amount = damage,
-      hp = mon.hp, anim = "ANIM_SAP" })
+      hp = mon.hp, anim = "ANIM_SAP",
+      event = { kind = "residual_leech_seed", side = self:sideOf(mon) } })
     local other = mon == self.player and self.enemy or self.player
     if (other.hp or 0) > 0 then self:heal(other, damage) end
   end
@@ -5523,19 +5553,23 @@ function Battle:tickSeedAndCurse(mon)
     local damage = math.max(1, math.floor(maxHp / 4))
     mon.hp = math.max(0, mon.hp - damage)
     self:emit({ kind = "message",
+      event = { kind = "nightmare", side = self:sideOf(mon) },
       text = self:romText("HasANightmareText", mon, mon) })
     self:emit({ kind = "damage", side = self:sideOf(mon), amount = damage,
-      hp = mon.hp, anim = "ANIM_IN_NIGHTMARE", animSide = self:sideOf(mon) })
+      hp = mon.hp, anim = "ANIM_IN_NIGHTMARE", animSide = self:sideOf(mon),
+      event = { kind = "nightmare", side = self:sideOf(mon) } })
   end
   if state.cursed and (mon.hp or 0) > 0 then
     local damage = math.max(1, math.floor(maxHp / 4))
     mon.hp = math.max(0, mon.hp - damage)
     self:emit({ kind = "message",
+      event = { kind = "curse", side = self:sideOf(mon) },
       text = self:romText("HurtByCurseText", mon, mon) })
     -- The curse arm borrows ANIM_IN_NIGHTMARE, on the sufferer's own turn
     -- (core.asm:1057-1060).
     self:emit({ kind = "damage", side = self:sideOf(mon), amount = damage,
-      hp = mon.hp, anim = "ANIM_IN_NIGHTMARE", animSide = self:sideOf(mon) })
+      hp = mon.hp, anim = "ANIM_IN_NIGHTMARE", animSide = self:sideOf(mon),
+      event = { kind = "curse", side = self:sideOf(mon) } })
   end
 end
 

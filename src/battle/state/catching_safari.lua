@@ -4,6 +4,7 @@ local Party = require("src.pokemon.Party")
 local Runtime = require("src.mods.Runtime")
 local Screens = require("src.ui.Screens")
 local Timing = require("src.core.Timing")
+local TurnEvent = require("src.battle.TurnEvent")
 local TurnOrder = require("src.battle.TurnOrder")
 
 local M = {}
@@ -28,7 +29,7 @@ function BattleState:safariAction(choice)
 
   if choice == "run" then
     require("src.core.Sound").play(self.data, "Run")
-    self:say(self:romLine("_GotAwayText"))
+    self:say(self:romLine("_GotAwayText"), TurnEvent.of("flee", self.player))
     self.result = "run"
     self.playerRan = true
     self.afterQueue = "finish"
@@ -119,7 +120,8 @@ function BattleState:safariEnemyTurn()
       fled = self.rng(0, 255) < b
     end
     if fled then
-      self:sayNext(self:romLine("_WildRanText", self.enemy.name))
+      self:sayNext(self:romLine("_WildRanText", self.enemy.name),
+        TurnEvent.of("flee", self.enemy))
       self:actNext(function()
         require("src.core.Sound").play(self.data, "Run")
         startPicKind(self:picFxFor(self.enemy), "slideOff")
@@ -185,7 +187,7 @@ function BattleState:tryRun()
                                TurnOrder.effectiveSpeed(self.enemy))
   if escaped then
     require("src.core.Sound").play(self.data, "Run")
-    self:say(self:romLine("_GotAwayText"))
+    self:say(self:romLine("_GotAwayText"), TurnEvent.of("flee", self.player))
     self.result = "run"
     self.playerRan = true
     self.afterQueue = "finish"
