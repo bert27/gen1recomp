@@ -1133,7 +1133,34 @@ function Renderer:endFrame(zones, worldZones, frameOpts)
     -- screen stays black (src/core/FaithfulRes.lua); the paper surround
     -- painted the whole phone white on New Game and in battle (#864), so
     -- the lock keeps the default black bars.
-    if state and state.extendedBlackHUD and state:extendedBlackHUD()
+    -- Una pantalla opaca puede declarar el color de su fondo con
+    -- surroundColor() (eclosión 3D): el contorno de la ventana se
+    -- pinta de ese color y la escena ocupa toda la pantalla en vez
+    -- de quedar como panel con barras negras. UI LETTERBOX manda
+    -- después si el jugador eligió otro relleno.
+    local surround, surroundBands = nil, nil
+    for i = #(stack and stack.states or {}), 1, -1 do
+      local s = stack.states[i]
+      if s and s.surroundColor then
+        local okS, sr, sg, sb = pcall(s.surroundColor, s)
+        if okS and sr then
+          surround = { sr, sg, sb }
+          -- Bandas opcionales del contorno (suelo de la eclosión):
+          -- filas del panel 160x144 desde las que el contorno cambia
+          -- de color hasta el borde inferior de la ventana.
+          if s.surroundBands then
+            local okB, bands = pcall(s.surroundBands, s)
+            if okB and type(bands) == "table" then surroundBands = bands end
+          end
+          break
+        end
+      end
+    end
+    self.surroundBands = nil
+    if surround and not FaithfulRes.scaleCap() then
+      clearR, clearG, clearB = surround[1], surround[2], surround[3]
+      self.surroundBands = surroundBands
+    elseif state and state.extendedBlackHUD and state:extendedBlackHUD()
        and not FaithfulRes.scaleCap() then
       -- Extended/Black keeps the author's black surround, but extends the
       -- fixed battle's paper field vertically through the physical window.
@@ -1151,7 +1178,14 @@ function Renderer:endFrame(zones, worldZones, frameOpts)
     if not FaithfulRes.scaleCap() then
       local Letterbox = require("src.render.Letterbox")
       clearR, clearG, clearB = Letterbox.fill(clearR, clearG, clearB, paperShade)
+      -- Si el jugador eligió un relleno uniforme, manda él entero:
+      -- sin bandas de la pantalla.
+      if Letterbox.mode ~= "auto" then self.surroundBands = nil end
+    else
+      self.surroundBands = nil
     end
+  else
+    self.surroundBands = nil
   end
   if cut then
     love.graphics.setColor(0, 0, 0, 1)
@@ -1159,6 +1193,18 @@ function Renderer:endFrame(zones, worldZones, frameOpts)
   end
   love.graphics.setColor(clearR, clearG, clearB, 1)
   love.graphics.rectangle("fill", vux, vuy, vuw, vuh)
+  -- Bandas del contorno hasta los bordes (suelo/pedestal de la
+  -- pantalla opaca); el panel se dibuja encima sin deformarse.
+  if self.surroundBands then
+    for _, band in ipairs(self.surroundBands) do
+      local by = uoy + (tonumber(band.y) or 0) / 144 * uvph
+      if by < vuy + vuh then
+        love.graphics.setColor(band.r or 0, band.g or 0, band.b or 0, 1)
+        love.graphics.rectangle("fill", vux, math.max(by, vuy), vuw,
+          vuy + vuh - math.max(by, vuy))
+      end
+    end
+  end
   if extendedBlackBand then
     love.graphics.setColor(bandR, bandG, bandB, 1)
     love.graphics.rectangle("fill", uox, vuy, uvpw, vuh)
