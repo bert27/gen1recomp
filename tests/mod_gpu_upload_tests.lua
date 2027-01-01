@@ -124,10 +124,12 @@ local h = assert(GpuUpload.submit("terrarium", "chunk1",
   { format = FORMAT, blocks = { quadBlock(2000) }, quadIndices = true },
   { class = "visible" }))
 check(GpuUpload.poll("terrarium", h).status == "pending", "pendiente al enviar")
--- Presupuesto 2 ms = 2 trozos de 1 ms (mas crear/indices/finish sin coste
--- de reloj falso): no debe terminar una malla de 8000 vertices
--- (192000 B / 64 KiB = 3 trozos de vertices).
-GpuUpload.pump(2)
+-- Presupuesto 1 ms: crear es gratis en el reloj falso y dobla el
+-- trozo adaptativo a 128 KiB, el primer trozo de vertices cuesta
+-- 1 ms y el deadline corta antes de terminar los 8000 vertices.
+-- (Con 2 ms ya terminaba entera: el test quedo rojo al llegar el
+-- trozo adaptativo global.)
+GpuUpload.pump(1)
 check(GpuUpload.poll("terrarium", h).status == "pending",
   "el presupuesto trocea la subida")
 drainAll()
@@ -285,6 +287,34 @@ drainAll()
 local smallMesh = GpuUpload.poll("m", small).mesh
 check(smallMesh.vertexMap.dtype == "uint16"
   and smallMesh.vertexMap.count == 18, "uint16 en malla pequena tras la grande")
+
+-- ------- [fuga-memoria] terminales no retienen spec; lapidas acotadas
+reset()
+local handles = {}
+for i = 1, 600 do
+  handles[i] = assert(GpuUpload.submit("m", "fuga" .. i,
+    { format = FORMAT, blocks = { quadBlock(4) }, quadIndices = true }, {}))
+  drainAll()
+  check(GpuUpload.poll("m", handles[i]).status == "ok", "fuga termina " .. i)
+end
+local stFuga = GpuUpload.stats("m")
+check(stFuga.retainedJobs == 0,
+  "ningun trabajo terminal retiene spec: " .. stFuga.retainedJobs)
+check(stFuga.tombstones <= 256,
+  "lapidas acotadas a 256: " .. stFuga.tombstones)
+check(handles[600].spec == nil, "handle terminal sin spec")
+check(GpuUpload.poll("m", handles[600]).status == "ok",
+  "segundo poll de lapida reciente sigue ok")
+check(GpuUpload.poll("m", handles[1]).status == "error",
+  "lapida expulsada es error blando, no retencion eterna")
+-- cancelado en cola tampoco retiene
+reset()
+local hc = assert(GpuUpload.submit("m", "cancel-fuga",
+  { format = FORMAT, blocks = { quadBlock(4) } }, {}))
+GpuUpload.cancel("m", hc)
+check(hc.spec == nil and GpuUpload.stats("m").retainedJobs == 0,
+  "cancelado en cola suelta la spec")
+check(GpuUpload.poll("m", hc).status == "cancelled", "cancelado responde")
 
 print(string.format("%d checks, %d fallos", checks, failures))
 os.exit(failures == 0 and 0 or 1)

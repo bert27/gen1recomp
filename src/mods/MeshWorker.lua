@@ -56,7 +56,7 @@ local function freshState()
     workers = {}, queue = {}, jobs = {}, byKey = {},
     nextId = 0, seq = 0, epochs = {}, started = false,
     dead = false, shutdownRegistered = false,
-    done = 0, failed = 0, dropped = 0,
+    done = 0, failed = 0, dropped = 0, tombstones = {},
     mapDone = 0, mapFailed = 0,
   }
 end
@@ -153,6 +153,24 @@ local function jobLess(a, b, now)
   return a.seq < b.seq
 end
 
+-- [fuga-memoria] Igual que GpuUpload: jobs/byKey nunca se
+-- podaban y un cancelado en cola retenia su payload (spec de
+-- mapa hasta 16 MB) para siempre. Al llegar a terminal se
+-- suelta payload y queda lapida acotada FIFO para poll.
+local MAX_TOMBSTONES = 256
+local function retireJob(job)
+  if job.retired then return end
+  job.retired = true
+  job.payload = nil
+  local dedupeKey = job.modId .. "\0" .. job.kind .. "\0" .. job.key
+  if state.byKey[dedupeKey] == job then state.byKey[dedupeKey] = nil end
+  state.tombstones[#state.tombstones + 1] = job
+  while #state.tombstones > MAX_TOMBSTONES do
+    local old = table.remove(state.tombstones, 1)
+    if state.jobs[old.id] == old then state.jobs[old.id] = nil end
+  end
+end
+
 local dispatch -- forward
 
 local function retireWorker(w, requeue)
@@ -198,6 +216,7 @@ local function drain()
           if msg.epoch ~= job.epoch or job.cancelled then
             job.status = "cancelled"
             state.dropped = state.dropped + 1
+            retireJob(job)
           elseif msg.ok then
             job.status = "ok"
             job.result = msg.result
@@ -211,6 +230,7 @@ local function drain()
             if job.kind == "map" then
               state.mapFailed = state.mapFailed + 1
             end
+            retireJob(job)
           end
         else
           state.dropped = state.dropped + 1
@@ -246,6 +266,7 @@ dispatch = function()
       if job.cancelled or job.epoch ~= (state.epochs[job.modId] or 0) then
         job.status = "cancelled"
         state.dropped = state.dropped + 1
+        retireJob(job)
       else
         job.status = "running"
         job.startedAt = clock()
@@ -359,6 +380,7 @@ function MeshWorker.poll(modId, handle)
     -- result, like a released handle.
     local result = handle.result
     handle.result = nil
+    retireJob(handle)
     return { status = "ok", result = result, ms = handle.ms }
   elseif handle.status == "error" then
     return { status = "error", err = handle.err }
@@ -377,6 +399,7 @@ function MeshWorker.cancel(modId, handle)
       if job == handle then table.remove(state.queue, i) break end
     end
     handle.status = "cancelled"
+    retireJob(handle)
   elseif handle.status == "running" then
     handle.cancelled = true -- result dropped on drain; thread finishes
   end
@@ -390,9 +413,10 @@ function MeshWorker.bumpEpoch(modId)
   state.epochs[modId] = (state.epochs[modId] or 0) + 1
   for i = #state.queue, 1, -1 do
     if state.queue[i].modId == modId then
-      state.queue[i].status = "cancelled"
-      table.remove(state.queue, i)
+      local job = table.remove(state.queue, i)
+      job.status = "cancelled"
       state.dropped = state.dropped + 1
+      retireJob(job)
     end
   end
   for _, job in pairs(state.jobs) do

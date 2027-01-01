@@ -96,6 +96,7 @@ local function freshState()
     -- perdia al terminar el trabajo). Techo aprendido tras un
     -- trozo caro y prediccion EMA para no empezar un paso que no
     -- cabe en el presupuesto restante.
+    tombstones = {}, -- trabajos terminales (lapida sin spec), FIFO acotada
     sliceBytes = SLICE_BYTES, sliceTecho = SLICE_BYTES_MAX,
     sliceMsEma = nil, pasosDiferidos = 0, conversiones = 0,
     baratosDesdeTecho = 0,
@@ -394,6 +395,36 @@ end
 
 -- ------- maquina de estados de un trabajo (un trozo por llamada)
 
+-- [fuga-memoria] Un trabajo terminal no puede retener su spec:
+-- blocks[].data/index.data son los blobs enteros de la malla y
+-- jobs/byKey nunca se podaban, asi que cada subida de la sesion
+-- dejaba su blob residente para siempre (GB en sesiones largas,
+-- invisible en collectgarbage si es ByteData). Al terminar se
+-- suelta la spec y queda una lapida pequena (status/err/conteos)
+-- para que poll siga respondiendo; las lapidas se acotan FIFO.
+local MAX_TOMBSTONES = 256
+local function retireJob(job)
+  if job.retired then return end
+  job.retired = true
+  local spec = job.spec
+  if spec then
+    job.doneBytes = spec.bytes
+    job.doneVerts = spec.nVerts
+    job.doneIndices = spec.index and spec.index.count
+      or (spec.quadIndices
+        and math.floor(spec.nVerts / 4) * 6 or nil)
+  end
+  job.spec = nil
+  local st = ensureState()
+  local dedupeKey = job.modId .. "\0" .. job.key
+  if st.byKey[dedupeKey] == job then st.byKey[dedupeKey] = nil end
+  st.tombstones[#st.tombstones + 1] = job
+  while #st.tombstones > MAX_TOMBSTONES do
+    local old = table.remove(st.tombstones, 1)
+    if st.jobs[old.id] == old then st.jobs[old.id] = nil end
+  end
+end
+
 local function failJob(job, err)
   local st = ensureState()
   if job.mesh then
@@ -409,6 +440,7 @@ local function failJob(job, err)
   job.err = tostring(err)
   st.failed = st.failed + 1
   if st.current == job then st.current = nil end
+  retireJob(job)
 end
 
 local function cancelJob(job)
@@ -425,6 +457,7 @@ local function cancelJob(job)
   job.status = "cancelled"
   st.cancelled = st.cancelled + 1
   if st.current == job then st.current = nil end
+  retireJob(job)
 end
 
 -- Devuelve true si el trabajo termino (ok/error/cancelado).
@@ -629,6 +662,7 @@ local function stepJob(job)
   job.mesh = nil
   st.done = st.done + 1
   if st.current == job then st.current = nil end
+  retireJob(job)
   return true
 end
 
@@ -704,12 +738,8 @@ function GpuUpload.poll(modId, handle)
     -- vertices validados; el mod los contrasta con lo esperado
     -- y solo cae a getVertexMap con un fork viejo sin estos
     -- campos (motivo en su log, re-sondeo en cada subida).
-    local spec = handle.spec
-    return { status = "ok", mesh = mesh, bytes = spec.bytes,
-      nVerts = spec.nVerts,
-      nIndices = spec.index and spec.index.count
-        or (spec.quadIndices
-          and math.floor(spec.nVerts / 4) * 6 or nil) }
+    return { status = "ok", mesh = mesh, bytes = handle.doneBytes,
+      nVerts = handle.doneVerts, nIndices = handle.doneIndices }
   elseif handle.status == "error" then
     return { status = "error", err = handle.err }
   elseif handle.status == "cancelled" then
@@ -943,6 +973,7 @@ function GpuUpload.stats(modId)
     pasosDiferidos = st and st.pasosDiferidos or 0,
     conversiones = st and st.conversiones or 0,
     queuedVisible = 0, queuedNeighbor = 0, queuedPrefetch = 0,
+    retainedJobs = 0, tombstones = st and #st.tombstones or 0,
   }
   if st then
     for _, job in ipairs(st.queue) do
@@ -959,6 +990,11 @@ function GpuUpload.stats(modId)
     end
     if st.current and (not modId or st.current.modId == modId) then
       s.running = 1
+    end
+    for _, job in pairs(st.jobs) do
+      if job.spec and (not modId or job.modId == modId) then
+        s.retainedJobs = s.retainedJobs + 1
+      end
     end
   end
   return s

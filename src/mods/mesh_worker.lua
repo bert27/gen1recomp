@@ -269,6 +269,11 @@ local ok, err = pcall(function()
                      ok = false,
                      err = tostring(jobErr or result or "mesh job failed") })
       end
+      -- [fuga-memoria] Sin esto el worker ocioso, bloqueado en
+      -- demand(), retiene el ultimo payload y el ultimo resultado
+      -- (decenas de MB de blobs) indefinidamente, por hilo.
+      cmd, result, jobErr = nil, nil, nil
+      collectgarbage("step", 200)
     end
   end
 end)
