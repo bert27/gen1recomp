@@ -34,6 +34,31 @@ local translated = { text = {
 T.eq(DexRating.text(translated, 251), "completa",
   "data.text translation wins over the English fallback")
 
+-- Reward bands: without the reward Oak sends the player to his aide
+-- (the original ROM line, here via data.text); with it already in the
+-- inventory or flagged as got, the already-got line wins instead.
+local aide = { text = {
+  _DexRatingText_Own30To39 = "fetch",
+  _DexRatingText_Own30To39Got = "got",
+} }
+T.eq(DexRating.text(aide, 35, { inventory = {}, flags = {} }), "fetch",
+  "no ITEMFINDER yet: Oak sends the player to the aide")
+T.eq(DexRating.text(aide, 35, { inventory = { ITEMFINDER = 1 } }), "got",
+  "ITEMFINDER in inventory: no second fetch")
+T.eq(DexRating.text(aide, 35, { flags = { EVENT_GOT_ITEMFINDER = true } }),
+  "got", "ITEMFINDER got-flag: no second fetch")
+for owned, item in pairs({ [15] = "HM_FLASH", [45] = "EXP_ALL",
+                           [55] = "EXP_ALL" }) do
+  local line = DexRating.text(empty, owned,
+    { inventory = { [item] = 1 }, flags = {} })
+  T.check(type(line) == "string" and #line > 0,
+    "already-got line resolves at " .. owned)
+end
+T.check(not DexRating.text(empty, 151):find("Johto"),
+  "150 band does not promise Johto")
+T.check(not DexRating.text(empty, 185):find("Johto"),
+  "180 band does not promise Johto")
+
 T.eq(DexRating.sfx(0), "Denied", "bottom jingle unchanged")
 T.eq(DexRating.sfx(150), "Get_Key_Item",
   "150 no longer earns the top jingle")

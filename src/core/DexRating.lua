@@ -1,4 +1,4 @@
--- Prof. Oak's Pokedex rating scale for the 251-species dex (Kanto + Johto).
+-- Prof. Oak's Pokedex rating scale for the 251-species dex.
 --
 -- The original game rated owned species in bands of ten up to 140-149 and
 -- called 150-151 complete.  This game registers 251 species, so the bands
@@ -27,13 +27,13 @@ DexRating.COMPLETE_OWNED = 250
 -- labels a translation fills in data.text.
 local NEW_BAND_TEXT = {
   _DexRatingText_Own150To159 =
-    "You've passed 150\nspecies! Johto\fawaits with many\nmore!",
+    "You've passed 150\nspecies! Many more\fstill remain to be\nregistered!",
   _DexRatingText_Own160To169 =
     "Impressive! Your\nPOKéDEX is growing\flike never before!",
   _DexRatingText_Own170To179 =
     "Excellent! Fewer\nand fewer species\fremain to be\ndiscovered!",
   _DexRatingText_Own180To189 =
-    "Magnificent! You're\nan expert on both\fKanto and Johto!",
+    "Magnificent! You're\nan expert on the\fnew species in\nKanto!",
   _DexRatingText_Own190To199 =
     "Almost 200 species!\nKeep it up, you're\fon the right track!",
   _DexRatingText_Own200To209 =
@@ -50,6 +50,50 @@ local NEW_BAND_TEXT = {
     "Your 251-species\nPOKéDEX is complete!\fCongratulations!",
 }
 
+-- Reward bands (the aides' HM05 Flash at 10, ITEMFINDER at 30 and
+-- EXP.ALL at 50, anticipated at 40): once the player already has the
+-- reward, Oak must not send them to fetch it again, so those bands get
+-- an "already got it" line keyed off the inventory or the got-flag.
+local REWARD_BANDS = {
+  _DexRatingText_Own10To19 = {
+    items = { "HM_FLASH" },
+    flags = { "EVENT_GOT_HM05", "EVENT_GOT_HM_FLASH" },
+    gotKey = "_DexRatingText_Own10To19Got",
+    gotText = "You're on the\nright track! You\falready have the\nFLASH HM!",
+  },
+  _DexRatingText_Own30To39 = {
+    items = { "ITEMFINDER" },
+    flags = { "EVENT_GOT_ITEMFINDER" },
+    gotKey = "_DexRatingText_Own30To39Got",
+    gotText = "Good, you're\ntrying hard! You\falready have the\nITEMFINDER!",
+  },
+  _DexRatingText_Own40To49 = {
+    items = { "EXP_ALL" },
+    flags = { "EVENT_GOT_EXP_ALL" },
+    gotKey = "_DexRatingText_Own40To49Got",
+    gotText = "Looking good!\nKeep catching and\fmore species will\ncome!",
+  },
+  _DexRatingText_Own50To59 = {
+    items = { "EXP_ALL" },
+    flags = { "EVENT_GOT_EXP_ALL" },
+    gotKey = "_DexRatingText_Own50To59Got",
+    gotText = "You finally got at\nleast 50 species!\fAnd EXP.ALL from\nmy AIDE!",
+  },
+}
+
+local function rewardAlreadyGot(save, band)
+  if not save then return false end
+  local inventory = save.inventory or {}
+  for _, item in ipairs(band.items) do
+    if (inventory[item] or 0) > 0 then return true end
+  end
+  local flags = save.flags or {}
+  for _, flag in ipairs(band.flags) do
+    if flags[flag] then return true end
+  end
+  return false
+end
+
 -- The band label for an owned count: bands of ten, complete at the top.
 function DexRating.key(owned)
   owned = math.max(0, math.floor(tonumber(owned) or 0))
@@ -60,15 +104,20 @@ function DexRating.key(owned)
   return ("_DexRatingText_Own%dTo%d"):format(lo, lo + 9)
 end
 
--- The rating line itself, in the active language.
-function DexRating.text(data, owned)
+-- The rating line itself, in the active language.  The save, when the
+-- caller has it, lets reward bands switch to their already-got line.
+function DexRating.text(data, owned, save)
   local key = DexRating.key(owned)
+  local band = REWARD_BANDS[key]
+  if band and rewardAlreadyGot(save, band) then
+    return RomText(data, band.gotKey, band.gotText)
+  end
   return RomText(data, key, NEW_BAND_TEXT[key])
 end
 
 -- Rating jingles (audio/pokedex_rating_sfx.asm), stretched over the
 -- 251-species scale: the original thresholds up to 120 stand, the
--- key-item jingle covers the long Johto stretch and the top jingle is
+-- key-item jingle covers the long new-species stretch and the top jingle is
 -- reserved for a complete dex.
 local SFX = {
   { 10, "Denied" },

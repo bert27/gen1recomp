@@ -4212,7 +4212,7 @@ function OverworldState:dexRating(onDone)
   local seen, owned = 0, 0
   for _ in pairs(Game.save.pokedex.seen or {}) do seen = seen + 1 end
   for _ in pairs(Game.save.pokedex.owned or {}) do owned = owned + 1 end
-  local rating = DexRating.text(Game.data, owned)
+  local rating = DexRating.text(Game.data, owned, Game.save)
   local completion = romLine(Game.data, "_DexCompletionText")
   completion = completion
     :gsub("{NUM:hDexRatingNumMonsSeen[^}]*}", tostring(seen))
