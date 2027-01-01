@@ -1138,7 +1138,7 @@ function Renderer:endFrame(zones, worldZones, frameOpts)
     -- pinta de ese color y la escena ocupa toda la pantalla en vez
     -- de quedar como panel con barras negras. UI LETTERBOX manda
     -- después si el jugador eligió otro relleno.
-    local surround, surroundBands = nil, nil
+    local surround, surroundBands, surroundDraw = nil, nil, nil
     for i = #(stack and stack.states or {}), 1, -1 do
       local s = stack.states[i]
       if s and s.surroundColor then
@@ -1152,14 +1152,18 @@ function Renderer:endFrame(zones, worldZones, frameOpts)
             local okB, bands = pcall(s.surroundBands, s)
             if okB and type(bands) == "table" then surroundBands = bands end
           end
+          -- Dibujo opcional del contorno (ceremonia eclosión/
+          -- evolución): rayos/anillos hasta los bordes, no solo color.
+          if s.surroundDraw or s.surroundOverlay then surroundDraw = s end
           break
         end
       end
     end
-    self.surroundBands = nil
+    self.surroundBands, self.surroundDraw = nil, nil
     if surround and not FaithfulRes.scaleCap() then
       clearR, clearG, clearB = surround[1], surround[2], surround[3]
       self.surroundBands = surroundBands
+      self.surroundDraw = surroundDraw
     elseif state and state.extendedBlackHUD and state:extendedBlackHUD()
        and not FaithfulRes.scaleCap() then
       -- Extended/Black keeps the author's black surround, but extends the
@@ -1180,12 +1184,12 @@ function Renderer:endFrame(zones, worldZones, frameOpts)
       clearR, clearG, clearB = Letterbox.fill(clearR, clearG, clearB, paperShade)
       -- Si el jugador eligió un relleno uniforme, manda él entero:
       -- sin bandas de la pantalla.
-      if Letterbox.mode ~= "auto" then self.surroundBands = nil end
+      if Letterbox.mode ~= "auto" and not (self.surroundDraw and self.surroundDraw.surroundForce) then self.surroundBands, self.surroundDraw = nil, nil end
     else
-      self.surroundBands = nil
+      self.surroundBands, self.surroundDraw = nil, nil
     end
   else
-    self.surroundBands = nil
+    self.surroundBands, self.surroundDraw = nil, nil
   end
   if cut then
     love.graphics.setColor(0, 0, 0, 1)
@@ -1204,6 +1208,17 @@ function Renderer:endFrame(zones, worldZones, frameOpts)
           vuy + vuh - math.max(by, vuy))
       end
     end
+  end
+  if self.surroundDraw then
+    local geom = { x = vux, y = vuy, w = vuw, h = vuh,
+      ox = uox, oy = uoy, pw = uvpw, ph = uvph }
+    local okD, errD = pcall(self.surroundDraw.surroundDraw,
+      self.surroundDraw, love.graphics, geom)
+    if not okD then
+      print("[surround] dibujo contorno falló: " .. tostring(errD))
+      self.surroundDraw = nil
+    end
+    love.graphics.setColor(1, 1, 1, 1)
   end
   if extendedBlackBand then
     love.graphics.setColor(bandR, bandG, bandB, 1)
@@ -1478,6 +1493,21 @@ function Renderer:endFrame(zones, worldZones, frameOpts)
       else
         love.graphics.draw(r.image, uox + r.x * Ux, uoy + r.y * Uy, 0, rsx, rsy)
       end
+    end
+    love.graphics.setColor(1, 1, 1, 1)
+    love.graphics.setScissor()
+  end
+
+  -- Overlay de ceremonia en resolución de ventana (modelo 3D de
+  -- evolución/eclosión sin pixelar por el lienzo 160x144).
+  if self.surroundDraw and self.surroundDraw.surroundOverlay then
+    local geom = { x = vux, y = vuy, w = vuw, h = vuh,
+      ox = uox, oy = uoy, pw = uvpw, ph = uvph }
+    local okO, errO = pcall(self.surroundDraw.surroundOverlay,
+      self.surroundDraw, love.graphics, geom)
+    if not okO then
+      print("[surround] overlay falló: " .. tostring(errO))
+      self.surroundDraw = nil
     end
     love.graphics.setColor(1, 1, 1, 1)
     love.graphics.setScissor()
