@@ -5,6 +5,7 @@
 
 local Runtime = require("src.mods.Runtime")
 local Status = require("src.battle.Status")
+local TurnEvent = require("src.battle.TurnEvent")
 local Strings = require("src.core.Strings")
 local romText = require("src.core.RomText")
 
@@ -54,6 +55,12 @@ function StatusRegistry.inflict(battle, target, status, opts)
   Runtime.emit("battle.status_inflicted", {
     battle = battle, target = target, status = status, source = opts.source,
   })
+  -- La fila del mensaje lleva la fotografía ya con el estado aplicado:
+  -- la presentación (aura/Z) lo pinta el mismo turno, no al siguiente.
+  msgs.events = msgs.events or {}
+  if not msgs.events[1] then
+    msgs.events[1] = TurnEvent.of("status_inflicted", target)
+  end
   return msgs
 end
 

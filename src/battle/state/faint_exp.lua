@@ -6,6 +6,7 @@ local Runtime = require("src.mods.Runtime")
 local Screens = require("src.ui.Screens")
 local Theme = require("src.ui.Theme")
 local Timing = require("src.core.Timing")
+local TurnEvent = require("src.battle.TurnEvent")
 local TurnOrder = require("src.battle.TurnOrder")
 
 local M = {}
@@ -354,8 +355,11 @@ function BattleState:enemyMonFainted()
         -- (AnimateSendingOutMon) with the cry; no POOF -- that animation
         -- belongs to the player-side SendOutMon (core.asm:1757-1762)
         self.enemySendingOut = true
+        -- La fila de envío fotografía al entrante: sin evento, la foto
+        -- presentada conserva el estado del debilitado (veneno heredado).
         self:sayNextAuto(self:romLine("_TrainerSentOutText",
-          self.trainer.name, self.enemy.name))
+          self.trainer.name, self.enemy.name), nil,
+          TurnEvent.of("send_out", self.enemy))
         self:actNext(function()
           self.enemySendingOut = false
           self:startGrowIn(self.enemy)
@@ -370,7 +374,8 @@ function BattleState:enemyMonFainted()
         -- hold, AnimateRetreatingPlayerMon, then the recall and the send-out
         self.nextInsert = 0
         self:sayNextAuto(self:withdrawText(self.player.name),
-                         Timing.SWITCH_PLAYER_MON)
+                         Timing.SWITCH_PLAYER_MON,
+                         TurnEvent.of("recall", self.player))
         self:queueRetreatAnim()
         self:actNext(function()
           local previous = self.player
@@ -399,7 +404,8 @@ function BattleState:enemyMonFainted()
           self.nextInsert = 0
           sendOutMonCursors(self)
           self.sendingOut = true
-          self:sayNextAuto(self:sendOutText(self.player.name))
+          self:sayNextAuto(self:sendOutText(self.player.name), nil,
+            TurnEvent.of("send_out", self.player))
           self:queueSendOutAnim(false)
         end)
       end)
@@ -641,7 +647,8 @@ function BattleState:openReplacementMenu()
         self.nextInsert = 0
         sendOutMonCursors(self)
         self.sendingOut = true
-        self:sayNextAuto(self:sendOutText(self.player.name))
+        self:sayNextAuto(self:sendOutText(self.player.name), nil,
+          TurnEvent.of("send_out", self.player))
         self:queueSendOutAnim(false)
       end,
     })

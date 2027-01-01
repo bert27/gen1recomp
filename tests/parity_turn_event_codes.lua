@@ -8,6 +8,8 @@ if not _G.love then _G.love = require("tests.love_stub") end
 local Data = require("src.core.Data")
 if not (Data.pokemon and Data.pokemon.RATTATA) then Data:load() end
 local Status = require("src.battle.Status")
+local StatusRegistry = require("src.battle.StatusRegistry")
+local MoveEffects = require("src.battle.MoveEffects")
 local S = require("tests.harness").suite("parity turn event codes")
 local check, eq = S.check, S.eq
 
@@ -72,6 +74,42 @@ do
   eq(#seedMsgs, 1, "leech seed residual message")
   check(seedEvents and seedEvents[1]
     and seedEvents[1].kind == "residual_leech_seed", "leech seed kind")
+end
+
+-- Inflicting a status stamps the message row with the post-inflict
+-- photograph, so presentation paints aura/Z the same turn it lands.
+do
+  local target = battler(false, nil)
+  local msgs = StatusRegistry.inflict(battle, target, "SLP", {})
+  check(#msgs >= 1, "sleep inflict message")
+  check(msgs.events and msgs.events[1]
+    and msgs.events[1].kind == "status_inflicted",
+    "sleep inflict event kind")
+  eq(msgs.events and msgs.events[1] and msgs.events[1].side, "enemy",
+    "sleep inflict event side")
+  eq(msgs.events and msgs.events[1] and msgs.events[1].status, "SLP",
+    "sleep inflict photographs SLP")
+  local poisoned = battler(true, nil)
+  local pmsgs = StatusRegistry.inflict(battle, poisoned, "PSN", {})
+  eq(pmsgs.events and pmsgs.events[1] and pmsgs.events[1].status, "PSN",
+    "poison inflict photographs PSN")
+  eq(pmsgs.events and pmsgs.events[1] and pmsgs.events[1].side, "player",
+    "poison inflict event side")
+end
+
+-- Rest puts the user to sleep outside StatusRegistry; its lead row
+-- carries the same status_inflicted photograph.
+do
+  local user = battler(true, nil)
+  user.mon.hp = 10
+  local msgs = MoveEffects.primary.HEAL_EFFECT(
+    battle, user, user, { id = "REST" })
+  eq(user.mon.status, "SLP", "rest sleeps the user")
+  check(msgs.events and msgs.events[1]
+    and msgs.events[1].kind == "status_inflicted",
+    "rest event kind")
+  eq(msgs.events and msgs.events[1] and msgs.events[1].status, "SLP",
+    "rest photographs SLP")
 end
 
 S.finish()

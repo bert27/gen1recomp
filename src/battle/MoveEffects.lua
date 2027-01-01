@@ -270,7 +270,8 @@ MoveEffects.primary = {
         and romLine(battle.data, "_FellAsleepBecameHealthyText", displayName(battle.data, user))
         or romLine(battle.data, "_StartedSleepingEffect", displayName(battle.data, user))
       return { lead, romLine(battle.data, "_RegainedHealthText", displayName(battle.data, user)),
-               restLead = true, hpBarFirst = true }
+               restLead = true, hpBarFirst = true,
+               events = { TurnEvent.of("status_inflicted", user) } }
     end
     if healFails(battle, mon) then return butItFailed(battle) end
     mon.hp = math.min(mon.stats.hp, mon.hp + math.floor(mon.stats.hp / 2))
@@ -329,7 +330,8 @@ MoveEffects.primary = {
       target.skipMove = true
     end
     target.mon.status = nil
-    return { romLine(battle.data, "_StatusChangesEliminatedText") }
+    return { romLine(battle.data, "_StatusChangesEliminatedText"),
+             events = { TurnEvent.of("status_cured", target) } }
   end,
 
   -- substitute.asm reaches its PlayCurrentMoveAnimation / AnimationSubstitute
