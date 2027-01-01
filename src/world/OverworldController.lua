@@ -31,6 +31,7 @@ local Transition = require("src.render.Transition")
 local Warp = require("src.world.Warp")
 local Zoom = require("src.render.Zoom")
 local romText = require("src.core.RomText")
+local DexRating = require("src.core.DexRating")
 local Strings = require("src.core.Strings")
 
 local function romLine(data, label, ...)
@@ -4198,22 +4199,10 @@ function OverworldState:openOaksPC(onDone)
   end))
 end
 
--- audio/pokedex_rating_sfx.asm:26
-local DEX_RATING_SFX = {
-  { 10, "Denied" },
-  { 40, "Pokedex_Rating" },
-  { 60, "Get_Item1" },
-  { 90, "Caught_Mon" },
-  { 120, "Level_Up" },
-  { 150, "Get_Key_Item" },
-  { math.huge, "Get_Item2" },
-}
-
--- audio/pokedex_rating_sfx.asm:1
+-- Rating jingle for an owned count, from the canonical 251-species
+-- scale in src/core/DexRating.lua.
 function OverworldState.dexRatingSfx(owned)
-  for _, row in ipairs(DEX_RATING_SFX) do
-    if owned < row[1] then return row[2] end
-  end
+  return DexRating.sfx(owned)
 end
 
 -- Prof. Oak's dex rating service (engine/events/pokedex_rating.asm):
@@ -4223,14 +4212,7 @@ function OverworldState:dexRating(onDone)
   local seen, owned = 0, 0
   for _ in pairs(Game.save.pokedex.seen or {}) do seen = seen + 1 end
   for _ in pairs(Game.save.pokedex.owned or {}) do owned = owned + 1 end
-  local key
-  if owned >= 150 then
-    key = "_DexRatingText_Own150To151"
-  else
-    local lo = math.floor(owned / 10) * 10
-    key = ("_DexRatingText_Own%dTo%d"):format(lo, lo + 9)
-  end
-  local rating = romLine(Game.data, key)
+  local rating = DexRating.text(Game.data, owned)
   local completion = romLine(Game.data, "_DexCompletionText")
   completion = completion
     :gsub("{NUM:hDexRatingNumMonsSeen[^}]*}", tostring(seen))

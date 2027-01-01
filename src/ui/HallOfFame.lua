@@ -16,6 +16,7 @@ local Sound = require("src.core.Sound")
 local TypeChart = require("src.battle.TypeChart")
 local Strings = require("src.core.Strings")
 local romText = require("src.core.RomText")
+local DexRating = require("src.core.DexRating")
 
 local HallOfFame = {}
 HallOfFame.__index = HallOfFame
@@ -89,13 +90,6 @@ local function tryImage(path)
   if not path then return nil end
   local ok, img = pcall(love.graphics.newImage, Assets.resolve(path))
   return ok and img or nil
-end
-
--- POKéDEX rating tiers (engine/events/pokedex_rating.asm DexRatingsTable)
-local function dexRatingKey(owned)
-  if owned >= 150 then return "_DexRatingText_Own150To151" end
-  local lo = math.floor(owned / 10) * 10
-  return ("_DexRatingText_Own%dTo%d"):format(lo, lo + 9)
 end
 
 function HallOfFame.new(game, onDone)
@@ -278,7 +272,7 @@ function HallOfFame:showDexTexts()
   local seen, owned = self:dexSeenOwned()
   local seenOwned = romText(game.data, "_DexSeenOwnedText", nil, seen, owned)
   local header = romText(game.data, "_DexRatingText", nil):gsub("{COLON}", ":")
-  local rating = romText(game.data, dexRatingKey(owned), nil)
+  local rating = DexRating.text(game.data, owned)
   local function finish()
     -- HoFFadeOutScreenAndMusic -> Credits lead-in (no A wait here)
     game.stack:pop()
