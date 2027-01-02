@@ -81,31 +81,39 @@ end
 
 local function applyTexture(item)
   local tex = item.texture
-  if item.filtro and not tex.setFilter then return false end
+  if item.filtro and not tex.setFilter then return false, "sin-setFilter" end
   if item.filtro and tex.setFilter then
+    local aniso = math.max(1, tonumber(item.aniso) or 1)
     local igual = false
     if tex.getFilter then
       local ok, fmin, fmag, fanis = pcall(tex.getFilter, tex)
       igual = ok and fmin == item.filtro and fmag == item.filtro
-        and fanis == (item.aniso or 1)
+        and fanis == aniso
     end
-    if not igual and not pcall(tex.setFilter, tex,
-        item.filtro, item.filtro, item.aniso) then
-      return false
+    if not igual then
+      local okF, errF = pcall(tex.setFilter, tex,
+        item.filtro, item.filtro, aniso)
+      if not okF then return false, "setFilter:" .. tostring(errF) end
     end
   end
   if (item.wrapS or item.wrapT) and not tex.setWrap then
-    return false
+    return false, "sin-setWrap"
   end
   if (item.wrapS or item.wrapT) and tex.setWrap then
+    local wsTarget, wtTarget = item.wrapS, item.wrapT
     local igual = false
     if tex.getWrap then
       local ok, ws, wt = pcall(tex.getWrap, tex)
-      igual = ok and ws == item.wrapS and wt == item.wrapT
+      if ok then
+        wsTarget = wsTarget or ws
+        wtTarget = wtTarget or wt
+        igual = (ws == wsTarget and wt == wtTarget)
+      end
     end
-    if not igual and not pcall(tex.setWrap, tex,
-        item.wrapS, item.wrapT) then
-      return false
+    if not igual then
+      local okW, errW = pcall(tex.setWrap, tex,
+        wsTarget or "clamp", wtTarget or "clamp")
+      if not okW then return false, "setWrap:" .. tostring(errW) end
     end
   end
   local mesh = item.mesh
@@ -113,7 +121,9 @@ local function applyTexture(item)
     local ok, cur = pcall(mesh.getTexture, mesh)
     if ok and cur == tex then return true end
   end
-  return pcall(mesh.setTexture, mesh, tex)
+  local okT, errT = pcall(mesh.setTexture, mesh, tex)
+  if not okT then return false, "setTexture:" .. tostring(errT) end
+  return true
 end
 
 local function applyState(g, item)
@@ -186,8 +196,9 @@ function Characters.submit(g, lote)
           and previa.wrapT == item.wrapT then
         evitados = evitados + 1
       else
-        ok = applyTexture(item)
-        if not ok then errItem = "textura-no-aplicada" end
+        local motivoTex
+        ok, motivoTex = applyTexture(item)
+        if not ok then errItem = motivoTex or "textura-no-aplicada" end
         if ok then
           local e = previa or {}
           e.gen = gen
