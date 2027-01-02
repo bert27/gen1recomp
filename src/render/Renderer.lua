@@ -1133,32 +1133,9 @@ function Renderer:endFrame(zones, worldZones, frameOpts)
     -- screen stays black (src/core/FaithfulRes.lua); the paper surround
     -- painted the whole phone white on New Game and in battle (#864), so
     -- the lock keeps the default black bars.
-    -- Una pantalla opaca puede declarar el color de su fondo con
-    -- surroundColor() (eclosión 3D): el contorno de la ventana se
-    -- pinta de ese color y la escena ocupa toda la pantalla en vez
-    -- de quedar como panel con barras negras. UI LETTERBOX manda
-    -- después si el jugador eligió otro relleno.
-    local surround, surroundBands, surroundDraw = nil, nil, nil
-    for i = #(stack and stack.states or {}), 1, -1 do
-      local s = stack.states[i]
-      if s and s.surroundColor then
-        local okS, sr, sg, sb = pcall(s.surroundColor, s)
-        if okS and sr then
-          surround = { sr, sg, sb }
-          -- Bandas opcionales del contorno (suelo de la eclosión):
-          -- filas del panel 160x144 desde las que el contorno cambia
-          -- de color hasta el borde inferior de la ventana.
-          if s.surroundBands then
-            local okB, bands = pcall(s.surroundBands, s)
-            if okB and type(bands) == "table" then surroundBands = bands end
-          end
-          -- Dibujo opcional del contorno (ceremonia eclosión/
-          -- evolución): rayos/anillos hasta los bordes, no solo color.
-          if s.surroundDraw or s.surroundOverlay then surroundDraw = s end
-          break
-        end
-      end
-    end
+    -- Una pantalla opaca puede declarar su contorno/bandas/overlay (Widescreen.lua).
+    local Widescreen = require("src.render.Widescreen")
+    local surround, surroundBands, surroundDraw = Widescreen.resolveSurround(stack and stack.states)
     self.surroundBands, self.surroundDraw = nil, nil
     if surround and not FaithfulRes.scaleCap() then
       clearR, clearG, clearB = surround[1], surround[2], surround[3]
@@ -1197,28 +1174,14 @@ function Renderer:endFrame(zones, worldZones, frameOpts)
   end
   love.graphics.setColor(clearR, clearG, clearB, 1)
   love.graphics.rectangle("fill", vux, vuy, vuw, vuh)
-  -- Bandas del contorno hasta los bordes (suelo/pedestal de la
-  -- pantalla opaca); el panel se dibuja encima sin deformarse.
+  local Widescreen = require("src.render.Widescreen")
   if self.surroundBands then
-    for _, band in ipairs(self.surroundBands) do
-      local by = uoy + (tonumber(band.y) or 0) / 144 * uvph
-      if by < vuy + vuh then
-        love.graphics.setColor(band.r or 0, band.g or 0, band.b or 0, 1)
-        love.graphics.rectangle("fill", vux, math.max(by, vuy), vuw,
-          vuy + vuh - math.max(by, vuy))
-      end
-    end
+    Widescreen.drawBands(self.surroundBands, vux, vuy, vuw, vuh, uoy, uvph)
   end
-  if self.surroundDraw and self.surroundDraw.surroundDraw then
+  if self.surroundDraw then
     local geom = { x = vux, y = vuy, w = vuw, h = vuh,
       ox = uox, oy = uoy, pw = uvpw, ph = uvph }
-    local okD, errD = pcall(self.surroundDraw.surroundDraw,
-      self.surroundDraw, love.graphics, geom)
-    if not okD then
-      print("[surround] dibujo contorno falló: " .. tostring(errD))
-      self.surroundDraw = nil
-    end
-    love.graphics.setColor(1, 1, 1, 1)
+    self.surroundDraw = Widescreen.drawSurround(self.surroundDraw, geom)
   end
   if extendedBlackBand then
     love.graphics.setColor(bandR, bandG, bandB, 1)
@@ -1498,19 +1461,11 @@ function Renderer:endFrame(zones, worldZones, frameOpts)
     love.graphics.setScissor()
   end
 
-  -- Overlay de ceremonia en resolución de ventana (modelo 3D de
-  -- evolución/eclosión sin pixelar por el lienzo 160x144).
+  -- Overlay de ceremonia en resolución de ventana (modelo 3D sin pixelar).
   if self.surroundDraw and self.surroundDraw.surroundOverlay then
     local geom = { x = vux, y = vuy, w = vuw, h = vuh,
       ox = uox, oy = uoy, pw = uvpw, ph = uvph }
-    local okO, errO = pcall(self.surroundDraw.surroundOverlay,
-      self.surroundDraw, love.graphics, geom)
-    if not okO then
-      print("[surround] overlay falló: " .. tostring(errO))
-      self.surroundDraw = nil
-    end
-    love.graphics.setColor(1, 1, 1, 1)
-    love.graphics.setScissor()
+    self.surroundDraw = require("src.render.Widescreen").drawOverlay(self.surroundDraw, geom)
   end
 
   -- engine/battle/battle_transitions.asm:1

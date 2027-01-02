@@ -2092,11 +2092,8 @@ function Game2:drawScene(w, h)
     local base = visibleBaseState(self.stack)
     -- Title (and friends) paint sky/clouds edge-to-edge; Oak speech and
     -- name pick paint a paper-white surround via drawWidescreen.
-    local wide = (self.stack:renderVisible(top)
-      and top.drawsWidescreen and top:drawsWidescreen()
-      and top.drawWidescreen) and top
-      or (base and base.drawsWidescreen and base:drawsWidescreen()
-        and base.drawWidescreen and base)
+    local Widescreen = require("src.render.Widescreen")
+    local wide = Widescreen.findTopOrBaseOwner(self.stack, top, base)
     if wide then
       -- Widescreen layer paints the surround; GB canvas stacks on top so
       -- TextBox can overlay Oak's pic without wiping the white field.
@@ -2143,11 +2140,8 @@ function Game2:drawScene(w, h)
     -- TextBox goes up over them.
     local top = self.stack:top()
     local base = visibleBaseState(self.stack)
-    local wide = (self.stack:renderVisible(top)
-      and top.drawsWidescreen and top:drawsWidescreen()
-      and top.drawWidescreen) and top
-      or (base and base.drawsWidescreen and base:drawsWidescreen()
-        and base.drawWidescreen and base)
+    local Widescreen = require("src.render.Widescreen")
+    local wide = Widescreen.findTopOrBaseOwner(self.stack, top, base)
     if wide then
       if battleSurround(self.stack) == "world" then
         self.frameWorldActive = true

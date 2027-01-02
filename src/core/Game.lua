@@ -812,26 +812,12 @@ function Game:draw()
     worldZones = self.overworld:sgbWorldZones()
   end
   local viewport = Renderer:endFrame(zones, worldZones)
-  -- Soporte unificado de pantallas completas (mismo contrato que Game2.lua):
-  -- si un estado visible implementa drawsWidescreen() + drawWidescreen(w, h),
-  -- se dibuja a resolución real de ventana antes de render.hud y TouchControls.
-  local wideOwner
-  for i = #self.stack.states, 1, -1 do
-    local s = self.stack.states[i]
-    if s and renderVisible(self.stack, s) and s.drawsWidescreen
-        and s:drawsWidescreen() and s.drawWidescreen then
-      wideOwner = s
-      break
-    end
-  end
+  -- Soporte unificado de pantallas completas (módulo compartido con Game2 y Renderer).
+  local Widescreen = require("src.render.Widescreen")
+  local wideOwner = Widescreen.findOwner(self.stack, renderVisible)
   if wideOwner then
     local ww, wh = love.graphics.getDimensions()
-    love.graphics.push("all")
-    love.graphics.origin()
-    love.graphics.setScissor()
-    love.graphics.setShader()
-    wideOwner:drawWidescreen(ww, wh)
-    love.graphics.pop()
+    Widescreen.drawOwner(wideOwner, ww, wh)
   end
   -- Persistent tool status is screen-space UI: draw it over the completed
   -- render pipeline with exact playfield/margin geometry, but below mobile
