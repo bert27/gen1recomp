@@ -197,6 +197,14 @@ function Walk.tap(game, gen, x, y)
   if tx then start(game, gen, v.map, tx, ty) end
 end
 
+-- Permite a un renderizador 3D (p. ej. TERRARIUM) iniciar una ruta desde una
+-- celda ya desproyectada reutilizando toda la lógica de pathfinding e interacción.
+function Walk.tapCell(game, gen, mapId, tx, ty)
+  if not enabled(game) then return end
+  if not mapId or type(tx) ~= "number" or type(ty) ~= "number" then return end
+  start(game, gen, mapId, tx, ty)
+end
+
 -- Focus can arrive just after the mouse press that activated the window.
 -- A background run uses an off-screen window that may lose focus at any
 -- point. Reset held buttons and pointers in both cases, but keep the tap.
