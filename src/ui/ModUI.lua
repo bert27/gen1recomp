@@ -24,19 +24,30 @@ local function onGame3()
   return version ~= nil and GameVersion.generation(version) == 3
 end
 
+local function onDS()
+  local GameVersion = require("src.core.GameVersion")
+  local version = GameVersion.get()
+  local generation = version ~= nil and GameVersion.generation(version)
+  return generation == 4 or generation == 5
+end
+
 setmetatable(ModUI, { __index = function(t, key)
   local path = MODULES[key]
   if not path then return nil end
-  if key == "TextBox" and onGame3() then
-    return require("src.ui.game3.mod_ui").TextBox
+  local perGeneration = key == "TextBox" or key == "Font"
+  if perGeneration and onGame3() then
+    return require("src.ui.game3.mod_ui")[key]
   end
+  if key == "PokemonIcon" and onDS() then return require("src.mods.DSScreens").PokemonIcon end
+  if key == "TextBox" and onDS() then return require("src.mods.DSScreens").TextBox end
   local module = require(path)
-  if key ~= "TextBox" then rawset(t, key, module) end
+  if not perGeneration then rawset(t, key, module) end
   return module
 end })
 
 function ModUI.push(game, id, ...)
   if onGame3() then return require("src.ui.game3.mod_ui").push(game, id, ...) end
+  if onDS() then return require("src.mods.DSScreens").push(game, id, ...) end
   return require("src.ui.Screens").push(game, id, ...)
 end
 
@@ -49,7 +60,7 @@ function ModUI.forApi(apiLevel)
         return require("src.ui.Screens").push(game, id, ...)
       end,
     }, { __index = function(_, key)
-      if key == "TextBox" then return require(MODULES.TextBox) end
+      if key == "TextBox" or key == "Font" then return require(MODULES[key]) end
       return ModUI[key]
     end })
   end

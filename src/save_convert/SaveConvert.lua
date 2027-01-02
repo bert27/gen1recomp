@@ -24,6 +24,8 @@ local GenSave = require("src.save_convert.GenSave")
 local Gen2Save = require("src.save_convert.Gen2Save")
 local Gen3Save = require("src.save_convert.Gen3Save")
 
+local DSSave = require("src.save_convert.ds.DSSave")
+
 local SaveConvert = {}
 
 SaveConvert.SAVE_SIZE = GenSave.SAVE_SIZE
@@ -420,9 +422,10 @@ function SaveConvert.isGen2Cart(gameVersion)
 end
 
 function SaveConvert.importSupported(gameVersion)
-  -- Gen 2 imports through Gen2Save now. Kept as a predicate rather than
-  -- deleted: SaveFileIO asks it before it measures the bytes, and export
-  -- still answers no.
+  local info = require("src.core.GameVersion").VERSIONS[gameVersion]
+  if info and info.inGameSaves and not DSSave.supported(gameVersion) then
+    return false, ("%s cannot import cartridge saves."):format(info.label)
+  end
   return true
 end
 
@@ -430,7 +433,8 @@ end
 -- A Gen 3 save must never fall through to the Gen 1 encoder.
 function SaveConvert.exportSupported(gameVersion)
   if gameVersion == nil or gameVersion == "red" or gameVersion == "blue"
-      or gameVersion == "yellow" or Gen2Save.layoutFor(gameVersion) or isGen3(gameVersion) then
+      or gameVersion == "yellow" or Gen2Save.layoutFor(gameVersion) or isGen3(gameVersion)
+      or DSSave.supported(gameVersion) then
     return true
   end
   return false, "Cartridge save export is not implemented for this game yet."
@@ -452,6 +456,7 @@ function SaveConvert.importSav(bytes, version, gameVersion)
   end
   local supported, unsupportedWhy = SaveConvert.importSupported(gameVersion)
   if not supported then return nil, unsupportedWhy end
+  if DSSave.supported(gameVersion) then return DSSave.import(bytes, gameVersion) end
   if isGen3(gameVersion) then
     local codec = Gen3Save.forVersion(gameVersion)
     local save, err, note = codec.importPort(bytes, gameVersion)
@@ -573,7 +578,8 @@ local function gen3ExportOpts(gameVersion, cartImage)
       return tonumber(id) or (okI and ItemsData.toNumericId(id)) or nil
     end,
     mapLayoutId = function(group, num)
-      local raw = gen3CacheBytes(gameVersion, ("map_tree/maps/%d_%d/header.json"):format(group, num))
+      local folder = require("src.import.gba.map_tree").folder(group .. "_" .. num, gameVersion)
+      local raw = folder and gen3CacheBytes(gameVersion, "map_tree/maps/" .. folder .. "/header.json")
       return raw and tonumber(raw:match('"layoutId"%s*:%s*(%d+)')) or nil
     end,
   }
@@ -676,7 +682,7 @@ local function gen3Sealed(saveTable, gameVersion)
   local lookup = Spot.cacheLookup(function(rel) return gen3CacheBytes(gameVersion, rel) end,
     function(mapId)
       local w = codec.cartWarp({ map = mapId })
-      return w and (w.group .. "_" .. w.num) or nil
+      return w and require("src.import.gba.map_tree").folder(w.group .. "_" .. w.num, gameVersion) or nil
     end, codec.mapFor)
   if not Spot.isAdded(gameVersion, lookup, saveTable.map, saveTable.x, saveTable.y) then return saveTable end
   local o = Spot.resolve(gameVersion, lookup, saveTable)
@@ -723,6 +729,10 @@ local function exportRaw(saveTable, gameVersion, cartImage)
 end
 
 function SaveConvert.exportSav(saveTable, gameVersion, cartImage)
+  if DSSave.supported(gameVersion) then
+    if type(saveTable) ~= "table" then return nil, "expected a save table" end
+    return DSSave.export(saveTable, gameVersion)
+  end
   local bytes, err = exportRaw(saveTable, gameVersion, cartImage)
   if not bytes then return nil, err end
   local Compat = require("src.save_convert.Compat")

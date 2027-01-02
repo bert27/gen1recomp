@@ -12,11 +12,11 @@ name: ci
 #
 on:
   push:
-    branches: [dev, main]
-  # PRs into dev only: a dev -> main ship PR reuses the required checks the
+    branches: [dev, main, aurum-cor]
+  # No PRs into main: a dev -> main ship PR reuses the required checks the
   # dev push already put on the same head SHA, so it needs no second run.
   pull_request:
-    branches: [dev]
+    branches: [dev, aurum-cor]
 
 # a force-push while CI is mid-run should cancel the stale run, not queue
 concurrency:
@@ -54,7 +54,7 @@ jobs:
   ios-build:
     name: iOS build
     needs: ios-changes
-    if: needs.ios-changes.outputs.changed == 'true'
+    if: needs.ios-changes.outputs.changed == 'true' && github.ref != 'refs/heads/aurum-cor' && github.base_ref != 'aurum-cor'
     runs-on: ${{ fromJSON(github.repository == 'bryanthaboi/gen1recomp' && '["self-hosted", "macOS"]' || '"macos-latest"') }}
     outputs:
       ipa_url: ${{ steps.upload-ipa.outputs.artifact-url }}
@@ -121,7 +121,7 @@ jobs:
             echo "changed=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if git diff --name-only "$BASE_SHA" "$HEAD_SHA" | grep -Eq '^(scripts/build_switch\.sh$|scripts/switch/|docs/switch-.*\.md$|tests/switch_ci_workflows_test\.lua$|tests/switch_transfer_docs_test\.lua$|\.github/workflows/(ci|release|platform-artifact-comment)\.yml$|src/core/(NxAssetOverlay|Platform|GameVersion)\.lua$|src/import/CacheFs\.lua$|tests/engine/(assets_version_fallback|nx_generated_guard|nx_yellow_boot|switch_diagnostics|cache_fs_gold_nx_load)_test\.lua$|tests/engine/platform_nx)'; then
+          if git diff --name-only "$BASE_SHA" "$HEAD_SHA" | grep -Eq '^(scripts/build_switch\.sh$|scripts/switch/|ports/switch/love-nx/|docs/switch-.*\.md$|tests/switch_ci_workflows_test\.lua$|tests/switch_transfer_docs_test\.lua$|\.github/workflows/(ci|release|platform-artifact-comment)\.yml$|src/core/(NxAssetOverlay|Platform|GameVersion)\.lua$|src/import/CacheFs\.lua$|tests/engine/(assets_version_fallback|nx_generated_guard|nx_yellow_boot|switch_diagnostics|cache_fs_gold_nx_load)_test\.lua$|tests/engine/platform_nx)'; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "changed=false" >> "$GITHUB_OUTPUT"
@@ -163,12 +163,18 @@ jobs:
       always()
       && needs.switch-changes.outputs.changed == 'true'
       && needs.switch-selftest.result == 'success'
+      && github.ref != 'refs/heads/aurum-cor' && github.base_ref != 'aurum-cor'
       && github.repository == 'bryanthaboi/gen1recomp'
       && (github.event_name != 'pull_request'
           || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ["self-hosted", "macOS"]
     steps:
       - uses: actions/checkout@v7
+      - name: Restore built love-nx runtime
+        uses: actions/cache@v6
+        with:
+          path: .bazinga/love-nx
+          key: love-nx-${{ hashFiles('ports/switch/love-nx/love-nx.pin', 'ports/switch/love-nx/*.patch', 'scripts/switch/fetch_love_nx.sh') }}
       - name: Build Switch fused NRO
         run: |
           set -euo pipefail
@@ -220,12 +226,14 @@ jobs:
       - name: Xbox UWP offline selftest
         run: bash scripts/xbox-uwp/selftest_build_xbox_uwp.sh
       - name: Build shared payload
+        if: github.ref != 'refs/heads/aurum-cor' && github.base_ref != 'aurum-cor'
         run: |
           scripts/pack_love.sh \
             --output .bazinga/work/ci-game.love \
             --listing .bazinga/work/ci-love-listing.txt \
             --version 0.0.0
       - name: Upload shared payload
+        if: github.ref != 'refs/heads/aurum-cor' && github.base_ref != 'aurum-cor'
         uses: actions/upload-artifact@v7
         with:
           name: gen1recomp-xbox-uwp-payload
@@ -240,6 +248,7 @@ jobs:
       always()
       && needs.xbox-uwp-changes.outputs.changed == 'true'
       && needs.xbox-uwp-selftest.result == 'success'
+      && github.ref != 'refs/heads/aurum-cor' && github.base_ref != 'aurum-cor'
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v7
@@ -248,6 +257,9 @@ jobs:
         with:
           name: gen1recomp-xbox-uwp-payload
           path: .bazinga/work
+      - name: Install unzip
+        shell: pwsh
+        run: choco install unzip --no-progress -y
       - name: Build Xbox UWP package
         shell: bash
         run: |
@@ -314,6 +326,7 @@ jobs:
       always()
       && needs.linux-arm64-changes.outputs.changed == 'true'
       && needs.linux-arm64-selftest.result == 'success'
+      && github.ref != 'refs/heads/aurum-cor' && github.base_ref != 'aurum-cor'
     # No fork restriction, unlike switch-build: this needs no secrets and no
     # self-hosted hardware, just GitHub's free arm64 runner for public repos,
     # so contributors get the same coverage on their own PRs.
@@ -365,7 +378,7 @@ jobs:
   linux-flatpak-build:
     name: Linux Flatpak build
     needs: linux-flatpak-changes
-    if: needs.linux-flatpak-changes.outputs.changed == 'true'
+    if: needs.linux-flatpak-changes.outputs.changed == 'true' && github.ref != 'refs/heads/aurum-cor' && github.base_ref != 'aurum-cor'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -390,6 +403,7 @@ jobs:
 
   desktop-builds:
     name: macOS, Windows, and Linux x86_64 builds
+    if: github.ref != 'refs/heads/aurum-cor' && github.base_ref != 'aurum-cor'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
@@ -435,7 +449,7 @@ jobs:
 
   android-build:
     name: Android APK build
-    if: github.event_name != 'pull_request' || github.event.pull_request.user.login != 'bryanthaboi'
+    if: (github.event_name != 'pull_request' || github.event.pull_request.user.login != 'bryanthaboi') && github.ref != 'refs/heads/aurum-cor' && github.base_ref != 'aurum-cor'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -494,6 +508,7 @@ jobs:
 
   luajit-linux-arm64:
     name: build pinned LuaJIT (linux arm64)
+    if: github.ref != 'refs/heads/aurum-cor' && github.base_ref != 'aurum-cor'
     # Native arm64 runner: emulated aarch64 builds have miscompiled LuaJIT.
     # Built once here and shared by both PortMaster zip jobs below.
     runs-on: ubuntu-24.04-arm
@@ -644,6 +659,10 @@ jobs:
             name: mod tools
           - group: game3
             name: Gen 3 runtime
+          - group: gen4
+            name: Gen 4
+          - group: gen5
+            name: Gen 5
     steps:
       - uses: actions/checkout@v7
 

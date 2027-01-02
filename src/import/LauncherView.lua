@@ -40,6 +40,7 @@ local Version = require("src.core.Version")
 local Strings = require("src.core.Strings")
 local WebClip = require("src.core.WebClip")
 
+require("src.import.LauncherTheme").apply()
 local PAL = Theme.PAL
 local LauncherView = {}
 
@@ -66,7 +67,6 @@ local LONG_PRESS_SECONDS = 0.60
 local CONSUMED_TOUCH_MAX = 30
 -- Finger travel past this (px) is a drag, not a tap.
 local TAP_SLOP2 = 16 * 16
-local MIN_SKIN_ROWS = 4
 local SKIN_FORMAT_LABEL = {
   native = "GEN1",
   retroarch = "RETROARCH",
@@ -82,7 +82,7 @@ local function inRect(rect, x, y)
     and y >= rect.y and y <= rect.y + rect.h
 end
 
-local function tabKeyOf(imp) return imp.tab or "red" end
+local function tabKeyOf(imp) return imp.tab or SecretGames.first() end
 
 local function tabScrollMax(imp)
   local t = imp._tabScrollMax
@@ -255,11 +255,12 @@ function LauncherView.update(imp, dt)
     local ok, options = pcall(require("src.core.SaveData").loadOptions)
     imp._themeVideoOptions = ok and type(options) == "table" and options or {}
   end
+  local LauncherTheme = require("src.import.LauncherTheme")
   local videoEnabled = imp._themeVideoOptions.themeVideoBg ~= false
-    and require("src.import.LauncherSplash").spooky
+    and (LauncherTheme.ACTIVE ~= nil or require("src.import.LauncherSplash").spooky)
   if videoEnabled and not imp._themeVideo and not imp._themeVideoFailed then
     local ok, player = pcall(function()
-      return require("src.import.LauncherThemeVideo").new()
+      return LauncherTheme.background() or require("src.import.LauncherThemeVideo").new()
     end)
     if ok then imp._themeVideo = player end
     imp._themeVideoFailed = not imp._themeVideo
@@ -418,7 +419,6 @@ function LauncherView.touchpressed(imp, id, x, y)
   local ms = imp._modalScroll
   local settings = imp._modalKey == "_settings" and imp._settings
   local picker = imp._modalKey == "_savePicker" and imp._savePicker
-    or imp._modalKey == "_modGames" and imp._modGames
     or imp._modalKey == "_cartPopup" and imp._cartPicker
     or settings and (settings.confirm and (ms and ms._settingsConfirm or false) or settings)
     or ms and imp._modalKey and ms[imp._modalKey]
@@ -677,8 +677,10 @@ end
 local CART_COLOR = {
   red = PAL.railRed, blue = PAL.railBlue, yellow = PAL.railGold,
   gold = PAL.railAmber, silver = PAL.railSilver,
+  heartgold = PAL.railAmber, soulsilver = PAL.railSilver,
   crystal = PAL.railCrystal, firered = PAL.railFireRed, leafgreen = PAL.railLeafGreen,
   emerald = PAL.railEmerald, ruby = PAL.railRuby, sapphire = PAL.railSapphire,
+  black = { 154, 185, 210 }, white = { 232, 238, 246 },
 }
 local function cartColor(version)
   return CART_COLOR[version] or PAL.green
@@ -1101,14 +1103,14 @@ end
 local function cartridgeButton(imp, x, y, w, h, key, skin, action, version)
   local state = cartridgeState(imp, skin.cacheKey)
   markNoDrag(imp, x, y, w, h)
-  local focused = Kit.focusable(key, x, y, w, h)
-  local hot = Kit.hover(x, y, w, h)
+  local focused = action and Kit.focusable(key, x, y, w, h)
+  local hot = action and Kit.hover(x, y, w, h)
   local active = state.active
   local cx, cy = x + w / 2, y + h / 2
 
   triggerLongPress(imp, x, y, w, h, version)
 
-  if Kit.mouseClicked and Kit.hit(x, y, w, h) and not Kit.blockClicks then
+  if action and Kit.mouseClicked and Kit.hit(x, y, w, h) and not Kit.blockClicks then
     if Kit.mouseDown then
       state.active = true
       state.startX, state.startY = Kit.mouseX, Kit.mouseY
@@ -1136,7 +1138,7 @@ local function cartridgeButton(imp, x, y, w, h, key, skin, action, version)
       end
       state.lastDragX, state.lastDragY = Kit.mouseX, Kit.mouseY
     else
-      if not state.dragged then queueAction(imp, key, action) end
+      if action and not state.dragged then queueAction(imp, key, action) end
       state.active, active = nil, false
       state.dragged = nil
     end
@@ -1198,6 +1200,21 @@ local function cartridgeButton(imp, x, y, w, h, key, skin, action, version)
   local pressedScale = (active and 0.965 or 1) * state.visScale
 
   Kit._audit("control", x, y, w, h, key)
+
+  if action and not state.active and Kit._activateId == key then
+    queueAction(imp, key, action)
+  end
+
+  if skin.shape == "nds" then
+    local label = cartridgeLabel(imp, skin.cacheKey, skin.labelPath, skin.cartId)
+    love.graphics.push("all")
+    love.graphics.translate(cx + pressX, cy + pressY)
+    love.graphics.rotate(juiceR * 2)
+    require("src.import.NdsCartridge").draw(imp, skin, label, h * pressedScale,
+      yaw + (hoverMx - cx) / w * 0.16, pitch + (hoverMy - cy) / h * 0.10, focused, PAL.lineStrong)
+    love.graphics.pop()
+    return
+  end
 
   local halfW, halfH = w / 2, h / 2
   local gba = skin.shape == "gba"
@@ -1374,31 +1391,14 @@ local function cartridgeButton(imp, x, y, w, h, key, skin, action, version)
     }, side, 0.70)
   end
   love.graphics.pop()
-
-  if not state.active and (Kit._activateId == key) then
-    queueAction(imp, key, action)
-  end
-end
-
-local function modStatusColor(status)
-  if status == "ok" then return Strings("Ready"), PAL.green end
-  if status == "safe_mode" then return Strings("Safe mode"), PAL.yellow end
-  if status == "needs_import" then return Strings("Import required"), PAL.yellow end
-  if status == "conflict" then return Strings("Conflict"), PAL.red end
-  -- a cart pins it, but nothing on this install provides it
-  if status == "missing" then return Strings("Not installed"), PAL.red end
-  -- not a fault: the mod is intact, this is simply not a game it is for
-  -- (src/mods/ModTargets.lua)
-  if status == "other_game" then return Strings("Not for this game"), PAL.muted end
-  return Strings("Incompatible"), PAL.yellow
 end
 
 -- MODS panel scope row: which game the list is answering for, plus dedicated Profile control (cycle + gear).
 local function modScopeOptions(imp)
-  local GameVersion = require("src.core.GameVersion")
+  local ModTargets = require("src.mods.ModTargets")
   local options = { { id = nil, label = Strings("All games") } }
   for _, version in ipairs(SecretGames.order(imp)) do
-    if imp.ready and imp.ready[version] then
+    if ModTargets.eligible(version) and imp.ready and imp.ready[version] then
       options[#options + 1] =
         { id = version, label = GameVersion.info(version).label }
     end
@@ -1641,28 +1641,24 @@ local GAME_TABS = {
     color = PAL.railSapphire, label = "Sapphire" },
   { id = "emerald", key = "tab-emerald", letter = "E",
     color = PAL.railEmerald, label = "Emerald" },
+  { id = "heartgold", key = "tab-heartgold", letter = "H",
+    color = { 255, 183, 58 }, label = "HeartGold" },
+  { id = "soulsilver", key = "tab-soulsilver", letter = "S",
+    color = { 196, 210, 228 }, label = "SoulSilver" },
+  { id = "black", key = "tab-black", letter = "B",
+    color = CART_COLOR.black, label = "Black" },
+  { id = "white", key = "tab-white", letter = "W",
+    color = CART_COLOR.white, label = "White" },
 }
 
 local HEADER_TABS = {
-  { id = "box", key = "tab-box", glyph = true, beta = true },
+  { id = "box", key = "tab-box", glyph = true },
   { id = "mods",   key = "tab-mods" },
-  { id = "online", key = "tab-online", glyph = true, beta = true },
-  { id = "skins",  key = "tab-skins", glyph = true, beta = true },
+  { id = "online", key = "tab-online", glyph = true },
+  { id = "skins",  key = "tab-skins", glyph = true },
 }
 
 LauncherView.HEADER_TABS = HEADER_TABS
-
-local BETA_TAG_OPTS = { fill = true, bold = true, ink = PAL.inverse }
-
-local function drawBetaTag(x, y, w, h)
-  Kit.tag(x, y, w, h, "BETA", PAL.yellow, BETA_TAG_OPTS)
-end
-
-local function overlayBeta(tx, ty, w, tabH, m)
-  local bh = math.floor(11 * m.s)
-  local bw = math.min(w, Kit.textWidth("micro", "BETA") + math.floor(10 * m.s))
-  drawBetaTag(tx + (w - bw) / 2, ty + tabH - bh - math.floor(2 * m.s), bw, bh)
-end
 
 local TAB_ICONS = { box = "package", mods = "puzzle", online = "globe",
   skins = "paintbrush" }
@@ -1691,25 +1687,27 @@ end
 -- Which cartridge the dropdown is showing: the open game tab, else the last
 -- one visited, else Red.  Kept as a function so the mods/find/skins panels
 -- still answer "for which game" without a game tab being open.
-local function gameTabs(imp)
+local function gameTabs(imp, modsOnly)
   SecretGames.update()
   local launcher = type(imp) ~= "table" or imp.launcher and true or false
   local c = imp and imp._gameTabs
   if c and c.rev == SecretGames.rev and c.launcher == launcher then
-    return c.list, c.colors
+    return modsOnly and c.mods or c.list, c.colors
   end
-  local list, colors = {}, {}
+  local list, colors, mods = {}, {}, {}
+  local ModTargets = require("src.mods.ModTargets")
   for _, g in ipairs(GAME_TABS) do
     if SecretGames.shown(imp, g.id) then
       list[#list + 1] = g
       colors[#colors + 1] = g.color
+      if ModTargets.eligible(g.id) then mods[#mods + 1] = g end
     end
   end
   if type(imp) == "table" then
     imp._gameTabs = { rev = SecretGames.rev, launcher = launcher,
-      list = list, colors = colors }
+      list = list, colors = colors, mods = mods }
   end
-  return list, colors
+  return modsOnly and mods or list, colors
 end
 
 local function currentGame(imp)
@@ -1799,7 +1797,7 @@ local function buildHeader(imp, m)
     local dw, dh = lw * scale, lh * scale
     local lx = mobile and boxX or (boxX + (boxW - dw) / 2)
     local ly = y + (rowH - dh) / 2
-    love.graphics.setColor(1, 1, 1, 1)
+    love.graphics.setColor(1, 1, 1, imp._logoHeld and 0 or 1)
     love.graphics.draw(imp.logo, Theme.snap(lx), Theme.snap(ly), 0, scale, scale)
     local r = imp._logoRect or {}
     r.x, r.y, r.w, r.h = lx, ly, dw, dh
@@ -1904,7 +1902,6 @@ local function buildHeader(imp, m)
     o.image = t.icon
     o.action = chrome.tab[t.id]
     btn(imp, tx, ty, w, tabH, t.key, "", o)
-    if t.beta then overlayBeta(tx, ty, w, tabH, m) end
     Kit.textCenter("micro", Strings(TAB_LABELS[t.id]), tx, ty + tabH + 3 * m.s, w,
       o.active and PAL.text or PAL.muted)
     tx = tx + w + tabGap
@@ -1976,7 +1973,8 @@ local function romModel(imp, version, info, ready, locked)
       detail = Strings("Support for this game is on the way."),
       label = Strings("Import unavailable"), enabled = false }
   end
-  local ext = GameVersion.generation(version) == 3 and ".gba" or ".gb/.gbc"
+  local gen = GameVersion.generation(version)
+  local ext = (gen == 4 or gen == 5) and ".nds" or gen == 3 and ".gba" or ".gb/.gbc"
   local viaFtp = require("src.core.Platform").inboxTransfer() == "ftp"
   local dropHint = LauncherView.inboxImport(imp) and (viaFtp
       and Strings("Copy the %s via FTP into imports/.", ext)
@@ -2030,6 +2028,17 @@ local function romModel(imp, version, info, ready, locked)
       detail = Strings("This build needs a few more things from your ")
         .. info.label .. Strings(" ROM. Re-import to continue."),
       label = Strings("Re-import ROM"), enabled = true }
+  end
+  if gen == 4 or gen == 5 then
+    local required = version == "soulsilver" and Strings("Use a clean 128 MiB English SoulSilver .nds file (USA or Europe).")
+      or gen == 4 and Strings("Use a clean 128 MiB US HeartGold .nds file.")
+      or Strings("Use a clean 256 MiB English %s .nds file (USA or Europe).", info.label)
+    if imp.baseRomDiscovery and not LauncherView.inboxImport(imp) then
+      dropHint = Strings("Drop the file here or put it in baseroms/.")
+    end
+    return { state = Strings("No ROM imported"),
+      detail = required .. " " .. dropHint,
+      label = importLabel, enabled = true }
   end
   return { state = Strings("No ROM imported"),
     detail = Strings("Use the English (USA) ROM. The ROM is verified before any files are created. ")
@@ -2208,7 +2217,8 @@ local function saveActions(imp, scope, version, slot)
     actions[#actions + 1] = { label = Strings("Rename"), icon = "pencil", key = key .. "-rename",
       action = function() imp:_beginRename(scope, slot.id) end }
   end
-  if imp.onEditSave and slot.exists and scope == version then
+  if imp.onEditSave and slot.exists and scope == version
+      and (GameVersion.isStandard(version) or require("src.save_convert.ds.DSSave").supported(version)) then
     actions[#actions + 1] = { label = Strings("Edit save"), icon = "file-pen-line", key = key .. "-edit",
       action = function() imp.onEditSave(version, slot.id) end }
   end
@@ -2231,20 +2241,25 @@ local function buildSlotCard(imp, x, y, w, availH, m, version, ready)
   for _, entry in ipairs(slots) do if entry.id == active then slot = entry break end end
   local pad, gap = math.floor(14 * m.s), math.floor(8 * m.s)
   local iw, bh = w - 2 * pad, m.btnH
-  local importLabel = LauncherView.inboxImport(imp) and Strings("Scan again") or Strings("Import")
+  -- The save picker also accepts a launcher backup. The inbox only scans
+  -- cartridge files, so do not offer it when that codec is unavailable.
+  local slotOnly = not GameVersion.isStandard(version) and not require("src.save_convert.ds.DSSave").supported(version)
+  local inbox = LauncherView.inboxImport(imp)
+  local canImport = not slotOnly or not inbox
+  local importLabel = inbox and Strings("Scan again") or slotOnly and Strings("Import .lua") or Strings("Import")
   local browseLabel = Strings("Other saves (%d)", #slots)
   local iconExtra = math.floor(bh * 0.42) + math.floor(7 * Kit.scale)
-  local importW = chipWidth(importLabel, m) + iconExtra
+  local importW = canImport and (chipWidth(importLabel, m) + iconExtra) or 0
+  local importSpace = canImport and (importW + gap) or 0
   local browseW = chipWidth(browseLabel, m) + iconExtra
-  if importW + browseW + gap > iw then
+  if importSpace + browseW > iw then
     browseLabel = Strings("Other saves")
     browseW = chipWidth(browseLabel, m) + iconExtra
   end
   local capH = Kit.textHeight("button")
-  local headerInline = Kit.textWidth("button", Strings("SAVE")) + gap * 2 + importW + browseW <= iw
-  local headerCols = importW + gap + browseW <= iw and 2 or 1
-  local headH = headerInline and bh or capH + gap + bh * (headerCols == 2 and 1 or 2)
-    + (headerCols == 1 and gap or 0)
+  local headerInline = Kit.textWidth("button", Strings("SAVE")) + gap + importSpace + browseW <= iw
+  local stack = canImport and importSpace + browseW > iw
+  local headH = headerInline and bh or capH + gap + bh + (stack and bh + gap or 0)
   local inner = iw - 2 * gap
   local actions = slot and saveActions(imp, scope, version, slot) or {}
   local actionMin = 0
@@ -2263,9 +2278,11 @@ local function buildSlotCard(imp, x, y, w, availH, m, version, ready)
     or slot and Kit.wrapHeight("small", slotMeta(slot), textW) or 0
   if hasStats and slot.sealBroken then metaH = metaH + gap + Kit.textHeight("small") end
   local textH = Kit.textHeight("button") + gap + metaH
+  local empty = #slots > 0 and Strings("Choose a save from Other saves.")
+    or canImport and Strings("No saves yet - start a new game or import one.")
+    or Strings("No saves yet. Start a new game and choose Save in the field menu.")
   local rowH = slot and (2 * gap + (side and math.max(textH, actionH) or textH + gap + actionH))
-    or math.max(math.floor(70 * m.s), Kit.wrapHeight("small",
-      Strings("No saves yet - start a new game or import one."), inner) + 2 * gap)
+    or math.max(math.floor(70 * m.s), Kit.wrapHeight("small", empty, inner) + 2 * gap)
   local notice = imp.saveNotice[scope]
   local noticeH = notice and (Kit.wrapHeight("small", notice.text, iw, 2) + gap) or 0
   if notice and notice.dir then noticeH = noticeH + bh + gap end
@@ -2274,17 +2291,16 @@ local function buildSlotCard(imp, x, y, w, availH, m, version, ready)
   local px, cy = x + pad, y + pad
   Kit.textBold("button", Strings("SAVE"), px, cy + (headerInline and (bh - capH) / 2 or 0), PAL.heading)
   local hy = headerInline and cy or cy + capH + gap
-  local hx = headerInline and x + w - pad - importW - gap - browseW or px
-  local firstW = headerInline and importW or (headerCols == 2 and importW or iw)
-  btn(imp, hx, hy, firstW, bh, "sav-import-" .. scope, importLabel, {
-    font = "small", icon = "download",
-    enabled = ready and scope == version and not (imp.inboxBusy and imp:inboxBusy()),
-    action = function() imp:chooseSaveImport(version) end,
-  })
-  local bx = headerCols == 2 and hx + firstW + gap or px
-  local by = headerCols == 2 and hy or hy + bh + gap
-  local bw = headerInline and browseW or (headerCols == 2 and iw - firstW - gap or iw)
-  btn(imp, bx, by, bw, bh, "sav-browse-" .. scope, browseLabel, {
+  local hx = headerInline and x + w - pad - importSpace - browseW or px
+  if canImport then
+    btn(imp, hx, hy, stack and iw or importW, bh, "sav-import-" .. scope, importLabel, {
+      font = "small", icon = "download",
+      enabled = ready and scope == version and not (imp.inboxBusy and imp:inboxBusy()),
+      action = function() imp:chooseSaveImport(version) end,
+    })
+    if stack then hy = hy + bh + gap else hx = hx + importSpace end
+  end
+  btn(imp, hx, hy, x + w - pad - hx, bh, "sav-browse-" .. scope, browseLabel, {
     font = "small", icon = "folder", enabled = #slots > 0,
     action = function() imp._savePicker = { scope = scope, version = version, scroll = 0 } end,
   })
@@ -2327,8 +2343,7 @@ local function buildSlotCard(imp, x, y, w, availH, m, version, ready)
         })
     end
   else
-    Kit.textWrapped("small", #slots > 0 and Strings("Choose a save from Other saves.")
-      or Strings("No saves yet - start a new game or import one."), px + gap, cy + gap, inner, PAL.muted)
+    Kit.textWrapped("small", empty, px + gap, cy + gap, inner, PAL.muted)
   end
   cy = cy + rowH + gap
   if notice then
@@ -2487,25 +2502,25 @@ local function buildGamePanel(imp, x, y, w, availH, m, version, budgetH)
   local gap = math.floor(8 * m.s)
   local titleH = Kit.textHeight("title")
   local tagH = Kit.textHeight("micro") + math.floor(10 * m.s)
-  local betaW = info and info.beta and (Kit.textWidth("micro", "BETA") + 12 * m.s) or 0
   local status = ready and Strings("Ready")
     or imp.baseRoms and imp.baseRoms[version] and Strings("ROM FOUND")
     or locked and Strings("COMING SOON") or Strings("ROM REQUIRED")
   local statusColor = ready and PAL.green or locked and PAL.steel or PAL.yellow
   local statusW = Kit.textWidth("micro", status) + 18 * m.s
+  local betaW = info and info.beta and math.floor(Kit.textWidth("micro", "BETA") + 18 * m.s) or 0
+  local tagsW = statusW + (betaW > 0 and betaW + gap or 0)
   local nameW = Kit.textWidth("title", gameName)
-  local inline = nameW + betaW + statusW + 4 * gap + 150 * m.s <= w
-  local titleW = inline and w - betaW - statusW - 4 * gap - 150 * m.s
-    or w - (betaW > 0 and betaW + gap or 0)
+  local inline = nameW + tagsW + 3 * gap + 150 * m.s <= w
+  local titleW = inline and w - tagsW - 3 * gap - 150 * m.s or w
   local title = Kit.ellipsize("title", gameName, titleW)
   Kit.textBold("title", title, x, y, PAL.heading)
   local tx = x + Kit.textWidth("title", title) + gap
-  if betaW > 0 then
-    drawBetaTag(tx, y + (titleH - tagH) / 2, betaW, tagH)
-    tx = tx + betaW + gap
-  end
   local sy = y + (titleH - tagH) / 2
   if not inline then tx, sy = x, y + titleH + math.floor(4 * m.s) end
+  if betaW > 0 then
+    Kit.tag(tx, sy, betaW, tagH, "BETA", PAL.yellow, { fill = true, bold = true })
+    tx = tx + betaW + gap
+  end
   Kit.tag(tx, sy, statusW, tagH, status, statusColor)
   if ready then
     local hx = tx + statusW + gap
@@ -2558,12 +2573,21 @@ local function buildGamePanel(imp, x, y, w, availH, m, version, budgetH)
       cartW = math.min(cartAreaW * 0.72, targetH * CartShape.GBA_ASPECT)
       cartH = cartW / CartShape.GBA_ASPECT
       ly = ly + math.floor((playH - cartH) * 0.35)
+    elseif skin.shape == "nds" then
+      -- Leave space for the save card below the cartridge on phones.
+      cartH = math.floor(math.min(cartAreaW / CartShape.NDS_ASPECT,
+        m.twoCol and playH * 0.86 or m.h * (m.h < 700 and 0.12 or 0.15)))
+      cartW = cartH * CartShape.NDS_ASPECT
     else
       cartW = math.min(cartAreaW, math.floor(playH * 0.88))
     end
     local cartX = lx + math.floor((cartAreaW - cartW) / 2)
+    local scene = imp._themeVideo
+    if scene and scene.drawAura then
+      scene:drawAura(cartX + cartW / 2, ly + cartH / 2, cartH)
+    end
     cartridgeButton(imp, cartX, ly, cartW, cartH, "play-" .. version,
-      skin, function() imp:play(version, true) end, version)
+      skin, ready and function() imp:play(version, true) end, version)
     btn(imp, lx + lw - mgW, ly, mgW, mgW, "manage-" .. version, "", {
       face = "invert", icon = "pencil",
       action = function() imp._gameManage = version end,
@@ -2578,8 +2602,8 @@ local function buildGamePanel(imp, x, y, w, availH, m, version, budgetH)
           imp._cartNotice = nil
         end,
       })
-    btn(imp, lx + halfW + bgap, ly, lw - halfW - bgap, m.btnH, "idsync-" .. version,
-      Strings("ID Sync"), {
+    btn(imp, lx + halfW + bgap, ly, lw - halfW - bgap, m.btnH,
+      "idsync-" .. version, Strings("ID Sync"), {
         kind = "accent", fill = PAL.buttonPurple, font = "small",
         action = function() imp:askIdSync(version) end,
       })
@@ -2722,6 +2746,7 @@ local function currentSort(imp, scope)
     if ok and type(opts) == "table" and type(opts.modSort) == "string" then
       sortKey = opts.modSort
     end
+    imp._modSortDefault = true
     sortKey = sortKey or "popularity"
     imp.modSort = sortKey
   end
@@ -2764,9 +2789,445 @@ local function askUpdateAllMods(imp)
   imp:pressUpdateAllMods()
 end
 
+function LauncherView.modHasDeps(mod)
+  local deps = mod.dependencySpecs or (mod.manifest and mod.manifest.dependencySpecs)
+  local optional = mod.manifest and mod.manifest.optionalSpecs
+  return (deps and #deps > 0) or (optional and #optional > 0) or false
+end
+
+function LauncherView.openModDeps(imp, mod)
+  imp._modDepResolver = require("src.mods.LauncherMods").checkDependencies(mod.manifest or mod)
+end
+
+local ModBox = {}
+
+ModBox.TITLE_HOLD, ModBox.TITLE_SPEED = 1.2, 45
+
+function ModBox.runs(mod)
+  return mod.runsByVersion or mod.enabledByVersion or {}
+end
+
+function ModBox.isOn(mod)
+  if mod.cartPin or not mod.enabledByVersion then
+    return mod.enabled == true
+  end
+  for _, on in pairs(ModBox.runs(mod)) do
+    if on then return true end
+  end
+  return false
+end
+
+function ModBox.games(imp, mod)
+  local ModTargets = require("src.mods.ModTargets")
+  local manifest = mod.manifest or mod
+  local listed, other = {}, {}
+  for _, game in ipairs(gameTabs(imp, true)) do
+    if ModTargets.supports(manifest, game.id)
+        or ModBox.runs(mod)[game.id] then
+      listed[#listed + 1] = game
+    elseif ModTargets.selectable(manifest, game.id) then
+      other[#other + 1] = game
+    end
+  end
+  return listed, other
+end
+
+function ModBox.tint(color, k)
+  local base = PAL.bg
+  return { base[1] + (color[1] - base[1]) * k, base[2] + (color[2] - base[2]) * k,
+    base[3] + (color[3] - base[3]) * k }
+end
+
+function ModBox.alert(x, y, size)
+  local pulse = Transition.reduceMotion and 1 or 0.5 + 0.5 * math.sin(Kit.time * 4)
+  for ring = 3, 1, -1 do
+    local grow = size * 0.13 * ring
+    Theme.fillRounded(x - grow, y - grow, size + 2 * grow, size + 2 * grow,
+      PAL.yellow, 0.06 + 0.16 * pulse, size / 2 + grow)
+  end
+  Theme.fillRounded(x, y, size, size, PAL.yellow, 1, size / 2)
+  local bar = math.max(2, size * 0.14)
+  local bx = x + (size - bar) / 2
+  Theme.fillRounded(bx, y + size * 0.2, bar, size * 0.36, PAL.inverse, 1, bar / 2)
+  Theme.fillRounded(bx, y + size * 0.66, bar, bar, PAL.inverse, 1, bar / 2)
+end
+
+function ModBox.title(imp, name, x, y, w, color, open)
+  local over = Kit.textWidth("button", name) - w
+  if over <= 0 or not open or Transition.reduceMotion then
+    Kit.text("button", Kit.ellipsize("button", name, w), x, y, color)
+    return
+  end
+  local travel = over / (ModBox.TITLE_SPEED * Kit.scale)
+  local at = (Kit.time - (imp._modOpenAt or 0)) % (travel + 2 * ModBox.TITLE_HOLD)
+  local shift = over * clamp((at - ModBox.TITLE_HOLD) / travel, 0, 1)
+  Kit.pushClip(x, y, w, Kit.textHeight("button"))
+  Kit.text("button", name, x - shift, y, color)
+  Kit.popClip()
+end
+
+function ModBox.tag(mod, info)
+  if mod.status == "conflict" then return Strings("Conflict"), PAL.red end
+  if mod.status == "missing" then return Strings("Not installed"), PAL.red end
+  if mod.status == "warn" then return Strings("Incompatible"), PAL.yellow end
+  if info and info.status == "available" then return Strings("Update"), PAL.yellow end
+end
+
+function ModBox.actions(imp, mod, info)
+  local id = mod.id
+  local out = {}
+  if mod.github and mod.github ~= "" then
+    local newer = info and info.status == "available"
+    out[1] = { "mod-upd-" .. id, newer and Strings("Update") or Strings("Check"),
+      newer and "download" or "rotate-ccw", newer and "warn" or "ghost",
+      function() imp:_modGithubAction(id, "update") end }
+    out[2] = { "mod-ver-" .. id, Strings("Versions"), "package", "ghost",
+      function() imp:_modGithubAction(id, "versions") end }
+  end
+  local imports = mod.imports or mod.requiredImports
+  local hasImports = imports and #imports > 0
+  if hasImports or LauncherView.modHasDeps(mod) then
+    local missing = (tonumber(mod.missingRequiredImports) or 0) > 0
+    out[#out + 1] = { "mod-req-" .. id, Strings("Requirements"), "folder",
+      missing and "warn" or "ghost", function()
+        if hasImports then imp._modImports = id
+        else LauncherView.openModDeps(imp, mod) end
+      end, glow = missing }
+  end
+  if not mod.cartMissing then
+    out[#out + 1] = { "mod-del-" .. id, DELETE_LABEL(deleteArmed(imp, "mod", id, nil)),
+      "trash", "danger", function()
+        imp:pressDelete("mod", id, nil, function()
+          imp:_deleteMod(id)
+          imp._modOpen = nil
+        end)
+      end, keepArm = true }
+  end
+  return out
+end
+
+function ModBox.chips(imp, mod, x, y, w, m, paint)
+  local h = Kit.tapMin()
+  local gap = math.floor(6 * m.s)
+  local cx, cy = x, y
+  local function place(label)
+    local cw = math.min(w, Kit.textWidth("small", label) + math.floor(24 * m.s))
+    if cx > x and cx + cw > x + w then cx, cy = x, cy + h + gap end
+    local at = cx
+    cx = cx + cw + gap
+    return at, cw
+  end
+  local function chip(game)
+    local label = Strings(game.label)
+    local gx, cw = place(label)
+    if not paint then return end
+    local on = mod.enabledByVersion and mod.enabledByVersion[game.id] == true
+    btn(imp, gx, cy, cw, h, "mod-game-" .. mod.id .. "-" .. game.id, label, {
+      font = "small", enabled = not imp.safeMode, bold = on,
+      fill = on and ModBox.tint(game.color, 0.42) or PAL.bg,
+      ink = on and PAL.heading or PAL.caption,
+      action = function() imp:_toggleMod(mod.id, nil, game.id) end,
+    })
+    if on then
+      Theme.strokeRounded(gx, cy, cw, h, game.color, 1, 1.5, Theme.BUTTON.radius)
+    end
+  end
+  local listed, other = ModBox.games(imp, mod)
+  for _, game in ipairs(listed) do chip(game) end
+  if #other > 0 then
+    if imp._modMoreGames == mod.id then
+      for _, game in ipairs(other) do chip(game) end
+    else
+      local label = Strings("More games")
+      local gx, cw = place(label)
+      if paint then
+        btn(imp, gx, cy, cw, h, "mod-more-games-" .. mod.id, label, {
+          font = "small", bold = false,
+          action = function() imp._modMoreGames = mod.id end })
+      end
+    end
+  end
+  return cy + h - y
+end
+
+-- Lays out the unfolded part of a mod box and returns its height; draws it when `paint` is set.
+function ModBox.body(imp, mod, info, x, y, w, m, ctx, paint)
+  local gap = math.floor(10 * m.s)
+  local line = math.floor(3 * m.s)
+  local cy = y
+
+  if mod.status ~= "ok" and mod.status ~= "safe_mode" and (mod.statusDetail or "") ~= "" then
+    local other
+    if mod.conflictWith and not ctx.cartId then
+      for _, row in ipairs(imp.mods or {}) do
+        if row.id == mod.conflictWith and row.id ~= mod.id then other = row break end
+      end
+    end
+    local label = Strings("Turn that off")
+    local bw = other and Kit.textWidth("small", label) + math.floor(28 * m.s) or 0
+    local tw = w - (other and bw + gap or 0)
+    local text = Strings(mod.statusDetail)
+    local th = Kit.wrapHeight("small", text, tw, 3)
+    local h = math.max(th, other and m.btnH or 0)
+    if paint then
+      Kit.textWrapped("small", text, x, cy + (h - th) / 2, tw,
+        (mod.status == "conflict" or mod.status == "missing") and PAL.red
+          or mod.status == "other_game" and PAL.muted or PAL.yellow, 3)
+      if other then
+        btn(imp, x + w - bw, cy, bw, m.btnH, "mod-clash-" .. mod.id, label, {
+          font = "small", enabled = not imp.safeMode,
+          action = function() imp:_toggleModGames(other.id) end })
+      end
+    end
+    cy = cy + h + gap
+  end
+
+  local tags = (mod.badge or "MOD") .. (mod.targets and "  /  " .. mod.targets or "")
+    .. (mod.cartPin and "  /  " .. Strings("PINNED") or "")
+  if paint then
+    Kit.text("micro", Kit.ellipsize("micro", tags, w), x, cy,
+      mod.experimental and PAL.yellow or PAL.muted)
+  end
+  cy = cy + Kit.textHeight("micro") + line
+
+  if paint then
+    local version = "v" .. tostring(mod.version or "?")
+    Kit.text("small", version, x, cy, PAL.detail)
+    local lx = x + Kit.textWidth("small", version) + gap
+    local text, color
+    if imp:_modInfoPending(mod.id) then
+      Loader.dot(lx, cy, Kit.textHeight("small"))
+      lx = lx + Kit.textHeight("small") + math.floor(6 * m.s)
+      text, color = Strings("Checking..."), PAL.muted
+    elseif info and info.status == "available" then
+      text, color = Strings("v%s available", tostring(info.latest)), PAL.yellow
+    elseif info and info.status == "current" then
+      text, color = Strings("up to date"), PAL.muted
+    elseif info and info.status == "error" then
+      text, color = Strings("check failed"), PAL.red
+    end
+    if text then
+      Kit.text("small", Kit.ellipsize("small", text, math.max(0, x + w - lx)), lx, cy, color)
+    end
+  end
+  cy = cy + Kit.textHeight("small") + line
+
+  if info and info.downloads then
+    if paint then
+      local ModUpdate = require("src.mods.ModUpdate")
+      local d = info.dates
+      local dl = ModUpdate.downloadsLine(info.downloads.total)
+      local dates = ModUpdate.datesLine(d and d.first, d and d.latest)
+      local segs = {}
+      if dl then segs[#segs + 1] = { dl, PAL.green } end
+      if dates then
+        segs[#segs + 1] = { (dl and "  -  " or "") .. dates, PAL.detail }
+      end
+      segLine("small", segs, x, cy, w)
+    end
+    cy = cy + Kit.textHeight("small") + line
+  end
+  if (mod.description or "") ~= "" then
+    local h = Kit.wrapHeight("small", mod.description, w, 3)
+    if paint then Kit.textWrapped("small", mod.description, x, cy, w, PAL.detail, 3) end
+    cy = cy + h + line
+  end
+  if mod.orderNote then
+    local note = Strings(mod.orderNote)
+    local h = Kit.wrapHeight("small", note, w, 2)
+    if paint then
+      Kit.textWrapped("small", note, x, cy, w,
+        mod.orderNoteOptional and PAL.detail or PAL.yellow, 2)
+    end
+    cy = cy + h + line
+  end
+  cy = cy + gap - line
+
+  if mod.cartPin then
+    if paint then
+      Kit.text("small", mod.cartTogglable and (mod.enabled and Strings("In this cart: Enabled")
+        or Strings("In this cart: Disabled")) or Strings("Pinned, sealed"), x, cy, PAL.text)
+    end
+    cy = cy + Kit.textHeight("small") + gap
+  else
+    cy = cy + ModBox.chips(imp, mod, x, cy, w, m, paint) + gap
+  end
+
+  if ctx.count > 1 and not ctx.cartId then
+    if paint then
+      local rank = ModBox.rank(imp, mod)
+      local bw, bgap = math.floor(40 * m.s), math.floor(6 * m.s)
+      local bx = x + w - 4 * bw - 3 * bgap
+      Kit.text("small", Kit.ellipsize("small", Strings("Order #%d", rank), bx - x - bgap),
+        x, cy + (m.btnH - Kit.textHeight("small")) / 2, PAL.detail)
+      for _, move in ipairs({
+        { "top", "chevrons-up", -math.huge }, { "up", "arrow-up", -1 },
+        { "down", "arrow-down", 1 }, { "bottom", "chevrons-down", math.huge } }) do
+        local delta = move[3]
+        btn(imp, bx, cy, bw, m.btnH, "mod-order-" .. move[1] .. "-" .. mod.id, "", {
+          icon = move[2], iconScale = 0.9,
+          enabled = not imp.safeMode and (delta < 0 and rank > 1 or delta > 0 and rank < ctx.count),
+          action = function() imp:_moveMod(mod.id, delta) end })
+        bx = bx + bw + bgap
+      end
+    end
+    cy = cy + m.btnH + gap
+  end
+
+  local actions = ModBox.actions(imp, mod, info)
+  if #actions > 0 then
+    local bgap = math.floor(6 * m.s)
+    local widest = 0
+    for _, a in ipairs(actions) do
+      widest = math.max(widest, Kit.textWidth("micro", a[2]) + math.floor(20 * m.s))
+    end
+    local cols = #actions
+    while cols > 1 and (w - (cols - 1) * bgap) / cols < widest do cols = cols - 1 end
+    if cols == 3 and #actions == 4 then cols = 2 end
+    local bw = math.floor((w - (cols - 1) * bgap) / cols)
+    local bh = math.max(m.btnH, math.floor(42 * m.s))
+    for i, a in ipairs(actions) do
+      local col = (i - 1) % cols
+      if i > 1 and col == 0 then cy = cy + bh + bgap end
+      if paint then
+        btn(imp, x + col * (bw + bgap), cy, bw, bh, a[1], a[2], {
+          font = "micro", icon = a[3], iconStack = true, kind = a[4], glow = a.glow,
+          keepArm = a.keepArm, action = a[5] })
+      end
+    end
+    cy = cy + bh + gap
+  end
+  return cy - y
+end
+
+function ModBox.rank(imp, mod)
+  local mine, at = tonumber(mod.loadRank) or math.huge, 1
+  for _, other in ipairs(imp.mods or {}) do
+    local r = tonumber(other.loadRank) or math.huge
+    if other.id ~= mod.id and (r < mine or (r == mine and other.id < mod.id)) then
+      at = at + 1
+    end
+  end
+  return at
+end
+
+function ModBox.pips(imp, mod, right, y, h, m, room)
+  local size = math.floor(18 * m.s)
+  local gap = math.floor(3 * m.s)
+  local on = {}
+  for _, game in ipairs(gameTabs(imp, true)) do
+    if ModBox.runs(mod)[game.id] then on[#on + 1] = game end
+  end
+  local shown = #on > 3 and 2 or #on
+  local more = #on > shown and "+" .. (#on - shown) or nil
+  local moreW = more and math.max(size, Kit.textWidth("micro", more) + math.floor(8 * m.s)) or 0
+  local w = shown * (size + gap) + (more and moreW + gap or 0)
+  if w == 0 or w > room then return 0 end
+  local px, py = right - w + gap, y + (h - size) / 2
+  local ty = y + (h - Kit.textHeight("micro")) / 2
+  local radius = math.floor(5 * m.s)
+  for i = 1, shown do
+    Theme.fillRounded(px, py, size, size, ModBox.tint(on[i].color, 0.42), 1, radius)
+    Theme.strokeRounded(px, py, size, size, on[i].color, 1, 1, radius)
+    Kit.textCenter("micro", on[i].letter, px, ty, size, PAL.heading)
+    px = px + size + gap
+  end
+  if more then
+    Theme.strokeRounded(px, py, moreW, size, PAL.line, 0.7, 1, radius)
+    Kit.textCenter("micro", more, px, ty, moreW, PAL.heading)
+  end
+  return w
+end
+
+function ModBox.head(imp, mod, info, name, i, x, y, w, h, m, ctx, open)
+  local gap = math.floor(8 * m.s)
+  local on = ModBox.isOn(mod)
+  local left, right = x + math.floor(12 * m.s), x + w - math.floor(12 * m.s)
+  if not ctx.order then
+    local hit = math.floor(42 * m.s)
+    btn(imp, x, y, hit, h, "mod-on-" .. mod.id, "", {
+      face = "bare", enabled = not imp.safeMode,
+      action = function() imp:_toggleModGames(mod.id) end })
+    local box = math.floor(20 * m.s)
+    local bx, by = x + math.floor((hit - box) / 2), y + math.floor((h - box) / 2)
+    local all = on
+    if on and not mod.cartPin then
+      for _, game in ipairs((ModBox.games(imp, mod))) do
+        if not ModBox.runs(mod)[game.id] then all = false end
+      end
+    end
+    local gold = Kit.KINDS.primary.fill
+    if all then
+      Theme.fillRounded(bx, by, box, box, gold, 1, math.floor(5 * m.s))
+    else
+      Theme.strokeRounded(bx, by, box, box, on and gold or PAL.line, 0.9, 1.5, math.floor(5 * m.s))
+    end
+    if mod.cartPin and not mod.cartTogglable then
+      Icons.draw("lock", bx + 2, by + 2, box - 4, all and PAL.inverse or PAL.line)
+    elseif on then
+      Icons.draw("check", bx + 2, by + 2, box - 4, all and PAL.inverse or gold)
+    end
+    left = x + hit
+  end
+
+  local openW = x + w - left
+  if ctx.order then
+    local bw = math.floor(38 * m.s)
+    local bgap = math.floor(4 * m.s)
+    local canMove = not imp.safeMode and ctx.cartId == nil
+    local bx, bh = x + w - 2 * bw - 2 * bgap, h - 2 * bgap
+    openW = bx - bgap - left
+    btn(imp, bx, y + bgap, bw, bh, "mod-up-" .. mod.id, "", {
+      icon = "arrow-up", iconScale = 0.9, enabled = canMove and i > 1,
+      action = function() imp:_moveMod(mod.id, -1) end })
+    btn(imp, bx + bw + bgap, y + bgap, bw, bh, "mod-down-" .. mod.id, "", {
+      icon = "arrow-down", iconScale = 0.9, enabled = canMove and i < ctx.count,
+      action = function() imp:_moveMod(mod.id, 1) end })
+    right = bx - gap
+  end
+  btn(imp, left, y, openW, h, rowKeyFor(imp, "mod-row-", mod.id), "", {
+    face = "bare",
+    action = function()
+      if imp._modOpen == mod.id then imp._modOpen = nil return end
+      imp._modOpen, imp._modOpenAt = mod.id, Kit.time
+      imp._modMoreGames = nil
+      imp._modReveal = true
+    end })
+
+  local chevron = math.floor(16 * m.s)
+  right = right - chevron
+  Icons.draw(open and "chevron-up" or "chevron-down", right, y + (h - chevron) / 2,
+    chevron, PAL.caption)
+  right = right - gap
+
+  local nameMin = math.floor(96 * m.s)
+  local tag, tagColor = ModBox.tag(mod, info)
+  if not tag and mod.cartPin then tag, tagColor = Strings("PINNED"), PAL.caption end
+  local tagW = tag and Kit.textWidth("micro", tag) + math.floor(14 * m.s) or 0
+  local needsFile = (tonumber(mod.missingRequiredImports) or 0) > 0
+  local mark = math.floor(18 * m.s)
+  if not open and not ctx.order then
+    local reserved = nameMin + (tag and tagW + gap or 0) + (needsFile and mark + gap or 0)
+    local used = ModBox.pips(imp, mod, right, y, h, m, right - left - reserved)
+    if used > 0 then right = right - used - gap end
+  end
+  if needsFile then
+    right = right - mark
+    ModBox.alert(right, y + (h - mark) / 2, mark)
+    right = right - gap
+  end
+  if tag then
+    local th = Kit.textHeight("micro") + math.floor(4 * m.s)
+    right = right - tagW
+    Kit.tag(right, y + (h - th) / 2, tagW, th, tag, tagColor, { fill = true, bold = true })
+    right = right - gap
+  end
+  ModBox.title(imp, name, left, y + (h - Kit.textHeight("button")) / 2, right - left,
+    on and PAL.heading or PAL.muted, open)
+end
+
 local function buildModsPanel(imp, x, y, w, availH, m)
   imp:_ensureMods()
-  local ModUpdate = require("src.mods.ModUpdate")
   local safeMode = imp.safeMode == true
   local mods = imp.mods or {}
   local gap = m.gap
@@ -2938,171 +3399,79 @@ local function buildModsPanel(imp, x, y, w, availH, m)
   end
   local orderNames = imp._modSortCache and imp._modSortCache.names or {}
 
-  -- A mod row is a fixed height: its details first, then a dedicated second
-  -- line of per-game checkboxes.  Fixed row heights are what make the
-  -- cull below plain arithmetic.
-  local togH = m.btnH
-  local textH = Kit.textHeight("button") + math.floor(4 * m.s)
-    + 2 * Kit.textHeight("small") + Kit.textHeight("micro") + math.floor(8 * m.s)
-  local rowH = math.floor(10 * m.s) + textH + math.floor(8 * m.s) + togH
-    + m.btnH + math.floor(18 * m.s)
+  local rowH = math.max(m.btnH, Kit.tapMin())
+  local rowGap = math.floor(5 * m.s)
+  local pad = math.floor(12 * m.s)
   local listTop = cy
+  local ctx = { cartId = cartId, order = orderSort, count = #mods }
 
-  -- One continuous list: derive the rows that can touch the viewport before
-  -- entering the loop. Drawing was already culled, but scanning every
-  -- installed row to discover that defeats the point on a large mod library.
+  local openAt, openInfo
+  local bodyH = 0
+  for i, mod in ipairs(mods) do
+    if mod.id == imp._modOpen then
+      openAt = i
+      openInfo = mod.github and mod.github ~= "" and imp:_modUpdateInfo(mod.id)
+      bodyH = ModBox.body(imp, mod, openInfo, x + pad, 0, w - 2 * pad, m, ctx, false)
+        + math.floor(4 * m.s)
+      break
+    end
+  end
+  local stride = rowH + rowGap
+  local function rowTop(i)
+    return listTop + (i - 1) * stride + (openAt and i > openAt and bodyH or 0)
+  end
+
   local view = imp._tabRegionRect
   local viewTop = view and view.y or listTop
   local viewBot = view and (view.y + view.h) or (listTop + availH)
-  local stride = rowH + gap
+  if imp._modReveal then
+    imp._modReveal = nil
+    if openAt then
+      local top = rowTop(openAt)
+      local bottom = top + rowH + bodyH + rowGap
+      if top < viewTop or bottom - top > viewBot - viewTop then
+        imp._tabScrollBy = top - viewTop - rowGap
+      elseif bottom > viewBot then
+        imp._tabScrollBy = bottom - viewBot
+      end
+    end
+  end
+
   local first = math.max(1,
-    math.ceil((viewTop - rowH - listTop) / stride) + 1)
+    math.ceil((viewTop - rowH - bodyH - listTop) / stride) + 1)
   local last = math.min(#mods,
     math.floor((viewBot - listTop) / stride) + 1)
   for i = first, last do
     local mod = mods[i]
-    local ry = listTop + (i - 1) * (rowH + gap)
-    local rowKey = rowKeyFor(imp, "mod-row-", mod.id)
-    local isFullyDisabled = true
-    if mod.enabledByVersion then
-      for _, on in pairs(mod.enabledByVersion) do
-        if on then isFullyDisabled = false; break end
+    local ry = rowTop(i)
+    local open = i == openAt
+    local h = rowH + (open and bodyH or 0)
+    if ry < viewBot and ry + h > viewTop then
+      local hot = Kit.hover(x, ry, w, rowH)
+      if ModBox.isOn(mod) then
+        Kit.card(x, ry, w, h, hot)
+      else
+        Kit.card(x, ry, w, h, hot and "mutedHot" or "muted")
       end
-    else
-      isFullyDisabled = not mod.enabled
-    end
-
-    local hot = Kit.hover(x, ry, w, rowH)
-    if isFullyDisabled then
-      Kit.card(x, ry, w, rowH, hot and "mutedHot" or "muted")
-    else
-      Kit.card(x, ry, w, rowH, hot)
-    end
-    local pad = math.floor(12 * m.s)
-    local px, inner = x + pad, w - 2 * pad
-    local ly = ry + math.floor(10 * m.s)
-
-    local info = mod.github and mod.github ~= "" and imp:_modUpdateInfo(mod.id)
-    local gamesY = ry + math.floor(10 * m.s) + textH + math.floor(8 * m.s)
-    local summary
-    if mod.cartPin then
-      summary = mod.cartTogglable and (mod.enabled and Strings("In this cart: Enabled")
-        or Strings("In this cart: Disabled")) or Strings("Pinned, sealed:")
-    else
-      local count, names = 0, {}
-      for _, game in ipairs(gameTabs(imp)) do
-        if mod.enabledByVersion and mod.enabledByVersion[game.id] then
-          count = count + 1
-          names[#names + 1] = Strings(game.label)
+      local info = open and openInfo
+        or mod.github and mod.github ~= "" and imp:_modUpdateInfo(mod.id)
+      local name = mod.name
+      if orderSort then
+        name = orderNames[i]
+        if not name then
+          name = "#" .. i .. "  " .. tostring(mod.name)
+          orderNames[i] = name
         end
       end
-      summary = count == 0 and Strings("Enable for games")
-        or count <= 2 and Strings("Enabled for: %s", table.concat(names, ", "))
-        or Strings("Enabled for: %d games", count)
-    end
-    local selectorKey = "mod-games-" .. mod.id
-    btn(imp, px, gamesY, inner, togH, selectorKey, summary, {
-      font = "small", align = "left", trailingIcon = "chevron-right", enabled = not safeMode,
-      action = function()
-        if mod.cartPin then imp:_toggleMod(mod.id, nil, nil)
-        else imp._modGames = { id = mod.id, scroll = 0 } end
-      end,
-    })
-    local detailsY = gamesY + togH + math.floor(8 * m.s)
-    local detailsW = inner
-    if orderSort then
-      local canMove = not safeMode and cartId == nil
-      local mgap = math.floor(6 * m.s)
-      local upLabel, downLabel = Strings("Up"), Strings("Down")
-      local ob = imp._modOrderBtn
-      if not ob or ob.s ~= m.s or ob.up ~= upLabel or ob.down ~= downLabel then
-        ob = { s = m.s, up = upLabel, down = downLabel, keys = {},
-          w = math.max(Kit.textWidth("small", upLabel),
-            Kit.textWidth("small", downLabel)) + math.floor(24 * m.s) }
-        imp._modOrderBtn = ob
+      ModBox.head(imp, mod, info, tostring(name), i, x, ry, w, rowH, m, ctx, open)
+      if open then
+        ModBox.body(imp, mod, info, x + pad, ry + rowH + math.floor(2 * m.s),
+          w - 2 * pad, m, ctx, true)
       end
-      local keys = ob.keys[mod.id]
-      if not keys then
-        keys = { "mod-up-" .. mod.id, "mod-down-" .. mod.id }
-        ob.keys[mod.id] = keys
-      end
-      local mw = math.min(ob.w, math.floor((inner - 2 * mgap) / 4))
-      detailsW = inner - 2 * (mw + mgap)
-      local mx = px + detailsW + mgap
-      btn(imp, mx, detailsY, mw, m.btnH, keys[1], upLabel, {
-        font = "small", enabled = canMove and i > 1,
-        action = function() imp:_moveMod(mod.id, -1) end })
-      btn(imp, mx + mw + mgap, detailsY, mw, m.btnH, keys[2],
-        downLabel, { font = "small", enabled = canMove and i < #mods,
-          action = function() imp:_moveMod(mod.id, 1) end })
-    end
-    btn(imp, px, detailsY,
-      detailsW, m.btnH,
-      rowKey, Strings("Details"), { font = "small", icon = "folder",
-        action = function() imp._modActions = mod.id end,
-      })
-    local textW = inner
-    local shownName = mod.name
-    if orderSort then
-      shownName = orderNames[i]
-      if not shownName then
-        shownName = "#" .. i .. "  " .. tostring(mod.name)
-        orderNames[i] = shownName
-      end
-    end
-    Kit.text("button", Kit.ellipsize("button", shownName, textW - 16 * m.s), px, ly,
-      isFullyDisabled and PAL.muted or PAL.heading)
-    ly = ly + Kit.textHeight("button") + math.floor(4 * m.s)
-    local tags = (mod.badge or "MOD") .. (mod.targets and ("  /  " .. mod.targets) or "")
-    if mod.cartPin then tags = tags .. "  /  " .. Strings("PINNED") end
-    Kit.text("micro", Kit.ellipsize("micro", tags, textW), px, ly,
-      mod.experimental and PAL.yellow or PAL.muted)
-    ly = ly + Kit.textHeight("micro") + math.floor(4 * m.s)
-
-    -- version + status + update state
-    local statusText, statusCol = modStatusColor(mod.status)
-    local line = "v" .. tostring(mod.version or "?") .. "   " .. statusText
-    Kit.text("small", Kit.ellipsize("small", line, textW), px, ly, statusCol)
-    local lx = px + Kit.textWidth("small", line) + math.floor(12 * m.s)
-    if imp:_modInfoPending(mod.id) then
-      -- An inline spinner, because this row's release check is genuinely in
-      -- flight -- the list stays usable while it resolves.
-      Loader.dot(lx, ly, Kit.textHeight("small"))
-      Kit.text("small", Strings("Checking..."),
-        lx + Kit.textHeight("small") + math.floor(6 * m.s), ly, PAL.muted)
-    elseif info and info.status == "available" then
-      Kit.text("small", Kit.ellipsize("small", Strings("v%s available", tostring(info.latest)), math.max(0, px + inner - lx)),
-        lx, ly, PAL.yellow)
-    elseif info and info.status == "current" then
-      Kit.text("small", Kit.ellipsize("small", Strings("up to date"), math.max(0, px + inner - lx)), lx, ly, PAL.muted)
-    elseif info and info.status == "error" then
-      Kit.text("small", Kit.ellipsize("small", Strings("check failed"), math.max(0, px + inner - lx)), lx, ly, PAL.red)
-    end
-    ly = ly + Kit.textHeight("small") + math.floor(2 * m.s)
-
-    -- one line of description, or the download stats when we have them
-    -- (download count in green so popularity reads at a glance)
-    if info and info.downloads then
-      local d = info.dates
-      local dl = ModUpdate.downloadsLine(info.downloads.total)
-      local dates = ModUpdate.datesLine(d and d.first, d and d.latest)
-      local segs = {}
-      if dl then segs[#segs + 1] = { dl, PAL.green } end
-      if dates then
-        segs[#segs + 1] = { (dl and "  -  " or "") .. dates, PAL.detail }
-      end
-      segLine("small", segs, px, ly, textW)
-    elseif orderSort and mod.orderNote then
-      Kit.text("small", Kit.ellipsize("small", Strings(mod.orderNote), textW),
-        px, ly, mod.orderNoteOptional and PAL.detail or PAL.yellow)
-    elseif (mod.description or "") ~= "" then
-      Kit.text("small", Kit.ellipsize("small", mod.description, textW),
-        px, ly, PAL.detail)
     end
   end
 
-  local contentH = #mods * rowH + (#mods - 1) * gap
-  return (listTop + contentH + gap) - y
+  return (listTop + #mods * stride + bodyH + gap) - y
 end
 
 -- --------------------------------------------------------- importers panel
@@ -3240,253 +3609,7 @@ local function buildImportersPanel(imp, x, y, w, availH, m)
   return (cy - y)
 end
 
--- ---------------------------------------------------------- find mods panel
-
--- SKINS tab: pick the on-screen skin, import one, or open Skin Studio.
-local function buildSkinsPanelLegacy(imp, x, y, w, availH, m)
-  local skins = imp:_ensureSkins()
-  local active = imp:_activeSkin()
-  local gap = m.gap
-  local cy = y
-
-  local title = Strings("Skins/Borders")
-  local bh = m.btnH
-  local importLabel = imp:_skinsImportButtonLabel()
-  local importW = Kit.textWidth("small", importLabel) + math.floor(24 * m.s)
-  if Kit.textWidth("button", title) + importW + math.floor(24 * m.s) > w then
-    importLabel = Strings("Import")
-    importW = Kit.textWidth("small", importLabel) + math.floor(20 * m.s)
-  end
-  local place = Layout.rightCluster(x, w, math.floor(6 * m.s))
-  btn(imp, place(importW), cy, importW, bh, "skins-import", importLabel, {
-    kind = "accent", font = "small",
-    action = function() imp:chooseSkin() end })
-  Kit.text("button", Kit.ellipsize("button", title,
-    math.max(0, w - importW - math.floor(12 * m.s))), x,
-    cy + math.floor((bh - Kit.textHeight("button")) / 2), PAL.heading)
-  cy = cy + bh + math.floor(8 * m.s)
-
-  if imp._skinNotice then
-    cy = cy + Kit.textWrapped("small", imp._skinNotice.text, x, cy, w,
-      imp._skinNotice.ok and PAL.green or PAL.red, 2) + math.floor(8 * m.s)
-  end
-
-  local urlH = m.btnH
-  local addLabel = Strings("Add")
-  local addW = Kit.textWidth("small", addLabel) + math.floor(24 * m.s)
-  local pasteLabel = Strings("Paste")
-  local pasteW = Kit.textWidth("small", pasteLabel) + math.floor(20 * m.s)
-  if imp._skinFetch then
-    Loader.inline(x, cy, w, urlH,
-      Strings("Downloading %s...", tostring(imp._skinFetch.name or "")))
-  else
-    local urlPlace = Layout.rightCluster(x, w, math.floor(6 * m.s))
-    btn(imp, urlPlace(addW), cy, addW, urlH, "skins-url-add", addLabel, {
-      kind = "accent", font = "small",
-      action = function() imp:_addSkinFromUrl() end })
-    if w - addW - pasteW > math.floor(140 * m.s) then
-      btn(imp, urlPlace(pasteW), cy, pasteW, urlH, "skins-url-paste",
-        pasteLabel, {
-          font = "small", action = function() imp:_pasteSkinUrl() end })
-    end
-    local fieldW = math.max(0, urlPlace(0) - x - math.floor(6 * m.s))
-    textField(imp, x, cy, fieldW, urlH, "skins-url", imp.skinUrl or "",
-      Strings("Paste a skin link (.zip, .cfg, .deltaskin)"),
-      imp._skinUrlFocus == true,
-      function() imp:_toggleSkinUrlFocus() end)
-  end
-  cy = cy + urlH + math.floor(8 * m.s)
-
-  -- The Studio reflows to a touch-first canvas plus inspector on phones.
-  if imp.onOpenSkinStudio then
-    local label = Strings("Open Skin Studio")
-    local bw = math.min(w, Kit.textWidth("small", label) + math.floor(40 * m.s))
-    btn(imp, x, cy, bw, m.btnH, "skins-studio", label, {
-      kind = "accent", font = "small",
-      action = function()
-        -- the studio boots the game on Play, so hand it a real cartridge
-        imp.onOpenSkinStudio(imp.modScope or "red")
-      end })
-    local hint = Strings("Design bezels and button layouts, then test them.")
-    Kit.text("small", Kit.ellipsize("small", hint,
-      w - bw - math.floor(12 * m.s)), x + bw + math.floor(12 * m.s),
-      cy + math.floor((m.btnH - Kit.textHeight("small")) / 2), PAL.muted)
-    cy = cy + m.btnH + gap
-  end
-
-  Kit.caption(x, cy, Strings("INSTALLED"))
-  cy = cy + Kit.textHeight("small") + math.floor(6 * m.s)
-
-  -- Keep the actionable list below for detailed metadata and exports, but
-  -- lead with a visual picker: skins are much easier to recognize by their
-  -- bezel than by a folder name.  Cards use the same loaded art that the
-  -- runtime draws, so they cannot drift from the selected skin.
-  local previewGap = math.floor(8 * m.s)
-  local previewCols = w >= math.floor(420 * m.s) and 2 or 1
-  local previewW = (w - previewGap * (previewCols - 1)) / previewCols
-  local previewH = math.max(108 * m.s, Kit.tapMin() * 2)
-  local previewCount = #skins
-  for i, entry in ipairs(skins) do
-    local n = i - 1
-    local px = x + (n % previewCols) * (previewW + previewGap)
-    local py = cy + math.floor(n / previewCols) * (previewH + previewGap)
-    local key = "skin-preview-" .. entry.id
-    local selected = active == entry.id
-    local focused = Kit.focusable(key, px, py, previewW, previewH)
-    Kit.card(px, py, previewW, previewH, selected and "selected"
-      or (focused or Kit.hover(px, py, previewW, previewH)))
-    local pad = math.floor(8 * m.s)
-    local artH = math.floor(previewH * 0.60)
-    Theme.fillRounded(px + pad, py + pad, previewW - pad * 2, artH,
-      PAL.bg, 1, Theme.cardRadius() * 0.6)
-    local art = entry.preview
-    if art and art.getDimensions then
-      local iw, ih = art:getDimensions()
-      if iw > 0 and ih > 0 then
-        local scale = math.min((previewW - pad * 4) / iw, (artH - pad * 2) / ih)
-        love.graphics.setColor(1, 1, 1, 1)
-        love.graphics.draw(art, px + (previewW - iw * scale) * 0.5,
-          py + pad + (artH - ih * scale) * 0.5, 0, scale, scale)
-      end
-    else
-      Theme.strokeRounded(px + previewW * 0.23, py + pad + artH * 0.15,
-        previewW * 0.54, artH * 0.42, PAL.line, Theme.A.hairline, 1, 2)
-      Theme.fillRounded(px + previewW * 0.20, py + pad + artH * 0.64,
-        previewW * 0.22, artH * 0.17, PAL.steel, 0.75, 3)
-      Theme.fillRounded(px + previewW * 0.60, py + pad + artH * 0.61,
-        previewW * 0.12, artH * 0.22, PAL.steel, 0.75, artH * 0.11)
-      Theme.fillRounded(px + previewW * 0.75, py + pad + artH * 0.56,
-        previewW * 0.12, artH * 0.22, PAL.steel, 0.75, artH * 0.11)
-    end
-    Kit.text("mono", Kit.ellipsize("mono", entry.id, previewW - pad * 2),
-      px + pad, py + pad + artH + math.floor(5 * m.s),
-      selected and PAL.green or PAL.heading)
-    if selected then
-      Kit.text("micro", Strings("IN USE"), px + pad,
-        py + previewH - pad - Kit.textHeight("micro"), PAL.green)
-    end
-    if Kit.press(px, py, previewW, previewH) or Kit._activateId == key then
-      queueAction(imp, key, function() imp:_useSkin(entry.id) end)
-    end
-  end
-  if previewCount > 0 then
-    cy = cy + math.ceil(previewCount / previewCols) * previewH
-      + math.max(0, math.ceil(previewCount / previewCols) - 1) * previewGap
-      + gap
-  end
-
-  local rowH = math.max(Kit.tapMin(), math.floor(44 * m.s))
-  imp._skinGear = imp._skinGear
-    or love.graphics.newImage("assets/launcher/gear.png")
-
-  -- The row itself is "use this skin"; the gear beside it configures that
-  -- entry -- the built-in pad opens the drag-a-button layout editor, a skin
-  -- opens the studio, so neither lands on a screen that cannot edit it.
-  local function skinRow(key, id, title, detail, selected, configure, format)
-    local gearW = configure and rowH or 0
-    local rowW = w - (gearW > 0 and (gearW + math.floor(6 * m.s)) or 0)
-    local ink = rowHit(imp, x, cy, rowW, rowH, selected, key,
-      function() imp:_useSkin(id) end)
-    local tagW = selected
-      and (Kit.textWidth("small", Strings("IN USE")) + math.floor(20 * m.s))
-      or math.floor(12 * m.s)
-    local badge = format and SKIN_FORMAT_LABEL[format] or nil
-    local badgeW = 0
-    if badge then
-      badgeW = Kit.textWidth("micro", badge) + math.floor(16 * m.s)
-      local badgeH = math.floor(16 * m.s)
-      Kit.tag(x + rowW - tagW - badgeW - math.floor(12 * m.s),
-        cy + (rowH - badgeH) / 2, badgeW, badgeH, badge,
-        format == "native" and PAL.green or PAL.blue)
-      badgeW = badgeW + math.floor(10 * m.s)
-    end
-    local textW = math.max(0, rowW - math.floor(24 * m.s) - tagW - badgeW)
-    local tx = x + math.floor(12 * m.s)
-    local ty = cy + math.floor(7 * m.s)
-    Kit.text("mono", Kit.ellipsize("mono", title, textW), tx, ty,
-      ink or PAL.heading)
-    Kit.text("small", Kit.ellipsize("small", detail, textW),
-      tx, ty + Kit.textHeight("mono"), ink or PAL.muted)
-    if selected then
-      Kit.textRight("small", Strings("IN USE"), x + rowW - math.floor(12 * m.s),
-        cy + math.floor((rowH - Kit.textHeight("small")) / 2), ink or PAL.green)
-    end
-    if configure then
-      btn(imp, x + w - gearW, cy, gearW, gearW, key .. "-cfg", "", {
-        face = "invert", image = imp._skinGear, action = configure })
-    end
-    cy = cy + rowH + math.floor(4 * m.s)
-  end
-
-  local entries = { false }
-  for _, entry in ipairs(skins) do entries[#entries + 1] = entry end
-
-  local TouchSkin = require("src.core.TouchSkin")
-  local hint = Strings(
-    "You can also drop a skin .zip or .deltaskin on this window, or put a folder in %s/ of your save directory. RetroArch overlay .cfg files and Delta skins work as-is.",
-    TouchSkin.USER_ROOT)
-  local hintH = Kit.wrapHeight("small", hint, w, 3)
-  local importH = math.floor(10 * m.s) + hintH
-
-  local rowGap = math.floor(4 * m.s)
-  local pagerH = math.max(Kit.tapMin(), math.floor(30 * m.s))
-  local listTop = cy
-  local listH = availH - (cy - y) - importH
-  local perPage = Kit.rowsThatFit(listH, rowH, rowGap, MIN_SKIN_ROWS, 20)
-  if #entries > perPage then
-    perPage = Kit.rowsThatFit(listH - pagerH - gap, rowH, rowGap,
-      MIN_SKIN_ROWS, 20)
-  end
-  local first, last, cur, pages = Kit.pageBounds(page(imp, "skins"),
-    #entries, perPage)
-  setPage(imp, "skins", cur)
-  setPage(imp, "skins",
-    Kit.wheelPage(x, listTop, w, listH, cur, #entries, perPage))
-
-  for i = first, last do
-    local entry = entries[i]
-    if not entry then
-      skinRow("skin-none", nil, Strings("Built-in pad"),
-        Strings("The default on-screen buttons."), active == nil,
-        imp.onEditTouchControls and function()
-          imp.onEditTouchControls(imp.modScope or "red")
-        end or nil)
-    else
-      local bits = {}
-      bits[#bits + 1] = entry.source == "user" and Strings("installed")
-        or Strings("bundled")
-      if entry.controls > 0 then
-        bits[#bits + 1] = entry.controls .. " " .. Strings("buttons")
-      else
-        bits[#bits + 1] = Strings("bezel only")
-      end
-      if entry.pages > 1 then
-        bits[#bits + 1] = entry.pages .. " " .. Strings("pages")
-      end
-      if entry.screen then bits[#bits + 1] = Strings("screen cutout") end
-      local configure = function() imp._skinActions = { id = entry.id } end
-      skinRow("skin-" .. entry.id, entry.id, entry.id,
-        table.concat(bits, "  \194\183  "), active == entry.id, configure,
-        entry.format)
-    end
-  end
-
-  if #skins == 0 then
-    Kit.emptyBox(x, cy, w, math.floor(72 * m.s),
-      Strings("No skins installed yet."))
-    cy = cy + math.floor(72 * m.s) + gap
-  end
-
-  if pages > 1 then
-    setPage(imp, "skins",
-      Kit.pager(x, cy, w, cur, #entries, perPage, "skins"))
-    cy = cy + pagerH + gap
-  end
-
-  cy = cy + math.floor(10 * m.s)
-  Kit.textWrapped("small", hint, x, cy, w, PAL.muted, 3)
-  return cy + hintH - y
-end
+-- -------------------------------------------------------------- skins panel
 
 -- The launcher is the short path: bring a skin in, see what is enabled, or
 -- turn skin use off.  Browsing, pagination and per-skin editing/export live
@@ -3726,13 +3849,15 @@ local function buildFindPanel(imp, x, y, w, availH, m)
   end
 
   local sortKey = currentSort(imp, "find")
+  local pinFeatured = imp._modSortDefault == true
+  local cacheKey = pinFeatured and (sortKey .. "+featured") or sortKey
 
   -- Same caching rule as the MODS tab: the comparator allocates, so only
   -- re-sort when the inputs actually change.
   local statsSort = sortKey ~= "name"
   local rev = statsSort and (imp._findStatsRev or 0) or 0
   local fcache = imp._findSortCache
-  if sortCacheOk(fcache, rows, sortKey, rev, imp._findStatsPending ~= nil) then
+  if sortCacheOk(fcache, rows, cacheKey, rev, imp._findStatsPending ~= nil) then
     rows = fcache.list
   else
     local scratch = imp._findSortScratch or {}
@@ -3752,7 +3877,8 @@ local function buildFindPanel(imp, x, y, w, availH, m)
     sortAsc = sortKey == "name"
     table.sort(scratch, decCompare)
     local sorted = undecorate(scratch, n)
-    imp._findSortCache = { src = rows, key = sortKey, rev = rev,
+    if pinFeatured then sorted = require("src.mods.ModIndex").pinFeatured(sorted) end
+    imp._findSortCache = { src = rows, key = cacheKey, rev = rev,
       at = Kit.time, list = sorted }
     rows = sorted
   end
@@ -3793,6 +3919,10 @@ local function buildFindPanel(imp, x, y, w, availH, m)
     -- green check when the mod is already installed.
     local hot = Kit.hover(x, ry, w, rowH)
     Kit.card(x, ry, w, rowH, hot)
+    if entry.featured then
+      Theme.strokeRounded(x, ry, w, rowH, PAL.railGold, 1,
+        math.max(2, math.floor(2 * m.s)), Theme.radius())
+    end
     local pad = math.floor(12 * m.s)
     local px, inner = x + pad, w - 2 * pad
     local ly = ry + math.floor(8 * m.s)
@@ -3892,6 +4022,15 @@ local function buildFindPanel(imp, x, y, w, availH, m)
       Loader.dot(bx + sw, by2, dh)
       Kit.text("small", Strings("Checking..."),
         bx + sw + dh + math.floor(6 * m.s), by2, PAL.muted)
+    end
+    if entry.featured then
+      local label = Strings("FEATURED")
+      local fh = Kit.textHeight("micro") + math.floor(4 * m.s)
+      local fw = Kit.textWidth("micro", label) + math.floor(14 * m.s)
+      local fx, fy = x + math.floor(10 * m.s), ry - math.floor(fh / 2)
+      Theme.fillRounded(fx, fy, fw, fh, PAL.railGold, 1, math.floor(fh / 2))
+      Kit.textCenterBold("micro", label, fx,
+        fy + (fh - Kit.textHeight("micro")) / 2, fw, PAL.inverse)
     end
   end
 
@@ -4297,40 +4436,6 @@ local function buildSavePicker(imp, m)
   })
   btn(imp, x + (w + gap) / 2, fy, (w - gap) / 2, m.btnH, "picker-save-done", Strings("Done"), {
     font = "small", action = function() imp._savePicker = nil end,
-  })
-end
-
-local function buildModGamesPicker(imp, m)
-  local state, mod = imp._modGames, nil
-  for _, entry in ipairs(imp.mods or {}) do if entry.id == state.id then mod = entry break end end
-  if not mod then imp._modGames = nil return end
-  local rowH = m.btnH + math.floor(12 * m.s)
-  local x, y, w, h, at, maxAt, fy, gap = pickerFrame(imp, m, state, "_modGames",
-    Strings("Enable for games"), #gameTabs(imp), rowH)
-  local py = Kit.scrollBegin(x, y, w, h, at, maxAt)
-  local rw = w - Kit.scrollGutter(m.s)
-  for i, game in ipairs(gameTabs(imp)) do
-    local ry = py + (i - 1) * (rowH + gap)
-    local on = mod.enabledByVersion and mod.enabledByVersion[game.id] == true
-    local key = "_modGames-row-" .. i
-    btn(imp, x, ry, rw, rowH, key, "", {
-      face = "tab", enabled = not imp.safeMode,
-      action = function() imp:_toggleMod(mod.id, nil, game.id) end,
-    })
-    local sw = math.floor(10 * m.s)
-    Theme.fillRounded(x + gap, ry + (rowH - sw) / 2, sw, sw, game.color, 1, 2)
-    Kit.text("button", Kit.ellipsize("button", Strings(game.label), rw - rowH - sw - 3 * gap),
-      x + 2 * gap + sw, ry + (rowH - Kit.textHeight("button")) / 2, PAL.text)
-    local box = math.floor(22 * m.s)
-    local bx, by = x + rw - gap - box, ry + (rowH - box) / 2
-    Theme.strokeRounded(bx, by, box, box, on and PAL.green or PAL.line, 0.8, 1, 4)
-    if on then
-      require("src.ui.kit.Icons").draw("check", bx + 2, by + 2, box - 4, PAL.green)
-    end
-  end
-  Kit.scrollEnd(x, y, w, h, at, maxAt, PAL.surface)
-  btn(imp, x, fy, w, m.btnH, "picker-games-done", Strings("Done"), {
-    action = function() imp._modGames = nil end,
   })
 end
 
@@ -4836,6 +4941,7 @@ local function buildSortModal(imp, m)
       kind = (cur == key) and "primary" or "ghost", font = "small",
       action = function()
         imp.modSort = key
+        imp._modSortDefault = false
         imp._sortPopup = nil
         pcall(function()
           local SaveData = require("src.core.SaveData")
@@ -4919,14 +5025,34 @@ local function buildGameModal(imp, m)
   local _, rw, mark, done = open()
   local chrome = headerChrome(imp)
   local colW = math.floor((rw - (cols - 1) * gap) / cols)
+  local betaW = Kit.textWidth("micro", "BETA")
+  local tagW, margin = math.floor(betaW + 16 * m.s), math.floor(10 * m.s)
+  local tagH = Kit.textHeight("micro") + math.floor(6 * m.s)
+  local textX = btnH + math.floor(4 * m.s)
+  local stacked, rise = false, 0
+  for _, g in ipairs(tabs) do
+    if (GameVersion.info(g.id) or {}).beta and Kit.textWidth("small", Strings(g.label)) > colW - margin - tagW - textX - 6 * m.s then
+      stacked, tagW, tagH = true, math.floor(betaW + 10 * m.s), Kit.textHeight("micro")
+      rise = tagH / 2 + m.s
+      break
+    end
+  end
   for i, g in ipairs(tabs) do
     local bx = px + pad + ((i - 1) % cols) * (colW + gap)
     local id = "gamepop-" .. g.id
-    btn(imp, bx, mark(id, math.floor((i - 1) / cols) * (btnH + gap), btnH), colW, btnH, id,
-      Strings(g.label), {
+    local by = mark(id, math.floor((i - 1) / cols) * (btnH + gap), btnH)
+    local beta = (GameVersion.info(g.id) or {}).beta
+    btn(imp, bx, by, colW, btnH, id, Strings(g.label), {
+        labelRise = beta and rise or nil,
         face = "tab", font = "small", letter = g.letter, color = g.color,
         active = imp.tab == g.id,
         action = chrome.tab[g.id] })
+    if beta then
+      local tagX, tagY = bx + colW - tagW - margin, by + (btnH - tagH) / 2
+      if stacked then tagX, tagY = bx + textX, by + btnH / 2 + Kit.textHeight("small") / 2 - rise + m.s end
+      Kit.tag(tagX, tagY, tagW, tagH, "BETA",
+        imp.tab == g.id and PAL.inverse or PAL.yellow, { bold = true })
+    end
   end
   done()
   btn(imp, px + pad, footY, pw - 2 * pad, btnH, "gamepop-close",
@@ -5200,7 +5326,10 @@ end
 local function findGameOptions(imp)
   local out = { { key = nil, label = Strings("All games") } }
   local seen = {}
-  local games = SecretGames.order(imp)
+  local games = {}
+  for _, game in ipairs(gameTabs(imp, true)) do
+    games[#games + 1] = game.id
+  end
   for _, version in ipairs(games) do
     local gen = GameVersion.generation(version)
     if gen and not seen[gen] then
@@ -5417,134 +5546,6 @@ local function buildSkinActionsModal(imp, m)
       action = function() imp._skinActions = nil end })
 end
 
-local function buildModActionsModal(imp, m)
-  local mod
-  for _, mm in ipairs(imp.mods or {}) do
-    if mm.id == imp._modActions then mod = mm break end
-  end
-  if not mod then imp._modActions = nil return end
-  local hasGit = mod.github and mod.github ~= ""
-  local depSpecs = mod.dependencySpecs or (mod.manifest and mod.manifest.dependencySpecs)
-  local optSpecs = mod.manifest and mod.manifest.optionalSpecs
-  local hasDeps = (depSpecs and #depSpecs > 0) or (optSpecs and #optSpecs > 0)
-  local imports = mod.imports or mod.requiredImports
-  local hasImports = imports and #imports > 0
-  local info = hasGit and imp:_modUpdateInfo(mod.id)
-  local pad = math.floor(18 * m.s)
-  local w = math.floor(440 * m.s)
-  local gap = math.floor(8 * m.s)
-  local cartOn = imp.modCartPlan and imp:modCartPlan() or nil
-  local canOrder = not imp.safeMode and cartOn == nil and #(imp.mods or {}) > 1
-  local nBtns = (hasGit and 2 or 0) + (hasDeps and 1 or 0)
-    + (hasImports and 1 or 0) + 2 + (canOrder and 2 or 0)
-  local px, py, pw, footY, open = modalFrame(imp, m, "_modActions", w, pad,
-    Kit.textHeight("button") + math.floor(4 * m.s) + Kit.textHeight("small") + math.floor(12 * m.s),
-    (nBtns - 1) * (m.btnH + gap) - gap, m.btnH, gap)
-  local cy = py + pad
-  Kit.text("button", Kit.ellipsize("button", mod.name, pw - 2 * pad),
-    px + pad, cy, PAL.heading)
-  cy = cy + Kit.textHeight("button") + math.floor(4 * m.s)
-  local statusText, statusCol = modStatusColor(mod.status)
-  local line = "v" .. tostring(mod.version or "?") .. "   " .. statusText
-  if info and info.status == "available" then
-    line = line .. "   " .. Strings("v%s available", tostring(info.latest))
-  elseif info and info.status == "current" then
-    line = line .. "   " .. Strings("up to date")
-  end
-  Kit.text("small", Kit.ellipsize("small", line, pw - 2 * pad),
-    px + pad, cy, statusCol)
-  local top, rw, mark, done = open()
-  cy = top
-  local function row(key)
-    return mark(key, cy - top, m.btnH)
-  end
-  local id = mod.id
-  if canOrder then
-    local mine = tonumber(mod.loadRank) or math.huge
-    local at, n = 1, #(imp.mods or {})
-    for _, mm in ipairs(imp.mods or {}) do
-      local r = tonumber(mm.loadRank) or math.huge
-      if mm.id ~= id and (r < mine or (r == mine and mm.id < id)) then
-        at = at + 1
-      end
-    end
-    local half = math.floor((rw - gap) / 2)
-    local moves = {
-      { "modact-up", Strings("Move up"), -1, at and at > 1 },
-      { "modact-down", Strings("Move down"), 1, at and at < n },
-      { "modact-top", Strings("Move to top"), -math.huge, at and at > 1 },
-      { "modact-bottom", Strings("Move to bottom"), math.huge, at and at < n },
-    }
-    for k, mv in ipairs(moves) do
-      local bx = px + pad + ((k % 2 == 0) and (half + gap) or 0)
-      local delta = mv[3]
-      btn(imp, bx, row(mv[1]), half, m.btnH, mv[1], mv[2], {
-        font = "small", enabled = mv[4] == true,
-        action = function() imp:_moveMod(id, delta) end })
-      if k % 2 == 0 then cy = cy + m.btnH + gap end
-    end
-  end
-  if hasGit then
-    local updLabel, updKind = Strings("Check for updates"), "ghost"
-    if info and info.status == "available" then
-      updLabel, updKind = Strings("Update"), "warn"
-    elseif info and info.status == "current" then
-      updLabel = Strings("Check again")
-    end
-    btn(imp, px + pad, row("modact-upd"), rw, m.btnH, "modact-upd", updLabel, {
-      kind = updKind, font = "small",
-      action = function() imp:_modGithubAction(id, "update") end })
-    cy = cy + m.btnH + gap
-    btn(imp, px + pad, row("modact-ver"), rw, m.btnH, "modact-ver",
-      Strings("Versions"), { kind = "accent", font = "small",
-        action = function() imp:_modGithubAction(id, "versions") end })
-    cy = cy + m.btnH + gap
-  end
-  if hasDeps then
-    btn(imp, px + pad, row("modact-deps"), rw, m.btnH, "modact-deps",
-      Strings("Check dependencies"), {
-        kind = "accent", font = "small",
-        action = function()
-          local LauncherMods = require("src.mods.LauncherMods")
-          local depCheck = LauncherMods.checkDependencies(mod.manifest or mod)
-          if depCheck then
-            imp._modDepResolver = depCheck
-          end
-          imp._modActions = nil
-        end })
-    cy = cy + m.btnH + gap
-  end
-  if hasImports then
-    local missing = tonumber(mod.missingRequiredImports) or 0
-    local optMissing = tonumber(mod.missingOptionalImports) or 0
-    local label = missing > 0
-      and Strings("Imported files (%d required)", missing)
-      or (optMissing > 0 and Strings("Imported files (%d optional)", optMissing)
-      or Strings("Imported files"))
-    btn(imp, px + pad, row("modact-imports"), rw, m.btnH, "modact-imports",
-      label, { kind = missing > 0 and "warn" or "accent", font = "small",
-        action = function()
-          imp._modImports = id
-          imp._modActions = nil
-        end })
-    cy = cy + m.btnH + gap
-  end
-  local armed = deleteArmed(imp, "mod", id, nil)
-  btn(imp, px + pad, row("modact-del"), rw, m.btnH, "modact-del",
-    DELETE_LABEL(armed), {
-      kind = "danger", font = "small", keepArm = true,
-      action = function()
-        imp:pressDelete("mod", id, nil, function()
-          imp:_deleteMod(id)
-          imp._modActions = nil
-        end)
-      end })
-  done()
-  btn(imp, px + pad, footY, pw - 2 * pad, m.btnH, "modact-close",
-    Strings("Close"), { font = "small",
-      action = function() imp._modActions = nil end })
-end
-
 -- Imported files declared by one installed mod.  The engine picks, validates,
 -- canonicalizes and copies; this surface never exposes a host path to mod code.
 local function buildRequiredImportsModal(imp, m)
@@ -5568,12 +5569,13 @@ local function buildRequiredImportsModal(imp, m)
   end
   local noticeW = LauncherView.modalTextW(m, w, pad)
   local noticeH = noticeText and Kit.wrapHeight("small", noticeText, noticeW, 2) or 0
+  local hasDeps = LauncherView.modHasDeps(mod)
   local rowH = math.max(math.floor(70 * m.s), m.btnH)
   local perPage = math.min(4, math.max(1, #imports))
   local pagerH = #imports > perPage and math.max(Kit.tapMin(), math.floor(30 * m.s)) or 0
   local px, py, pw, footY, open = modalFrame(imp, m, "_modImports", w, pad,
     Kit.textHeight("button") + math.floor(4 * m.s) + Kit.textHeight("small") + math.floor(12 * m.s),
-    noticeH + (noticeH > 0 and gap or 0)
+    noticeH + (noticeH > 0 and gap or 0) + (hasDeps and m.btnH + gap or 0)
       + perPage * rowH + math.max(0, perPage - 1) * gap
       + (pagerH > 0 and (gap + pagerH) or 0), m.btnH, gap)
   local cy = py + pad
@@ -5587,6 +5589,17 @@ local function buildRequiredImportsModal(imp, m)
   if noticeText then
     cy = cy + Kit.textWrapped("small", noticeText, px + pad, cy,
       noticeW, PAL.red, 2) + gap
+  end
+
+  if hasDeps then
+    mark("req-mods", cy - top, m.btnH)
+    btn(imp, px + pad, cy, rw, m.btnH, "req-mods", Strings("Required mods"), {
+      font = "small", icon = "puzzle", trailingIcon = "chevron-right",
+      action = function()
+        imp._modImports = nil
+        LauncherView.openModDeps(imp, mod)
+      end })
+    cy = cy + m.btnH + gap
   end
 
   local pageKey = "required-imports-" .. mod.id
@@ -6781,8 +6794,8 @@ local MODAL_KEYS = {
   "_modVersions", "_modDepResolver", "_modImports", "_singleProfileActions",
   "_profilesPopup", "_modHeaderActionsPopup", "_sortPopup", "_gamePopup",
   "_cartPopup", "_modScopePopup", "_filterPopup", "_indexManage",
-  "_syncModal", "_pcPicker", "_tradeModal", "_skinActions", "_modActions",
-  "_findEntry", "_gameManage", "_saveExport", "_savePicker", "_modGames",
+  "_syncModal", "_pcPicker", "_tradeModal", "_skinActions",
+  "_findEntry", "_gameManage", "_saveExport", "_savePicker",
   "_pinModal", "_invitePicker", "_secretPopup", "_idSyncResult",
 }
 
@@ -6797,10 +6810,10 @@ local function modalUp(imp)
     or imp._findDetails or imp._modVersions or imp._modDepResolver or imp._sortPopup
     or imp._filterPopup or imp._modScopePopup or imp._indexManage
     or imp._gamePopup or imp._cartPopup or imp._cartSave
-    or imp._modActions or imp._modImports or imp._skinActions or imp._syncModal
+    or imp._modImports or imp._skinActions or imp._syncModal
     or imp._modHeaderActionsPopup or imp._profilesPopup or imp._singleProfileActions or imp._profileSavePrompt
     or imp._profileRenamePrompt or imp._findEntry or imp._gameManage
-    or imp._saveExport or imp._savePicker or imp._modGames
+    or imp._saveExport or imp._savePicker
     or imp._tradeModal or imp._bugModal or imp._pcPicker
     or imp._pinModal or imp._invitePicker or imp._secretPopup
     or imp._idSyncResult) ~= nil
@@ -7007,12 +7020,10 @@ local function buildModals(imp, m)
     return require("src.import.online.InvitePicker").draw(imp, m) == true
   end
   if imp._skinActions then buildSkinActionsModal(imp, m) return true end
-  if imp._modActions then buildModActionsModal(imp, m) return true end
   if imp._findEntry then buildFindEntryModal(imp, m) return true end
   if imp._gameManage then buildGameManageModal(imp, m) return true end
   if imp._saveExport then buildSaveExport(imp, m) return true end
   if imp._savePicker then buildSavePicker(imp, m) return true end
-  if imp._modGames then buildModGamesPicker(imp, m) return true end
   return false
 end
 
@@ -7121,6 +7132,7 @@ local function drawTabLayer(imp, tabId, x, contentY, w, viewH, availH, m, dx)
   contentH = footY - py + trustH
   imp._tabContentH[tabId] = contentH
   imp._tabScrollMax[tabId] = Kit.scrollExtent(contentH, viewH)
+  at, imp._tabScrollBy = at + (imp._tabScrollBy or 0), nil
   local focus = Kit.focusId
   if dx == 0 and Kit._ringShown and focus and focus ~= imp._tabRevealFor then
     for i = navFirst + 1, Kit._navN or 0 do

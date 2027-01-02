@@ -3008,6 +3008,8 @@ do
   press("a")
   eq(og.save.options.voidFill, "black", "A cycles VOID FILL to BLACK")
   press("a")
+  eq(og.save.options.voidFill, "fade", "A cycles VOID FILL to FADE")
+  press("a")
   eq(og.save.options.voidFill, "trees", "VOID FILL wraps back to TREES")
   check(seek("videoMode"), "cursor reaches VIDEO MODE")
   press("a")
@@ -3210,8 +3212,6 @@ do
   end
 end
 end
-
--- ================= BUGS.md batch: give-item =================
 
 -- ================= BUGS.md batch: give-item =================
 do
@@ -3559,8 +3559,6 @@ end
 end
 
 -- ================= BUGS.md batch: party-icons =================
-
--- ================= BUGS.md batch: party-icons =================
 do
 -- ---------------------------------------------------------------- party icons
 -- menu_icons.asm dex mapping survives the 16x32 two-frame sheet rebuild
@@ -3752,7 +3750,7 @@ local LEAKS_SAVE_SLOT_STATE = {
   ["tests/gen2_save_export_test.lua"] = true,
 }
 runSuites(orderedGlob(
-  "tests/gen2_*.lua tests/crystal_*.lua tests/rom_lz3_test.lua", {
+  "tests/gen2_*_test.lua tests/crystal_*_test.lua tests/rom_lz3_test.lua", {
   "tests/rom_lz3_test.lua",
   "tests/gen2_world_test.lua",
   "tests/gen2_audio_test.lua",
@@ -3878,7 +3876,7 @@ runSuites(orderedGlob(
   -- which failures suppress the attack animation, and the Rollout /
   -- EFFECT_RAMPAGE lock-ins.  ROM-free like the rest of this block.
   "tests/gen2_battle_lockin_test.lua",
-  -- Crystal rides the same glob: crystal_*.lua and the gen2_crystal_* files.
+  -- Crystal runs alongside the gen2_crystal_* tests.
   "tests/crystal_import_test.lua",
   "tests/crystal_world_test.lua",
   "tests/gen2_crystal_anim_test.lua",

@@ -103,6 +103,15 @@ withLove(love_stub.filesystem, function()
   end)
 end)
 
+-- docs/updater.md: installed 0.4.21 apps report shell 3 and host "love"
+do
+  local v = require(VERSION_KEY)
+  local next = { name = "gen1recomp-0.4.23.love", engine = "0.4.23",
+    minShell = v.minShell, payloadHost = v.payloadHost }
+  eq(Boot.select({ next }, "0.4.21", 3, "love"), next.name,
+    "an installed 0.4.21 app runs this build as an in-place update")
+end
+
 -- overlay shadowing protection: when a base package is upgraded, an older or
 -- equal payload in updates/ must never be chosen and must be queued for deletion
 do

@@ -14,7 +14,7 @@ local tables = {}
 local function put(version, path, value)
   tables[GameVersion.cachePrefix(version) .. path] = Serializer.encode(value)
 end
-for _, version in ipairs(GameVersion.ORDER) do
+for _, version in ipairs(GameVersion.standardOrder()) do
   if GameVersion.generation(version) == 3 then
     put(version, "data/generated/gba/pokemon/names.lua", { [25] = "PIKACHU" })
     put(version, "data/generated/gba/pokemon/national.lua", { toNational = { [25] = 25 }, toSpecies = { [25] = 25 } })
@@ -61,7 +61,7 @@ local function fixture(version)
     otSecretId = 92, moves = { generation == 3 and { move = 84, pp = 17 } or "THUNDERSHOCK" },
     dvs = { attack = 7, defense = 3, speed = 9, special = 4 },
     opaque = { raw = "\000\255\127", unknown = { [7] = "keep" } } }
-  if generation == 3 then mon.heldItem = 139 end
+  if generation == 3 then mon.heldItem, mon.metGame = 139, GameVersion.gameCode(version) end
   local save = { version = version, generation = generation, party = { Store.copy(mon) },
     money = 19374, unknown = { keep = true }, rawImport = "original-template" }
   if generation == 3 then
@@ -70,7 +70,7 @@ local function fixture(version)
   return save, mon, { where = "box", box = 1, index = generation == 3 and 4 or 1 }
 end
 
-for _, version in ipairs(GameVersion.ORDER) do
+for _, version in ipairs(GameVersion.standardOrder()) do
   local fs, files = filesystem()
   local save, mon, ref = fixture(version)
   local source = { version = version, slotId = "slot1", path = "saves/" .. version .. "/slot1.lua" }

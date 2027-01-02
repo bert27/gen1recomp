@@ -3,6 +3,7 @@
 -- surfing, Cut trees, trainer sight lines, and dispatches interactions to
 -- map scripts (data/scripts/), marts, nurses or extracted text.
 
+local VoidFade = require("src.render.VoidFade")
 local Assets = require("src.render.Assets")
 local Camera = require("src.render.Camera")
 local PixelCanvas = require("src.render.PixelCanvas")
@@ -351,6 +352,7 @@ end
 function OverworldState._setGameForTest(g) Game = g end
 
 function OverworldState:exit()
+  self.voidFade = nil
   self.map = nil
   self.neighbors = nil
 end
@@ -358,6 +360,7 @@ end
 function OverworldState:enter(mapId, x, y, facing, opts)
   Game = require("src.core.Game")
   Game.overworld = self
+  self.voidFade = {}
   Collision.load(Game.data) -- tile-pair (elevation) collisions
   Encounter.load(Game.data) -- constants.encounterBuckets
   mapScripts = require("data.scripts.init")
@@ -1477,13 +1480,13 @@ function OverworldState:pushBattle(battle, trainerNpc)
 end
 
 -- engine/battle/battle_transitions.asm:28
-function OverworldState:oamCulled(e)
-  if self.battleOamKeep == nil then return OverworldState.spriteOutOfView(self, e) end
+function OverworldState:oamCulled(e, vw, vh)
+  if self.battleOamKeep == nil then return OverworldState.spriteOutOfView(self, e, vw, vh) end
   return e ~= self.player and e ~= self.battleOamKeep
 end
 
 -- engine/overworld/movement.asm:489-509
-function OverworldState:spriteOutOfView(e)
+function OverworldState:spriteOutOfView(e, vw, vh)
   local p = self.player
   if e == p or not (p and p.cellX and e.cellX) then return false end
   if GameVersion.generation() ~= 1 then return false end
@@ -1491,9 +1494,11 @@ function OverworldState:spriteOutOfView(e)
   for _, mv in ipairs(self.scriptMoves or {}) do
     if mv.entity == e then return false end
   end
-  local r = Game and Game.renderer
-  local vw, vh = 160, 144
-  if r and r.worldViewSize then vw, vh = r:worldViewSize() end
+  if not (vw and vh) then
+    local r = Game and Game.renderer
+    vw, vh = 160, 144
+    if r and r.worldViewSize then vw, vh = r:worldViewSize() end
+  end
   if vw > 160 or vh > 144 then return false end
   local x = e.moving and e.targetX or e.cellX
   local y = e.moving and e.targetY or e.cellY
@@ -1606,7 +1611,23 @@ function OverworldState:updateParallel()
   for _, runner in ipairs(pool) do runner:update() end
 end
 
+function OverworldState:scriptedMovement(allowHop)
+  return self.runner:isRunning() or self._modScriptLock
+    or (#self.scriptMoves > 0 and not (allowHop and self.player.ledgeHop and #self.scriptMoves == 1))
+    or (not allowHop and (self.hopLand or 0) > 0)
+    or self.engaging or self.emote or self.teleportOut
+    or self.flyAnim or self.flyArrive or self.spinArrive
+    or self.holeFall or self.holeArrive
+    or self.cutAnim
+    or (self.dustAnim and self.dustAnim.boulder)
+end
+
+function OverworldState:inputBlocked(allowHop)
+  return self.transitioning or self.player.inputLocked or self:scriptedMovement(allowHop)
+end
+
 function OverworldState:update(dt)
+  if self.voidFade then VoidFade.tick(self.voidFade) end
   if self._modScriptLock then
     self._modScriptLock:isRunning()
   end
@@ -1854,9 +1875,15 @@ function OverworldState:update(dt)
     return
   end
 
+  local wanderW, wanderH
   for _, npc in ipairs(self.npcs) do
+    if npc.wanders and not wanderW then
+      local r = Game and Game.renderer
+      wanderW, wanderH = 160, 144
+      if r and r.worldViewSize then wanderW, wanderH = r:worldViewSize() end
+    end
     -- engine/overworld/movement.asm:130
-    if not (npc.wanders and self:spriteOutOfView(npc)) then
+    if not (npc.wanders and self:spriteOutOfView(npc, wanderW, wanderH)) then
       npc:update(self.map, self.entities)
     end
   end
@@ -1874,28 +1901,14 @@ function OverworldState:update(dt)
   -- one frame of handleInput can sneak through -- holding UP during the
   -- escort then walks an extra tile before PlayerEntryMovementRLE, and
   -- the player lands on desk Oak.
-  local scripted = self.runner:isRunning() or #self.scriptMoves > 0
-                   or self._modScriptLock
-                   or (self.hopLand or 0) > 0
-                   or self.engaging or self.emote or self.teleportOut
-                   or self.flyAnim or self.flyArrive or self.spinArrive
-                   or self.holeFall or self.holeArrive
-                   or self.cutAnim
-                   or (self.dustAnim and self.dustAnim.boulder)
+  local scripted = self:scriptedMovement()
   if not scripted and not self.transitioning then
     self:checkTrainerSight()
     -- CheckFightingMapTrainers (home/trainers.asm) zeroes hJoyHeld and
     -- sets wJoyIgnore the instant a trainer engages, before the loop's
     -- direction handling (JoypadOverworld runs the map script first) --
     -- the player can never start another step after being spotted.
-    scripted = self.runner:isRunning() or #self.scriptMoves > 0
-               or self._modScriptLock
-               or (self.hopLand or 0) > 0
-               or self.engaging or self.emote or self.teleportOut
-               or self.flyAnim or self.flyArrive or self.spinArrive
-               or self.holeFall or self.holeArrive
-               or self.cutAnim
-               or (self.dustAnim and self.dustAnim.boulder)
+    scripted = self:scriptedMovement()
   end
   -- a scriptMove's onDone can push a text box on the frame it retires, and
   -- DisplayTextID owns the loop from there (home/text_script.asm:3)
@@ -2113,7 +2126,11 @@ function OverworldState:handleInput()
   -- cardinal wins any more, so a diagonal intention reaches tryMove as
   -- a diagonal heading and commits ONE diagonal step.
   local intent
-  if input.movementIntent then
+  if Game.tapWalk then
+    local tapDir = require("src.world.TapWalk").direction(Game)
+    if not tapDir then return end
+    intent = { heading = tapDir, dominant = tapDir, diagonal = false }
+  elseif input.movementIntent then
     intent = input:movementIntent(self:diagonalEnabled())
   else
     for _, dir in ipairs(INPUT_DIRS) do
@@ -2424,56 +2441,43 @@ end
 -- in front + matching input direction -> jump two cells.
 function OverworldState:checkLedgeHop(dir)
   local p = self.player
-  local tileset = self.map.def.tileset
-  local standing = self.map:cellTile(p.cellX, p.cellY)
-  local fx, fy = Collision.target(p.cellX, p.cellY, dir)
-  if not self.map:inBounds(fx, fy) then return false end
-  local front = self.map:cellTile(fx, fy)
-  -- a row without a tileset applies everywhere; the vanilla rows are all
-  -- OVERWORLD, which is what the deleted hard gate used to say
-  for _, ledge in ipairs(Game.data.field.ledges) do
-    if (ledge.tileset or "OVERWORLD") == tileset
-       and ledge.facing == dir and ledge.input == dir
-       and ledge.standingTile == standing and ledge.ledgeTile == front then
-      local lx, ly = Collision.target(fx, fy, dir)
-      if not self.map:inBounds(lx, ly) then
-        -- The landing is on the CONNECTED map.  pokered never checks where a
-        -- hop lands (engine/overworld/ledges.asm HandleLedges just simulates
-        -- two presses in the hop direction) and the connection strip is
-        -- loaded, so ROUTE_4's bottom-row ledge at (12,17)/(13,17) really
-        -- does drop onto ROUTE_3 row 0 (south connection, offset -25 ->
-        -- destX = curX + 50; ROUTE_3 (62,0)/(63,0) are walkable $39/$23):
-        -- the one-way shortcut off the Mt Moon plaza that the in-bounds gate
-        -- was silently refusing, which is issue #223.  Validate the seam
-        -- cell the way crossConnection does, hop the first cell onto the
-        -- ledge tile, and hand the second to checkEdgeExit, which owns the
-        -- crossing.
-        local dest, ts, cx, cy = self:connectionLanding(dir)
-        if not (dest and Map.defPassable(dest, ts, cx, cy, p.surfing)) then
-          return false
-        end
-        require("src.core.Sound").play(Game.data, "Ledge")
-        p:setHeading(dir) -- the hop is cardinal; rotate to it
-        p.ledgeHop = true -- BIT_LEDGE_OR_FISHING, no bike speedup mid-hop
-        local hop = p:stepLength() * 2
-        p.hopFrames, p.hopTotal = hop, hop -- jump arc (cosmetic)
-        self:scriptMove(p, dir, 1, function()
-          self:checkEdgeExit(dir)
-          self:finishLedgeHop()
-        end)
-        return true
-      end
-      if not Collision.occupied(self.entities, lx, ly, p)
-         and self.map:isWalkableCell(lx, ly) then
-        require("src.core.Sound").play(Game.data, "Ledge")
-        p:setHeading(dir) -- the hop is cardinal; rotate to it
-        p.ledgeHop = true -- BIT_LEDGE_OR_FISHING, no bike speedup mid-hop
-        local hop = p:stepLength() * 2
-        p.hopFrames, p.hopTotal = hop, hop -- jump arc (cosmetic)
-        self:scriptMove(p, dir, 2, function() self:finishLedgeHop() end)
-        return true
-      end
+  local lx, ly = Collision.ledgeLanding(self.map, Game.data.field.ledges, p.cellX, p.cellY, dir)
+  if not lx then return false end
+  if not self.map:inBounds(lx, ly) then
+    -- The landing is on the CONNECTED map.  pokered never checks where a
+    -- hop lands (engine/overworld/ledges.asm HandleLedges just simulates
+    -- two presses in the hop direction) and the connection strip is
+    -- loaded, so ROUTE_4's bottom-row ledge at (12,17)/(13,17) really
+    -- does drop onto ROUTE_3 row 0 (south connection, offset -25 ->
+    -- destX = curX + 50; ROUTE_3 (62,0)/(63,0) are walkable $39/$23):
+    -- the one-way shortcut off the Mt Moon plaza that the in-bounds gate
+    -- was silently refusing, which is issue #223.  Validate the seam
+    -- cell the way crossConnection does, hop the first cell onto the
+    -- ledge tile, and hand the second to checkEdgeExit, which owns the
+    -- crossing.
+    local dest, ts, cx, cy = self:connectionLanding(dir)
+    if not (dest and Map.defPassable(dest, ts, cx, cy, p.surfing)) then
+      return false
     end
+    require("src.core.Sound").play(Game.data, "Ledge")
+    p:setHeading(dir) -- the hop is cardinal; rotate to it
+    p.ledgeHop = true -- BIT_LEDGE_OR_FISHING, no bike speedup mid-hop
+    local hop = p:stepLength() * 2
+    p.hopFrames, p.hopTotal = hop, hop -- jump arc (cosmetic)
+    self:scriptMove(p, dir, 1, function()
+      self:checkEdgeExit(dir)
+      self:finishLedgeHop()
+    end)
+    return true
+  end
+  if not Collision.occupied(self.entities, lx, ly, p)
+     and self.map:isWalkableCell(lx, ly) then
+    require("src.core.Sound").play(Game.data, "Ledge")
+    p.ledgeHop = true -- BIT_LEDGE_OR_FISHING, no bike speedup mid-hop
+    local hop = p:stepLength() * 2
+    p.hopFrames, p.hopTotal = hop, hop -- jump arc (cosmetic)
+    self:scriptMove(p, dir, 2, function() self:finishLedgeHop() end)
+    return true
   end
   return false
 end
@@ -2700,7 +2704,9 @@ function OverworldState:syncSurfingPikachu()
     return
   end
   local mon = self:partyKnows("SURF")
-  p.surfingPikachu = mon ~= nil and mon.species == "PIKACHU" or false
+  p.surfingPikachu = mon ~= nil
+    and require("src.world.Partner").is(mon.species, Game and Game.save, Game)
+    or false
 end
 
 -- _LeaveMapAnim drops the companion's sprite before the animation starts and
@@ -3072,13 +3078,17 @@ end
 -- collision tile -> what to show.  Only fires facing up, like the
 -- original.  An entry carries `kind` (one of the five vanilla flavors),
 -- `text` (a data.text key) or `screen` (a state module to push).
-function OverworldState:tryBookshelf(fx, fy)
-  if self.player:currentHeading() ~= "up" then return false end
+function OverworldState:bookshelfAt(fx, fy)
   if not self.map:inBounds(fx, fy) then return false end
   local shelves = FieldDefaults.field(Game.data, "bookshelves")
   local table_ = shelves and shelves[self.map.def.tileset]
   if not table_ then return false end
-  local entry = table_[self.map:cellTile(fx, fy)]
+  return table_[self.map:cellTile(fx, fy)]
+end
+
+function OverworldState:tryBookshelf(fx, fy)
+  if self.player:currentHeading() ~= "up" then return false end
+  local entry = self:bookshelfAt(fx, fy)
   if not entry then return false end
   local t = Game.data.text
   if entry.text then
@@ -6948,7 +6958,7 @@ function OverworldState:drawWorld()
   -- path below on the vanilla flat/tilt draw
   local override
   if not pipelineId then
-    self.map.renderer:drawBorderFill(cam.x, bgY, vw, vh)
+    self.map.renderer:drawBorderFill(cam.x, bgY, vw, vh, self.voidFade)
     self.map.renderer:draw(cam.x, bgY, vw, vh)
     for _, nb in ipairs(self.neighbors) do
       nb.map.renderer:drawMapOnly(cam.x - nb.ox, bgY - nb.oy, vw, vh)
@@ -7066,7 +7076,7 @@ function OverworldState:drawWorld()
       -- was retired).  The ground pass was skipped on its behalf above, so
       -- draw it now and fall through to the flat path below rather than
       -- compositing an empty canvas.
-      self.map.renderer:drawBorderFill(cam.x, bgY, vw, vh)
+      self.map.renderer:drawBorderFill(cam.x, bgY, vw, vh, self.voidFade)
       self.map.renderer:draw(cam.x, bgY, vw, vh)
       for _, nb in ipairs(self.neighbors) do
         nb.map.renderer:drawMapOnly(cam.x - nb.ox, bgY - nb.oy, vw, vh)
@@ -7105,7 +7115,7 @@ function OverworldState:drawWorld()
     end
     for _, e in ipairs(self.entities) do
       if not ((self.flyAnim or self.flyArrive or self.playerHidden)
-              and e == self.player) and not self:oamCulled(e) then
+              and e == self.player) and not self:oamCulled(e, vw, vh) then
         e:draw(cam.x, cam.y)
         queueGrass(self, grass, e)
       end
@@ -7154,7 +7164,7 @@ function OverworldState:drawWorld()
     end
     for _, e in ipairs(self.entities) do
       if not ((self.flyAnim or self.flyArrive or self.playerHidden)
-              and e == self.player) and not self:oamCulled(e) then
+              and e == self.player) and not self:oamCulled(e, vw, vh) then
         items[#items + 1] = { y = e.py + 16, kind = "entity", e = e }
       end
     end

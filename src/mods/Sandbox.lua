@@ -16,6 +16,7 @@
 
 local Runtime = require("src.mods.Runtime")
 local SafePath = require("src.mods.SafePath")
+local ModThreads = require("src.mods.ModThreads")
 
 local Sandbox = {}
 
@@ -109,9 +110,10 @@ local BLOCKED_LOVE = {
 
 -- Per-mod, because the compat overrides (src/mods/LegacyCompat.lua) are backed
 -- by that mod's own overlay and must not be shared.
-local function loveFacade(compat, permissions)
+local function loveFacade(compat, permissions, modId)
   if not _G.love then return nil end
   local overrides = compat and compat.love
+  local threads
   return setmetatable({}, {
     __index = function(_, key)
       local override = overrides and overrides[key]
@@ -126,22 +128,26 @@ local function loveFacade(compat, permissions)
         if not (permissions or {}).compute then
           error('love.thread needs the "compute" permission in manifest.json', 2)
         end
-        return _G.love.thread
+        local real = _G.love.thread
+        if threads == nil or threads.module ~= real then
+          threads = { module = real, facade = real and ModThreads.facade(modId, real) }
+        end
+        return threads.facade
       end
       local hint = BLOCKED_LOVE[key]
       if hint then
         error(("love.%s is not available to mods%s"):format(key,
           type(hint) == "string" and (", use " .. hint) or ""), 2)
       end
-      return _G.love[key]
+      return (compat and compat.inputCallback and compat.inputCallback(key)) or _G.love[key]
     end,
     -- a callback chain lands on the real table (compat.assign decides which
     -- names qualify); a module table never does
     __newindex = function(_, key, value)
       if compat then
-        local allowed, reason = compat.assign(key, value)
+        local allowed, reason, installed = compat.assign(key, value)
         if allowed then
-          _G.love[key] = value
+          _G.love[key] = installed or value
           return
         end
         if reason then error(reason, 2) end
@@ -266,7 +272,7 @@ function Sandbox.envFor(opts)
   opts = opts or {}
   local compat = opts.compat
   local env = baseGlobals()
-  env.love = loveFacade(compat, opts.permissions)
+  env.love = loveFacade(compat, opts.permissions, opts.modId)
   env.require = sandboxedRequire(opts.modId, opts.permissions, compat)
   local loader = sandboxedLoad(env)
   env.load = loader

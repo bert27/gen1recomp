@@ -124,6 +124,8 @@ jobs:
 
   love-payload:
     name: build release game.love
+    outputs:
+      notes: ${{ needs.notes.result }}
     needs: [version, notes]
     if: ${{ !cancelled() && needs.version.result == 'success' }}
     runs-on: ubuntu-latest
@@ -137,7 +139,9 @@ jobs:
           path: dist/release-notes
       - name: Stage release notes for the payload
         if: needs.notes.result == 'success'
-        run: cp dist/release-notes/release-notes.md PATCH_NOTES.md
+        run: |
+          cp dist/release-notes/release-notes.md PATCH_NOTES.md
+          echo "POKEPORT_RELEASE_NOTES=true" >> "$GITHUB_ENV"
       - name: Build shared payload
         run: |
           scripts/pack_love.sh \
@@ -255,6 +259,9 @@ jobs:
         with:
           name: gen1recomp-release-love
           path: .bazinga/work
+      - name: Install unzip
+        shell: pwsh
+        run: choco install unzip --no-progress -y
       - name: Prepare signing certificate
         shell: pwsh
         env:
@@ -498,9 +505,14 @@ jobs:
           done
           ls -lR dist/native
 
-      # The same game.love the arm64 AppImage and Xbox UWP builds fused, so
-      # every release asset ships one identical payload (build.sh's own pack
-      # would omit PATCH_NOTES.md and mobile/ios/app-repo.json).
+      # Verify the shared payload against the same notes used to build it.
+      - name: Download release notes for verification
+        if: needs.love-payload.outputs.notes == 'success'
+        uses: actions/download-artifact@v8
+        with:
+          name: gen1recomp-release-notes
+          path: dist/release-notes
+
       - name: Download shared payload
         uses: actions/download-artifact@v8
         with:
@@ -513,6 +525,7 @@ jobs:
 
       - name: Build macOS + Linux
         env:
+          POKEPORT_RELEASE_NOTES: ${{ needs.love-payload.outputs.notes == 'success' }}
           SHADERFX_BRIDGE_REQUIRED: "1"
         run: |
           set -euo pipefail
@@ -594,7 +607,9 @@ jobs:
 
       - name: Stage release notes for the payload
         if: needs.notes.result == 'success'
-        run: cp dist/release-notes/release-notes.md PATCH_NOTES.md
+        run: |
+          cp dist/release-notes/release-notes.md PATCH_NOTES.md
+          echo "POKEPORT_RELEASE_NOTES=true" >> "$GITHUB_ENV"
 
       - name: Download the Android ShaderFX bridge
         uses: actions/download-artifact@v8
@@ -667,7 +682,9 @@ jobs:
 
       - name: Stage release notes for the payload
         if: needs.notes.result == 'success'
-        run: cp dist/release-notes/release-notes.md PATCH_NOTES.md
+        run: |
+          cp dist/release-notes/release-notes.md PATCH_NOTES.md
+          echo "POKEPORT_RELEASE_NOTES=true" >> "$GITHUB_ENV"
 
       - name: Import signing certificate into a temporary keychain
         if: github.repository == 'bryanthaboi/gen1recomp'
@@ -735,13 +752,15 @@ jobs:
 
       - name: Stage release notes for the payload
         if: needs.notes.result == 'success'
-        run: cp dist/release-notes/release-notes.md PATCH_NOTES.md
+        run: |
+          cp dist/release-notes/release-notes.md PATCH_NOTES.md
+          echo "POKEPORT_RELEASE_NOTES=true" >> "$GITHUB_ENV"
 
-      - name: Restore pinned love-nx binaries
+      - name: Restore built love-nx runtime
         uses: actions/cache@v6
         with:
-          path: .bazinga/love-nx/11.5-nx1
-          key: love-nx-11.5-nx1-${{ hashFiles('scripts/switch/love-nx-11.5-nx1.sha256') }}
+          path: .bazinga/love-nx
+          key: love-nx-${{ hashFiles('ports/switch/love-nx/love-nx.pin', 'ports/switch/love-nx/*.patch', 'scripts/switch/fetch_love_nx.sh') }}
 
       - name: Build Switch
         run: |
@@ -749,8 +768,8 @@ jobs:
           # Hard-fail gate: Switch ships with every release (never soft-fail).
           # PR CI is path-gated (ubuntu selftest + canonical fused); release
           # always builds Switch regardless of which files changed.
-          # Needs native switch-tools (nacptool/elf2nro) and/or Docker on the
-          # Mac self-hosted runner; see docs/switch-build.md.
+          # Needs Docker on the Mac self-hosted runner, plus native
+          # switch-tools (nacptool/elf2nro) or Docker; see docs/switch-build.md.
           scripts/build_switch.sh --fetch --fused \
             --version "${{ needs.version.outputs.version }}"
 
@@ -787,7 +806,9 @@ jobs:
 
       - name: Stage release notes for the payload
         if: needs.notes.result == 'success'
-        run: cp dist/release-notes/release-notes.md PATCH_NOTES.md
+        run: |
+          cp dist/release-notes/release-notes.md PATCH_NOTES.md
+          echo "POKEPORT_RELEASE_NOTES=true" >> "$GITHUB_ENV"
 
       - name: Restore pinned love-ps4 runtime
         uses: actions/cache@v6
@@ -908,7 +929,9 @@ jobs:
 
       - name: Stage release notes for the payload
         if: needs.notes.result == 'success'
-        run: cp dist/release-notes/release-notes.md PATCH_NOTES.md
+        run: |
+          cp dist/release-notes/release-notes.md PATCH_NOTES.md
+          echo "POKEPORT_RELEASE_NOTES=true" >> "$GITHUB_ENV"
 
       - name: Download the Linux arm64 ShaderFX bridge
         uses: actions/download-artifact@v8
@@ -972,7 +995,9 @@ jobs:
 
       - name: Stage release notes for the payload
         if: needs.notes.result == 'success'
-        run: cp dist/release-notes/release-notes.md PATCH_NOTES.md
+        run: |
+          cp dist/release-notes/release-notes.md PATCH_NOTES.md
+          echo "POKEPORT_RELEASE_NOTES=true" >> "$GITHUB_ENV"
 
       - name: Download the Linux arm64 ShaderFX bridge
         uses: actions/download-artifact@v8

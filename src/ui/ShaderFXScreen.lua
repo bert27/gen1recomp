@@ -58,7 +58,7 @@ function ShaderFXScreen.new(game, slot)
   local title = (slot == "secondary") and "RETRO FILTER 2" or "RETRO FILTER"
   ShaderFX.clearBridgeQuarantine()
   local canConvert = ShaderFX.canConvert()
-  local canFetch = HostShell.canFetch() and true or false
+  local canFetch = HostShell.canFetch() and not Platform.isNX() and true or false
   local items, selected = buildItems(ShaderFX.activeEntry(slot), canConvert, canFetch)
 
   local self = setmetatable(ListMenu.new(game, title, items, {

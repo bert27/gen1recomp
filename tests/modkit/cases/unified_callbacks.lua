@@ -35,7 +35,7 @@ local CATALOG = {
       intro.oak_speech.finished world.live_maps_preparing world.live_maps_updated
       world.tod_changed link.connected link.ended link.battle_ended link.desync
       pokemon.received trade.completed script.started script.ended
-      mod.options_changed]],
+      mod.options_changed session.ending]],
     [[intro.boot.copyright intro.boot.gamefreak intro.boot.title intro.boot.movie
       intro.boot.movie_ended clock.day_changed phone.call_received radio.channel
       breeding.egg_created egg.hatched happiness.changed pokerus.infected
@@ -60,7 +60,7 @@ local CATALOG = {
       battle.overlay battle.exp_award battle.bottom_ui_visible battle.catch_exp
       trainer.before_battle battle.caught_marker_visible battle.menu_auxiliary
       battle.field_residual pokemon.level_visible battle.style catch.nickname
-      catch.party_full transition.style]],
+      catch.party_full transition.style partner.species]],
     [[shiny.roll gender.roll held_item.trigger breeding.compatibility phone.contact_list
       battle.enemy_switch_or_item]],
   },
@@ -531,6 +531,7 @@ for _, version in ipairs(VERSIONS) do
         T.check(entry ~= nil, version .. " registers " .. surface .. " " .. name)
         local expected = CallSites[surface][name] ~= nil and CallSites[surface][name][generation] == true
         if GEN2_ONLY[name] then expected = generation == 2 end
+        if name == "partner.species" then expected = version == "yellow" end
         T.eq(entry and entry.supported, expected,
           version .. " native capability " .. name)
         local subscriptions = bus[name] or {}

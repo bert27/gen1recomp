@@ -575,7 +575,7 @@ local function drawSingleActor(game, mapDef, a, camX, camY)
   local OwSprites = modOwSprites()
   local useOw = OwSprites and OwSprites.ready and OwSprites.ready()
   love.graphics.setColor(1, 1, 1, 1)
-  local billboarded = pushBillboard(a.x, a.y, camX, camY)
+  local billboarded = pushBillboard(a.anchorX or a.x, a.anchorY or a.y, camX, camY)
   local drew = false
   if a.draw then
     a:draw(camX, camY)
@@ -914,6 +914,9 @@ function FieldView.trimNative(NativeTileset, Map, pair, visiblePairs)
   local keep, busy = {}, {}
   keep[pair] = true
   for p in pairs(visiblePairs or {}) do keep[p] = true end
+  if Map.livePins then
+    for p in pairs(Map.livePins()) do keep[p] = true end
+  end
   local x0, y0, x1, y1
   if Map.warmRect then x0, y0, x1, y1 = Map.warmRect() end
   for _, entry in ipairs(Map.world or {}) do
@@ -1048,7 +1051,8 @@ function FieldView.invalidateLayoutCell(layout, x, y)
   FieldView.invalidateCell(x, y, layout)
 end
 
-FieldView.VOID_FADE_FRAMES = 20
+local Fade = require("src.render.VoidFade")
+FieldView.VOID_FADE_FRAMES = Fade.CROSSFADE_FRAMES
 local voidKeys = setmetatable({}, { __index = function(t, pair)
   local k = "void|" .. pair
   t[pair] = k
@@ -1066,12 +1070,39 @@ local function connectedTo(Map, def)
   return false
 end
 
-local function beginVoidFade(Map, mapDef, camX, camY, voidMode)
+local function tileWarpBorder(from, layout, pair, camX, camY, cols, rows)
+  local ts = nativeAtlasByPair[pair]
+  local w, h = layout.borderWidth, layout.borderHeight
+  if not (ts and ts.image and layout.borderMids and w and w > 0 and h and h > 0) then return end
+  local key = voidKeys[pair]
+  local under = ensure_batch(from.under, key, ts.image, cols * rows)
+  if not under then return end
+  local over = ts.layered and ts.overImage and ensure_batch(from.over, key, ts.overImage, cols * rows)
+  local native = modNativeTileset()
+  under:clear()
+  if over then over:clear() end
+  from.bx, from.by = math.floor(camX / CELL) - 1, math.floor(camY / CELL) - 1
+  from.dx, from.dy = 0, 0
+  for y = 0, rows - 1 do
+    for x = 0, cols - 1 do
+      local mid = layout.borderMids[(from.by + y) % h * w + (from.bx + x) % w + 1]
+      local slot = native.slotFor(ts, mid)
+      if slot then
+        under:add(native.quad(ts, slot), x * CELL, y * CELL)
+        if over then over:add(native.overQuad(ts, slot), x * CELL, y * CELL) end
+      end
+    end
+  end
+end
+
+local function beginVoidFade(Map, mapDef, camX, camY, voidMode, cols, rows)
   local prev = FieldView._voidMapDef
-  if prev == mapDef then return end
-  FieldView._voidMapDef = mapDef
+  if prev == mapDef and FieldView._voidMode == voidMode then return end
+  local oldMode = FieldView._voidMode
+  FieldView._voidMapDef, FieldView._voidMode = mapDef, voidMode
+  releaseVoidFrom(FieldView._voidFrom)
   FieldView._voidFrom = nil
-  if not (prev and voidMode == "map" and FieldView._lastCamX and connectedTo(Map, prev)) then return end
+  if not (prev and oldMode == "map" and voidMode == "map" and FieldView._lastCamX) then return end
   local from = { under = {}, over = {}, bx = FieldView._nativeBaseBx or FieldView._nativeBx or 0,
     by = FieldView._nativeBaseBy or FieldView._nativeBy or 0,
     dx = FieldView._lastCamX - camX, dy = FieldView._lastCamY - camY, t = 0 }
@@ -1083,7 +1114,14 @@ local function beginVoidFade(Map, mapDef, camX, camY, voidMode)
       end
     end
   end
-  if next(from.under) then FieldView._voidFrom = from end
+  if not connectedTo(Map, prev) and prev.midLayout then
+    tileWarpBorder(from, prev.midLayout, prev.pair or prev.midLayout.pair, camX, camY, cols, rows)
+  end
+  if next(from.under) then
+    FieldView._voidFrom = from
+  else
+    releaseVoidFrom(from)
+  end
   FieldView._nativeDirty = true
 end
 
@@ -1096,14 +1134,77 @@ local function drawVoidFrom(batches, camX, camY)
   love.graphics.setColor(1, 1, 1, 1)
 end
 
-local function drawLayer(batches, pair, ox, oy, fromBatches, camX, camY)
+local function fullyVacant(batch, free, key)
+  local slots = free and free[key]
+  return slots and #slots > 0 and batch.getCount and #slots == batch:getCount()
+end
+
+local function drawVoidLayer(batches, free, ox, oy)
   for k, b in pairs(batches) do
-    if isVoidKey(k) then love.graphics.draw(b, ox, oy) end
+    if isVoidKey(k) and not fullyVacant(b, free, k) then love.graphics.draw(b, ox, oy) end
   end
-  if fromBatches then drawVoidFrom(fromBatches, camX, camY) end
-  if batches[pair] then love.graphics.draw(batches[pair], ox, oy) end
+end
+
+local function drawLayer(batches, free, pair, ox, oy)
+  if batches[pair] and not fullyVacant(batches[pair], free, pair) then
+    love.graphics.draw(batches[pair], ox, oy)
+  end
   for k, b in pairs(batches) do
-    if k ~= pair and not isVoidKey(k) then love.graphics.draw(b, ox, oy) end
+    if k ~= pair and not isVoidKey(k) and not fullyVacant(b, free, k) then
+      love.graphics.draw(b, ox, oy)
+    end
+  end
+end
+
+-- An opted-in field owner needs animated atlases but no native sprites.
+-- Keep every tileset intersecting the normal overscan window animated.
+local function deferNativeTiles(mapDef, camX, camY, w, h)
+  local layout = mapDef.midLayout
+  local pair = mapDef.pair or (layout and layout.pair)
+  if not (Versions.NATIVE_RENDER and layout and pair) then return end
+  local Map = require("src.core.game3.map")
+  local tiles = modNativeTileset()
+  if not tiles then return end
+  local x, y = math.floor(camX / CELL) - 1, math.floor(camY / CELL) - 1
+  local state = FieldView._deferredTiles
+  if not state then
+    -- Detach geometry from the previous renderer without invalidating the
+    -- textures shared with the owner. A fallback must sample current cells.
+    for _, batch in pairs(FieldView._nativeBatches or {}) do releaseBatch(batch) end
+    for _, batch in pairs(FieldView._nativeOverBatches or {}) do releaseBatch(batch) end
+    FieldView._nativeBatches, FieldView._nativeOverBatches = nil, nil
+    FieldView._nativeLayout, FieldView._nativeVisiblePairs = nil, nil
+    FieldView._nativeFreeUnder, FieldView._nativeFreeOver = nil, nil
+    releaseVoidFrom(FieldView._voidFrom)
+    FieldView._voidFrom, FieldView._voidMapDef, FieldView._voidMode = nil, nil, nil
+    FieldView._nativeVisibleCells, FieldView._nativeFilledCells = nil, nil
+    FieldView._nativeOverPair, FieldView._nativeDirtyCells = nil, nil
+    FieldView._nativeDirty = true
+    state = { visible = {} }
+    FieldView._deferredTiles = state
+  end
+  local visible = state.visible
+  local changed = state.world ~= Map.world or state.layout ~= layout or state.pair ~= pair
+  if changed or state.gen ~= tiles._gen or x ~= state.x or y ~= state.y or w ~= state.w or h ~= state.h then
+    state.x, state.y, state.w, state.h = x, y, w, h
+    state.world, state.layout, state.pair = Map.world, layout, pair
+    for p in pairs(visible) do visible[p] = nil end
+    visible[pair] = true
+    local right, bottom = x + math.ceil(w / CELL) + 3, y + math.ceil(h / CELL) + 3
+    for _, entry in ipairs(Map.world or {}) do
+      local l = entry.def and entry.def.midLayout
+      if l and entry.ox < right and entry.oy < bottom
+          and entry.ox + l.width > x and entry.oy + l.height > y then
+        visible[l.pair or entry.def.pair or pair] = true
+      end
+    end
+    require("src.core.game3.tileset_anim").setVisiblePairs(visible)
+  end
+  if tiles.trim and (changed or state.gen ~= tiles._gen) then
+    state.gen = tiles._gen
+    if tiles.resident() > tiles.RESIDENT_MAX then
+      FieldView.trimNative(tiles, Map, pair, visible)
+    end
   end
 end
 
@@ -1145,7 +1246,7 @@ local function drawNativeTiles(mapDef, camX, camY, canvasW, canvasH, prepareOnly
     or require("src.core.game3.map")
   local VoidFill = require("src.core.game3.void_fill")
   local voidMode = VoidFill.normalize(VoidFill.mode)
-  beginVoidFade(Map, mapDef, camX, camY, voidMode)
+  beginVoidFade(Map, mapDef, camX, camY, voidMode, cols, rows)
 
   local underStore = FieldView._nativeBatches
   if not underStore then
@@ -1167,6 +1268,7 @@ local function drawNativeTiles(mapDef, camX, camY, canvasW, canvasH, prepareOnly
     or FieldView._nativeViewCols ~= cols
     or FieldView._nativeViewRows ~= rows
     or type(FieldView._nativeVisibleCells) ~= "table"
+    or type(FieldView._nativeVisiblePairs) ~= "table"
     or type(FieldView._nativeFreeUnder) ~= "table"
     or type(FieldView._nativeFreeOver) ~= "table"
     or (FieldView._nativeSpriteSlots or 0) > capacity * 4
@@ -1193,7 +1295,10 @@ local function drawNativeTiles(mapDef, camX, camY, canvasW, canvasH, prepareOnly
   local CellPlan = require("src.core.game3.field_plan")
   -- A same-layout bulk invalidation can come from a mod editing its cells
   -- directly. Resnapshot it rather than reuse an older planned window.
-  if FieldView._nativeDirty and FieldView._nativeLayout == layout then CellPlan.invalidate() end
+  if FieldView._deferredTiles or (FieldView._nativeDirty and FieldView._nativeLayout == layout) then
+    CellPlan.invalidate()
+  end
+  FieldView._deferredTiles = nil
   local preparedCells = CellPlan.get(mapDef, cx0, cy0, cols, rows, voidMode)
   FieldView._cellPreparationRoute = preparedCells and "worker" or "sync"
   local function addCell(wx, wy)
@@ -1325,16 +1430,21 @@ local function drawNativeTiles(mapDef, camX, camY, canvasW, canvasH, prepareOnly
     return true
   end
 
-  FieldView._nativeSwap = false
-  FieldView._nativeResetting = reset
-  if not fill() then
-    -- An atlas was reloaded while its cells were live: rebuild everything
-    -- this frame rather than swap the batch under their sprite indices.
+  if reset or moved or dirtyCells or FieldView._nativeSwap or FieldView._nativeFilledCells ~= visibleCells then
+    FieldView._nativeFilledCells = nil
     FieldView._nativeSwap = false
-    reset = true
-    resetNative()
-    FieldView._nativeResetting = true
-    fill()
+    FieldView._nativeResetting = reset
+    local complete = fill()
+    if not complete then
+      -- An atlas was reloaded while its cells were live: rebuild everything
+      -- this frame rather than swap the batch under their sprite indices.
+      FieldView._nativeSwap = false
+      reset = true
+      resetNative()
+      FieldView._nativeResetting = true
+      complete = fill()
+    end
+    if complete then FieldView._nativeFilledCells = visibleCells end
   end
   FieldView._nativeResetting = false
   FieldView._nativeSwap = false
@@ -1368,17 +1478,23 @@ local function drawNativeTiles(mapDef, camX, camY, canvasW, canvasH, prepareOnly
   FieldView._nativeOverOx = ox
   FieldView._nativeOverOy = oy
   FieldView._nativeOverPair = pair
-  FieldView._nativeCamX, FieldView._nativeCamY = camX, camY
   local from = FieldView._voidFrom
-  if not prepareOnly then
-    drawLayer(FieldView._nativeBatches, pair, ox, oy, from and from.under, camX, camY)
+  if not afterPrepare then
+    local ticks = VoidFill.elapsed(FieldView)
+    if from then from.t = from.t + (from.t == 0 and math.min(ticks, 1) or ticks) end
   end
-  if from and not afterPrepare then
-    from.t = from.t + 1
-    if from.t >= FieldView.VOID_FADE_FRAMES then
-      releaseVoidFrom(from)
-      FieldView._voidFrom = nil
+  if from and from.t >= FieldView.VOID_FADE_FRAMES then
+    releaseVoidFrom(from)
+    FieldView._voidFrom, from = nil, nil
+  end
+  if not prepareOnly then
+    drawVoidLayer(underStore, FieldView._nativeFreeUnder, ox, oy)
+    drawVoidLayer(overStore, FieldView._nativeFreeOver, ox, oy)
+    if from then
+      drawVoidFrom(from.under, camX, camY)
+      drawVoidFrom(from.over, camX, camY)
     end
+    drawLayer(underStore, FieldView._nativeFreeUnder, pair, ox, oy)
   end
   FieldView._lastCamX, FieldView._lastCamY = camX, camY
 
@@ -1397,9 +1513,7 @@ local function drawNativeOverTiles()
   local ox = FieldView._nativeOverOx or 0
   local oy = FieldView._nativeOverOy or 0
   love.graphics.setColor(1, 1, 1, 1)
-  local from = FieldView._voidFrom
-  drawLayer(batches, pair, ox, oy, from and from.over,
-    FieldView._nativeCamX or 0, FieldView._nativeCamY or 0)
+  drawLayer(batches, FieldView._nativeFreeOver, pair, ox, oy)
 end
 
 local function rseFamily()
@@ -1776,6 +1890,7 @@ function FieldView.draw(game, canvasW, canvasH, opts)
     end
   end
 
+  FieldView.tapX, FieldView.tapY, FieldView.tapMap = camX, camY, mapId
   FieldView._billboard = opts.billboard
     and { vw = canvasW, vh = canvasH } or nil
   FieldView._viewW, FieldView._viewH = canvasW, canvasH
@@ -1791,7 +1906,11 @@ function FieldView.draw(game, canvasW, canvasH, opts)
   if opts.prepareOnly then
     -- this frame's camera, set even when the native tiles are not ready
     FieldView._prepareCamX, FieldView._prepareCamY = camX, camY
-    drawNativeTiles(mapDef, camX, camY, canvasW, canvasH, true)
+    if opts.deferNativeTiles then
+      deferNativeTiles(mapDef, camX, camY, canvasW, canvasH)
+    else
+      drawNativeTiles(mapDef, camX, camY, canvasW, canvasH, true)
+    end
     -- The screen-space overlays (heal machine, Sweet Scent, Itemfinder, Flash's
     -- Renderer.screenVeil) still run, into worldCanvas where the ground pass
     -- would have put them, so a pipeline that composites worldCanvas keeps them.
@@ -1808,6 +1927,7 @@ function FieldView.draw(game, canvasW, canvasH, opts)
 
   local usedNative = FieldView._nativeOverPair ~= nil
   if not opts.actorsOnly then
+    FieldView._nativeRequested = true
     usedNative = drawNativeTiles(mapDef, camX, camY, canvasW, canvasH, false, opts.afterPrepare)
     if usedNative then
       -- Native batch already covers viewport (+ overscan); wash skipped.
@@ -1986,17 +2106,22 @@ function FieldView.draw(game, canvasW, canvasH, opts)
 end
 
 local PREPARE_ONLY = { prepareOnly = true }
+local DEFER_TILES = { prepareOnly = true, deferNativeTiles = true }
 
 --- Everything the ground pass of FieldView.draw does except drawing: the world
 -- list, the session's position, the camera, and the native batches and their
 -- dirty, animation and eviction state.  A frame whose ground a render pipeline
 -- owns calls this in place of that pass.
-function FieldView.prepareFrame(game, canvasW, canvasH)
-  return FieldView.draw(game, canvasW, canvasH, PREPARE_ONLY)
+function FieldView.prepareFrame(game, canvasW, canvasH, defer)
+  local skip = defer and not FieldView._nativeRequested
+  FieldView._nativeRequested = nil
+  return FieldView.draw(game, canvasW, canvasH, skip and DEFER_TILES or PREPARE_ONLY)
 end
 
 --- Drop cached atlases/sprites (tileset hot-reload).
 function FieldView.invalidate()
+  FieldView._nativeRequested = nil
+  FieldView._deferredTiles = nil
   local Plan = package.loaded["src.core.game3.field_plan"]
   if Plan then Plan.invalidate() end
   FieldView._atlas = nil
@@ -2011,13 +2136,15 @@ function FieldView.invalidate()
   FieldView._nativeBatches = nil
   FieldView._nativeOverBatches = nil
   FieldView._nativeVisibleCells = nil
+  FieldView._nativeFilledCells = nil
   FieldView._nativeVisiblePairs = nil
   FieldView._nativeFreeUnder, FieldView._nativeFreeOver = nil, nil
   FieldView._nativeSpriteSlots = 0
   nativeSlots.under, nativeSlots.over = 0, 0
   FieldView._nativeDirtyCells = nil
   FieldView._nativeLayout = nil
-  FieldView._voidFrom, FieldView._voidMapDef = nil, nil
+  releaseVoidFrom(FieldView._voidFrom)
+  FieldView._voidFrom, FieldView._voidMapDef, FieldView._voidMode = nil, nil, nil
   FieldView._lastCamX, FieldView._lastCamY = nil, nil
   FieldView._nativeBx = nil
   FieldView._nativeBy = nil

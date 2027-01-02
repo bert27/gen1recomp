@@ -9,6 +9,7 @@ local Json = require("src.link.Json")
 local FrameProfiler = require("src.core.FrameProfiler")
 local SaveData = require("src.core.SaveData")
 local Performance = require("src.core.Performance")
+local PixelCanvas = require("src.render.PixelCanvas")
 
 -- ------- preset discovery: the local drop-in folder
 
@@ -864,8 +865,9 @@ local function runPass(state, i, pass, outputs, frameSource, lutByName, viewport
   if cc and cc.w == dims.w and cc.h == dims.h then
     canvas = cc.canvas
   else
-    canvas = love.graphics.newCanvas(dims.w, dims.h)
-    canvas:setFilter("nearest", "nearest")
+    -- Pass dimensions already count framebuffer pixels on HiDPI windows.
+    canvas = PixelCanvas.new(dims.w, dims.h, "nearest")
+    if cc and cc.canvas.release then cc.canvas:release() end
     layerCache[i] = { canvas = canvas, w = dims.w, h = dims.h }
   end
 
@@ -1291,8 +1293,8 @@ local function cropToGbSource(canvas, rect, srcW, srcH, renderScale, layer, geo)
   if cached and cached.w == outW and cached.h == outH then
     out = cached.canvas
   else
-    out = love.graphics.newCanvas(outW, outH)
-    out:setFilter("nearest", "nearest")
+    out = PixelCanvas.new(outW, outH, "nearest")
+    if cached and cached.canvas.release then cached.canvas:release() end
     cropCanvasCache[layer] = { canvas = out, w = outW, h = outH }
   end
   local invScale = renderScale / rect.scale
@@ -1358,6 +1360,8 @@ local function renderImpl(canvas, rect, source, dpiX, dpiY, opts)
   local geo = gridGeometry(rect, scale, opts and opts.originX, opts and opts.originY)
   local viewport = geo and geo.viewport
     or { w = roundDim(uRect.w * scale), h = roundDim(uRect.h * scale) }
+  local shown = opts and opts.viewport
+  if shown then viewport = { w = roundDim(shown.w * scale), h = roundDim(shown.h * scale) } end
 
   if layer == "main" then
     -- exposed for tests only (tests/drivers/gold_shaderfx_zoom_sizing_test.lua)
@@ -1376,6 +1380,10 @@ local function renderImpl(canvas, rect, source, dpiX, dpiY, opts)
   local chainOut, chainPreset
   local clipX, clipY, clipW, clipH = love.graphics.getScissor()
   love.graphics.setScissor()
+  -- A DS screen can be scaled and translated within the window. Only the
+  -- final composite uses that transform, never the offscreen passes.
+  love.graphics.push()
+  love.graphics.origin()
   local okCrop, frameSource = pcall(cropToGbSource, canvas, rect, source.w, source.h, scale, layer, geo)
   if okCrop then
     lastCropError = nil
@@ -1406,6 +1414,7 @@ local function renderImpl(canvas, rect, source, dpiX, dpiY, opts)
     end
   end
 
+  love.graphics.pop()
   if clipX then love.graphics.setScissor(clipX, clipY, clipW, clipH) end
   love.graphics.setColor(1, 1, 1, 1)
   if masked then
@@ -1435,8 +1444,15 @@ local function renderImpl(canvas, rect, source, dpiX, dpiY, opts)
       local mw, mh = canvas:getPixelWidth(), canvas:getPixelHeight()
       maskRect = { gx / mw, gy / mh, gw / mw, gh / mh }
       if not clipX then
-        love.graphics.setScissor(uRect.x, uRect.y,
-          math.ceil(rect.w / dpiX), math.ceil(rect.h / dpiY))
+        -- Scissors use window coordinates even for a translated DS screen.
+        local x, y = uRect.x, uRect.y
+        local w, h = math.ceil(rect.w / dpiX), math.ceil(rect.h / dpiY)
+        if love.graphics.transformPoint then
+          local right, bottom = love.graphics.transformPoint(x + w, y + h)
+          x, y = love.graphics.transformPoint(x, y)
+          w, h = right - x, bottom - y
+        end
+        love.graphics.setScissor(x, y, w, h)
       end
     end
     if masked then

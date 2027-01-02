@@ -72,7 +72,7 @@ local function pack(version)
 end
 
 local function voicedPikachu(version, data, species)
-  if species ~= "PIKACHU" or not data.audio.pikaCries then return nil end
+  if not data.audio.pikaCries or species ~= require("src.world.Partner").species() then return nil end
   local bytes = read(version, "assets/generated/audio/pika_cries/cry_01.wav")
   if not bytes then return nil end
   local file = love.filesystem.newFileData(bytes, "box-pikachu.wav")
@@ -126,9 +126,10 @@ function Cry.play(entry)
   local options = require("src.core.SaveData").loadOptions()
   local volume = math.max(0, math.min(7, tonumber(options.boxCryVol) or 7)) / 7
   if volume == 0 then return nil end
-  local order = { entry.version }
-  for i = #GameVersion.ORDER, 1, -1 do
-    local version = GameVersion.ORDER[i]
+  local standard = GameVersion.standardOrder()
+  local order = { GameVersion.isStandard(entry.version) and entry.version or nil }
+  for i = #standard, 1, -1 do
+    local version = standard[i]
     if version ~= entry.version then order[#order + 1] = version end
   end
   for _, version in ipairs(order) do
@@ -149,7 +150,7 @@ function Cry.play(entry)
       end
       if source then
         local gain = volume
-        if version == "yellow" and species == "PIKACHU" then
+        if version == "yellow" and species == require("src.world.Partner").species() then
           gain = gain * math.max(0, math.min(7, tonumber(options.pikaVol) or 7)) / 7
         end
         local ok = pcall(function() source:setVolume(gain); source:play() end)

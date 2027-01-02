@@ -158,10 +158,10 @@ local function winV(v)
 end
 
 -- pokeemerald/src/scanline_effect.c:50
-local function rowSrc(fx, y)
+local function rowSrc(fx, y, top)
   local row0 = fx.def.row0
   if not row0 then return fx, y end
-  if y ~= 0 then return fx, y - 1 end
+  if y ~= 0 or (top and top < 0) then return fx, y - 1 end
   if row0 == "prev" then return fx.prev or fx, DH - 1 end
   return fx, 0
 end
@@ -1601,6 +1601,12 @@ function BattleTransition.isActive()
   return BattleTransition._active
 end
 
+function BattleTransition.needsField()
+  local fx = BattleTransition._fx
+  if BattleTransition._opts and BattleTransition._opts.overUi then return false end
+  return (BattleTransition._active and fx and (fx.def.redraw or (fx.mosaic or 0) > 0)) and true or false
+end
+
 function BattleTransition.finish()
   BattleTransition._active = false
   BattleTransition._phase = "done"
@@ -1741,7 +1747,7 @@ local function drawFieldRows(R, G, fx)
       G.draw(tex, q, R.X0, runStart)
     end
     for y = R.Y0, R.Y1 - 1 do
-      local f, sy = rowSrc(fx, y)
+      local f, sy = rowSrc(fx, y, R.Y0)
       local dx, dy = def.shift(f, sy, R, y)
       if not (runStart and dx == rdx and dy == rdy) then
         flush(y)
@@ -2066,7 +2072,7 @@ local function render(R, G)
     if def.draw then def.draw(fx, R, G) end
     if def.rowSpans then
       drawSpanRows(R, G, function(y, out)
-        local f, sy = rowSrc(fx, y)
+        local f, sy = rowSrc(fx, y, R.Y0)
         return def.rowSpans(f, sy, R, out, y)
       end)
     elseif def.winSpans then

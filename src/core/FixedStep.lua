@@ -25,6 +25,7 @@ function FixedStep.setHz(hz)
   SMOOTH_MAX = FixedStep.STEP * 2.5
   STEP_EPS = FixedStep.STEP * 0.02
   FixedStep.phasedFor = nil
+  FixedStep.timeDebt = 0
   return hz
 end
 
@@ -65,12 +66,24 @@ local function phaseOffset(period, step)
   return (step - bestCentre) % step
 end
 
+-- The other games run on FixedStep itself, so it can still hold the frame
+-- times and phase of one played earlier. Share only its rules and settings.
+local shared={init=true, update=true, endFrame=true, discardCatchup=true, STEP=true, refreshPeriod=true}
+local Clock={__index=function(_,key) if shared[key] then return FixedStep[key] end end}
+
+function FixedStep.newClock(callback)
+  local clock=setmetatable({}, Clock)
+  clock:init(callback)
+  return clock
+end
+
 function FixedStep:init(callback)
   self.accum = 0
   self.callback = callback
   self.suppressCatchup = false
   self.dtHistory, self.dtSum = nil, 0
   self.phasedFor = nil
+  self.timeDebt = 0
   self.frameBreak = false
 end
 
@@ -111,6 +124,7 @@ function FixedStep:update(dt, speed)
   if self.suppressCatchup then
     self.suppressCatchup = false
     self.dtHistory, self.dtSum = nil, 0
+    self.timeDebt = 0
     self.accum = self.STEP * RESEED_PHASE
     FixedStep.totalSteps = FixedStep.totalSteps + 1
     self.callback(self.STEP)
@@ -118,7 +132,7 @@ function FixedStep:update(dt, speed)
     return
   end
   -- Snap/smooth against the wall-clock frame dt first.  Game speed is a
-  -- multiplier on how many logic steps that real frame buys — applying it
+  -- multiplier on how many logic steps that real frame buys: applying it
   -- before refresh-period snap made 2–4X look like multi-period frames and
   -- destabilized pacing under DISPLAY sync.
   speed = tonumber(speed) or 1
@@ -154,10 +168,24 @@ function FixedStep:update(dt, speed)
   end
   if period and self.phasedFor ~= period then
     self.phasedFor = period
+    self.timeDebt = 0
     local target = phaseOffset(period, self.STEP)
     self.accum = self.accum - self.accum % self.STEP + target
   end
-  self.accum = math.min(self.accum + dt * speed, self.maxAccum or MAX_ACCUM)
+  local debt = (self.timeDebt or 0) + (frameDt - dt) * speed
+  local owed = 0
+  if math.abs(debt) >= self.STEP - STEP_EPS then
+    owed = math.floor(math.abs(debt) / self.STEP + 0.02) * self.STEP
+    if debt < 0 then owed = -owed end
+  end
+  self.timeDebt = debt - owed
+  local ceiling = self.maxAccum or MAX_ACCUM
+  local due = self.accum + dt * speed + owed
+  if due > ceiling then
+    due = ceiling
+    self.timeDebt = 0
+  end
+  self.accum = due
   local clock = speed > 1 and workClock() or nil
   local deadline = clock and (clock() + workBudget(self, frameDt)) or nil
   while self.accum >= self.STEP - STEP_EPS do
@@ -187,6 +215,7 @@ end
 -- leg animation (issue #93).
 function FixedStep:discardCatchup()
   self.accum = 0
+  self.timeDebt = 0
   self.suppressCatchup = true
 end
 

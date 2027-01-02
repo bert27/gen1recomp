@@ -52,6 +52,7 @@ end
 -- the view rises above row 0; a fence at the bottom-left drops below/left).
 -- endFrame composites the padded canvas back with a matching offset.
 Renderer.UPRIGHT_MARGIN = 160
+Renderer.SCALES_WORLD_OVERRIDE = true
 
 -- Whether endFrame composites a world override MIRRORED.  A pipeline owns its
 -- own clip convention and the ones in the wild pre-flip Y for LOVE 11, which
@@ -363,11 +364,13 @@ end
 
 -- transparent: the world pass shows through (UI pass draws overlays only)
 function Renderer:beginFrame(transparent)
+  self.tapView = nil
   self.uiOpaque = not transparent
   self.worldActive = false
   self.uprightActive = false
   self.uprightOccluded = false
   self.worldOverride = nil
+  self.worldOverlay = nil
   -- warp-fade overlay from Transition (issue #121); cleared each frame so
   -- a popped transition cannot leave a sticky black veil
   self.worldFadeAlpha = nil
@@ -586,6 +589,9 @@ end
 local TILT_SHADER = [[
   varying float vScale;
 #ifdef VERTEX
+  #if __VERSION__ >= 300
+  layout(location = 4)
+  #endif
   attribute float VertexScale;
   vec4 position(mat4 transform_projection, vec4 vertex_position) {
     vScale = VertexScale;
@@ -1072,7 +1078,9 @@ function Renderer:endFrame(zones, worldZones, frameOpts)
   -- to the screen exactly as it always did.
   local hasOutputHook = Runtime.wantsHook("render.output")
     and Runtime.call("render.output_enabled", function() return false end) == true
-  local needPresent = ShaderFX.active() or Pipelines.wantsPresent() or hasOutputHook
+  local Colors = generation == 3 and require("src.core.ds.Colors") or nil
+  if Colors and not Colors.active() then Colors = nil end
+  local needPresent = Colors or ShaderFX.active() or Pipelines.wantsPresent() or hasOutputHook
   local present = nil
   if needPresent then
     if not self.presentCanvas or self.presentCanvas:getWidth() ~= ww
@@ -1224,19 +1232,37 @@ function Renderer:endFrame(zones, worldZones, frameOpts)
   local fxWorldOx, fxWorldOy = nil, nil
 
   if self.worldOverride then
-    -- A render pipeline already produced the whole world -- terrain,
-    -- characters and its own FX overlay -- as one window-resolution image,
-    -- so it composites with a straight 1:1 blit and the world canvas is
-    -- skipped entirely (nothing drew into it).  The UI blit below still
-    -- runs, so dialogs, menus and the HUD sit on top as usual.
+    local override = self.worldOverride
+    local osx, osy = 1 / dpiX, 1 / dpiY
+    local ow, oh = override:getWidth(), override:getHeight()
+    local minF, magF = nil, nil
+    if (ow ~= pw or oh ~= ph) and ow > 0 and oh > 0 then
+      osx, osy = vuw / ow, vuh / oh
+      if override.getFilter and override.setFilter then
+        minF, magF = override:getFilter()
+        override:setFilter("linear", "linear")
+      end
+    end
     love.graphics.setColor(1, 1, 1, 1)
     love.graphics.setScissor(vux, vuy, vuw, vuh)
     if Renderer.mirrorsWorldOverride() then
-      love.graphics.draw(self.worldOverride, vux, vuy + vuh, 0, 1 / dpiX, -1 / dpiY)
+      love.graphics.draw(override, vux, vuy + vuh, 0, osx, -osy)
     else
-      love.graphics.draw(self.worldOverride, vux, vuy, 0, 1 / dpiX, 1 / dpiY)
+      love.graphics.draw(override, vux, vuy, 0, osx, osy)
     end
     love.graphics.setScissor()
+    if minF then override:setFilter(minF, magF) end
+    if self.worldOverlay and self.worldCanvas then
+      local sp = Zoom.scale(Sp)
+      local wvw, wvh = self.worldCanvas:getWidth(), self.worldCanvas:getHeight()
+      local wox = (vx + math.floor((pw - wvw * sp) / 2)) / dpiX
+      local woy = (vy + math.floor((ph - wvh * sp) / 2) - R.lift) / dpiY
+      love.graphics.setScissor(vux, vuy, vuw, vuh)
+      love.graphics.setBlendMode("alpha", "premultiplied")
+      love.graphics.draw(self.worldCanvas, wox, woy, 0, sp / dpiX, sp / dpiY)
+      love.graphics.setBlendMode("alpha")
+      love.graphics.setScissor()
+    end
     -- the screen-space overlays the flat path draws over its composite
     local fade = self.worldFadeAlpha
     if fade and fade > 0 then
@@ -1265,6 +1291,8 @@ function Renderer:endFrame(zones, worldZones, frameOpts)
     local projected =
       Tilt.active() and self:drawTiltedWorld(worldZones or zones, sx, sy, wox, woy,
                                              present, vux, vuy, vuw, vuh)
+    self.tapView = require("src.render.TapView").capture(
+      R, wox, woy, sx, sy, wvw, wvh, projected)
     if not projected then
       if worldZones then
         blit(self.worldCanvas, sx, sy, worldZones, sx, sy, wox, woy, vux, vuy, vuw, vuh)
@@ -1524,14 +1552,28 @@ function Renderer:endFrame(zones, worldZones, frameOpts)
 
   if present then
     GameViewport.setTarget()
+    local shown = present
+    if Colors then
+      local region
+      if not self.worldActive and clearR + clearG + clearB == 0
+         and not (voidVeil and (voidVeil[4] or 0) > 0) then
+        region = { clipToView(uox, uoy, uvpw, uvph) }
+      end
+      local keep = Colors.takeRaw(self.canvas)
+      if keep then
+        keep = { clipToView(uox + keep[1] * Ux, uoy + keep[2] * Uy, keep[3] * Ux, keep[4] * Uy) }
+      end
+      shown = Colors.recolor(present, { region = region, keep = keep, filter = "linear" })
+      if uiLayer then uiLayer = Colors.recolor(uiLayer, { layer = true, filter = "linear" }) end
+    end
     -- Post-process pipelines run over the finished composite -- world, UI
     -- and all -- and before ShaderFX, so a blur or colour grade is what a
     -- shader preset is then drawn over rather than something that smears
     -- it.  Each pass hands back a canvas; with none registered
     -- this returns `present` unchanged and the frame is byte-identical.
-    local composed = Pipelines.present(present,
+    local composed = Pipelines.present(shown,
       { width = ww, height = wh, scale = Sp, dpi = dpiY, dpiX = dpiX, dpiY = dpiY,
-        generation = generation }) or present
+        generation = generation }) or shown
     local outputHandled = hasOutputHook
       and Runtime.call("render.output", function() return false end, {
         canvas = composed,

@@ -596,6 +596,13 @@ local function buildRows(game)
       activate = function(g)
         require("src.ui.Screens").push(g, "BindingsMenu")
       end },
+    { id = "tapToMove", label = Strings("TAP TO MOVE"),
+      value = function(g) return Strings(g.save.options.tapToMove == false and "OFF" or "ON") end,
+      step = function(g)
+        local o = g.save.options
+        o.tapToMove = o.tapToMove == false
+        return true
+      end },
     { id = "dateFormat", label = Strings("DATE FORMAT"),
       value = function(g)
         return Strings(preferenceLabel(DATE_FORMATS, g.save.options.dateFormat))
@@ -738,17 +745,17 @@ end
 -- group stays where it is, which is where a mod's own additions land.
 local GROUPS = {
   { id = "group.battle", label = "BATTLE OPTIONS",
-    members = { "animations", "battleStyle", "battleLayout", "battleFit",
+    members = { "animations", "battleScene", "battleStyle", "battleLayout", "battleFit",
                 "battleHud", "battleBg" } },
   { id = "group.audio", label = "AUDIO",
-    members = { "musicVol", "sfxVol", "pikaVol", "musicFilter", "audioMode" } },
+    members = { "sound", "musicVol", "sfxVol", "pikaVol", "musicFilter", "audioMode" } },
   { id = "group.video", label = "VIDEO",
-    members = { "uiLayout", "videoMode", "orientation", "faithfulRes",
+    members = { "uiLayout", "dualScreen", "videoMode", "orientation", "faithfulRes",
                 "screenPos", "fpsCap", "vsync", "logicClock" } },
   { id = "group.speed", label = "SPEED",
     members = { "textSpeed", "speedOverworld", "speedBattle", "speedMenu" } },
   { id = "group.graphics", label = "GRAPHICS",
-    members = { "TERRARIUM:far_proxy", "TERRARIUM:gap_fill", "colors", "uiLetterbox", "shaderfx", "shaderfx2" } },
+    members = { "TERRARIUM:far_proxy", "TERRARIUM:gap_fill", "colors", "uiLetterbox", "frameType", "shaderfx", "shaderfx2", "highResModels" } },
   -- A mod's Pipelines row splices in after TILT and is in no group, so it
   -- stays on the top level rather than being swallowed into this page.
   { id = "group.extras", label = "EXTRAS",
@@ -758,8 +765,9 @@ local GROUPS = {
 -- The top level's order, groups and singles alike.  Anything not named here
 -- (a mod's row, the touch rows) keeps its flat position after these.
 local ORDER = {
-  "group.speed", "controls", "group.video", "group.graphics", "group.audio",
-  "performance", "ruleset", "group.battle", "group.extras", "mods",
+  "group.speed", "controls", "tapToMove", "group.video", "group.graphics", "group.audio",
+  "performance", "ruleset", "group.battle", "group.extras",
+  "buttonMode", "irSave", "mods",
 }
 
 -- Each group replaced by one opener.
@@ -818,7 +826,11 @@ function OptionsMenu.new(game, opts)
                           onCancel = opts.onCancel }, OptionsMenu)
   end
   local rows = buildRows(game)
-  local hooked = Runtime.call("ui.options.rows", sameRows, game, rows)
+  -- Engines with their own renderer can reuse the settings, groups and
+  -- navigation while adapting the rows to their available services.
+  local hooked
+  if opts.adaptRows then hooked = opts.adaptRows(rows)
+  else hooked = Runtime.call("ui.options.rows", sameRows, game, rows) end
   if type(hooked) == "table" then
     rows = hooked
   else

@@ -1,6 +1,7 @@
 -- src/trainer_card.c
 
 local Stack = require("src.ui.game3.stack")
+local ScreenFade = require("src.ui.game3.screen_fade")
 local FrlgFont = require("src.ui.game3.frlg_font")
 local RomText = require("src.core.game3.rom_text")
 local CacheBlob = require("src.import.CacheBlob")
@@ -36,6 +37,10 @@ local _rseBadgeQuads = nil
 local _rseBadgeQuadsImg = nil
 
 local function read_cache_file(path)
+  if path:find("/trainers/front/", 1, true) then
+    local pic = require("src.core.game3.dataset").cache():read(path)
+    if pic then return pic end
+  end
   local ok, CacheFs = pcall(require, "src.import.CacheFs")
   if ok and CacheFs then
     if CacheFs.readActive then
@@ -551,6 +556,7 @@ local function beginFlip()
 end
 
 function TrainerCard.update(dt)
+  ScreenFade.update(TrainerCard)
   local f = TrainerCard._flip
   if not f then return end
   if f.phase == "down" then
@@ -676,7 +682,19 @@ function TrainerCard.show(opts)
   TrainerCard._onClose = opts.onClose
   ensureAssets()
   Stack.push("trainer", TrainerCard, { hideBelow = true, fullscreen = true })
-  play_se("open")
+  TrainerCard._menuFade, TrainerCard._screenFade = opts.menuFade, nil
+  if opts.menuFade then
+    -- pokefirered/src/trainer_card.c:536
+    ScreenFade.enter(TrainerCard, function() play_se("open") end)
+  else
+    play_se("open")
+  end
+end
+
+local function leave()
+  -- pokefirered/src/trainer_card.c:575
+  if TrainerCard._menuFade then return ScreenFade.leave(TrainerCard, TrainerCard.close) end
+  TrainerCard.close()
 end
 
 function TrainerCard.close()
@@ -698,18 +716,18 @@ end
 -- src/trainer_card.c:550 STATE_HANDLE_INPUT_FRONT / :587 STATE_HANDLE_INPUT_BACK
 function TrainerCard.handleInput(inp)
   if not TrainerCard.open or not inp then return end
-  if TrainerCard._flip then return end
+  if TrainerCard._flip or ScreenFade.active(TrainerCard) then return end
   if TrainerCard.side == "front" then
     if inp:wasPressed("a") then
       beginFlip()
     elseif inp:wasPressed("b") then
-      TrainerCard.close()
+      leave()
     end
   else
     if inp:wasPressed("b") then
       beginFlip()
     elseif inp:wasPressed("a") then
-      TrainerCard.close()
+      leave()
     end
   end
 end
@@ -1087,8 +1105,15 @@ local function drawRse(c)
   love.graphics.setColor(1, 1, 1, 1)
 end
 
+local draw_card
+
 function TrainerCard.draw()
   if not TrainerCard.open then return end
+  draw_card()
+  ScreenFade.draw(TrainerCard)
+end
+
+draw_card = function()
   if TrainerCard._rse then
     return drawRse(TrainerCard._card or gatherRse(TrainerCard._session))
   end

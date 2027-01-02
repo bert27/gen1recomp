@@ -1,6 +1,9 @@
 # Native modding
 
-Use [Portable API 3](#portable-api-3) for a common interface across all three generations. The existing sections below retain the API 1/2 reference.
+Use [Portable API 3](#portable-api-3) across generations. For HeartGold,
+SoulSilver, Black and White, start with the [DS capability matrix](mod-api-ds.md) and
+the [combined build guide](johto-unova.md). The API 1 and 2 reference
+below applies to Gen 1–3.
 
 The modding book lives on the
 [project wiki](https://github.com/bryanthaboi/gen1recomp/wiki).
@@ -83,7 +86,7 @@ Every mod contains a root `manifest.json` defining its metadata, supported games
 | `entry` | `string` | Entry Lua file path relative to mod root (usually `"main.lua"`). |
 | `profile` | `string` | Mod profile: `"content"`, `"overhaul"`, or `"total_conversion"`. |
 | `category` | `string` | Categorization chip (e.g. `"GAMEPLAY"`, `"CONTENT"`, `"UI"`, `"AUDIO"`). |
-| `games` | `array` | Supported families `gen1`, `gen2`, `gen3`, individual versions `red`, `blue`, `yellow`, `gold`, `silver`, `crystal`, `firered`, `leafgreen`, `ruby`, `sapphire`, `emerald`, or `all`. |
+| `games` | `array` | Version IDs, generations (`gen1` through `gen5`) or families (`frlg`, `rse`). `all` covers Gen 1–3 only. DS targets require API 3. |
 | `game_version`| `string` | Semver range of required engine version (e.g. `">=0.0.0-dev <2.0.0"`). |
 | `priority` | `integer` | Load priority order (lower numbers load earlier; dependencies always precede dependents regardless of priority). The player can override it from the launcher MODS tab (Sort -> Load order) or the in-game manager; dependencies and a cart's `load_order` still win. |
 | `dependencies` | `array` | Hard required dependencies. A mod will not load if a required dependency is missing or disabled for the active game. |
@@ -96,6 +99,12 @@ Every mod contains a root `manifest.json` defining its metadata, supported games
 | `github` | `string` | GitHub repository (`"owner/repo"`) used for update checks and dependency download links. |
 
 ### Declaring Dependencies & Scoping
+
+Use `heartgold` or `soulsilver` for one Johto game and `gen4` for both.
+Use `black` or `white` for one Unova game and `gen5` for both.
+Use the same names in dependency scopes. Omitting `games` defaults to
+Gen 1, with Gen 2 added if `gen2compat` is true. All DS games require
+explicit targets and ignore compatibility overrides.
 
 Dependencies in `dependencies` and `optional_dependencies` can be declared in several formats:
 
@@ -292,6 +301,44 @@ quoted `assets/generated/...` literal passed straight to a view's
 `assets:path` or `assets:info`; any other cache path in a mod file, including
 `mod.assets:path("assets/generated/...")`, still fails MK301. The API never changes
 `mod.game`, the active `Data` table, `GameVersion`, or cache mount state.
+
+## Gen 3 PNG overrides
+
+FireRed, LeafGreen, Ruby, Sapphire and Emerald use the same mod search order
+as Gen 1 and 2. Find the original in `<version>/data/generated/gba/`.
+Copy its path starting at `gba/` under your mod's `overrides/` folder.
+Enable the mod and restart the game. Leave the imported files alone.
+
+For example, open `map_tree/maps/PalletTown/header.json` in FireRed.
+It lists dimensions, events, script references and both tileset names.
+`gTileset_General` is shared. Edit `gTileset_PalletTown` for the local art.
+
+```text
+overrides/gba/map_tree/tilesets/gTileset_PalletTown/tiles.png
+overrides/gba/trainers/front/professor_oak.png
+overrides/gba/pokemon/front/bulbasaur.png
+overrides/gba/pokemon/back/charizard.png
+overrides/gba/ow/red_normal.png
+```
+
+- Tilesets are 128 pixels wide, 16 tiles across. Keep the original height
+  (40 pixels for Pallet Town) and the 8x8 tile order. Save an 8-bit indexed,
+  non-interlaced PNG with indices 0 to 15. Disable palette optimization.
+  The PNG shows one ROM palette for preview. Each metatile selects its own
+  bank in game. Paint by index, keeping 0 clear on upper layers. Editing
+  palette colors alone has no effect. Animated cells still use ROM frames.
+- For sprites use an 8-bit PNG with transparency. Keep the exact sheet
+  size, frame order and vertical stacking. Trainer and Pokemon frames are
+  64x64, icons are 32x32 per frame. Red's walking sheet is 16x640.
+  Shiny, alternate forms and Emerald's 64x128 `front_anim` sheets have
+  separate paths. Change both the static and animated art when applicable.
+  Dynamic effects such as Spinda spots have separate source data.
+- `grid.bin` and `border.bin` contain little-endian map words. Use the map
+  registry below for layout edits. `metatiles.bin`, `attributes.bin` and
+  `palettes.bin` retain tile references, collision/layer flags and BGR555
+  banks. The renderer keeps packed `.idx` and `.rgba` files for fast loads.
+  These are not PNG override targets. Files such as `audio/songs/mus_pallet.bin`
+  contain M4A sequence data. Unnamed song slots use `unused_<id>.bin`.
 
 ## Editing maps in Tiled
 
@@ -630,7 +677,7 @@ end)
 
 Return `"set"` or `"shift"`; anything else reads as the vanilla answer.
 
-The hook runs in every generation. Red, Blue and Yellow ask it on every
+The hook runs in Gen 1–3. Red, Blue and Yellow ask it on every
 trainer replacement; the other games ask at the point the cart reads the option
 bit, after its own link, party-size and fainted-mon gates, so a battle that
 would never offer the switch never calls it there. `battle` is the generation's battle
@@ -656,14 +703,14 @@ end)
 no prompt, clipped to the naming grid's ten characters (an empty string names
 nothing). Anything else queues the prompt.
 
-The hook fires on wild captures in every generation, after the mon is stored
+The hook fires on wild captures in Gen 1–3, after the mon is stored
 and at the moment the cart would ask. In Gold, Silver and Crystal ctx is the
 same `{ battle, name, game }`, `mon` is the native Gen 2 mon, and the hook
 runs before `pokemon.caught`. In FireRed, LeafGreen, Ruby, Sapphire and
 Emerald it runs after the new-dex page, `mon.species` is the numeric species,
 and ctx adds `species` (name) and `speciesId` (number); the party
 `pokemon.caught` has already fired, the PC one fires after the hook. Under API
-3, `mon` is the portable mon record on every game. A skipped question on a
+3, this hook receives the portable mon record. A skipped question on a
 full party still prints the sent-to-PC line, naming the mon by the nickname
 the hook gave it.
 
@@ -690,7 +737,7 @@ in any box, and `pokemon.caught` reports `destination = "mod"` so the mode can
 find its own custody again. Anything falsy deposits into the current box as
 always.
 
-The hook runs in every generation, only when the party is full. A claimed
+The hook runs in Gen 1–3, only when the party is full. A claimed
 catch is still marked in the #DEX, but nothing asks for a nickname and no
 sent-to-PC line prints. On Red, Blue, Yellow, Gold, Silver and Crystal the
 cart refuses to throw a ball when the party and the current box are both full,
@@ -700,6 +747,18 @@ with `battle` the Gen 2 battle screen. In FireRed, LeafGreen, Ruby,
 Sapphire and Emerald `mon.species` is the numeric species and ctx adds
 `species` (name) and `speciesId` (number), as `catch.nickname` does. Under API
 3, `ctx.mon` is the portable mon record.
+
+## Yellow's partner species
+
+Yellow picks the player's partner by species plus the player's OT ID and name, as the cart's `IsThisPartyMonStarterPikachu` does. That covers the follower, happiness and mood, the PC refusals, the surfing sprite, the recorded cries and PIKACHU VOL, the evolution-stone refusal, the Oak's Lab gift and the Pallet Town grass battle. `partner.species` names the species:
+
+```lua
+mod.hooks:wrap("partner.species", function(next, ctx)
+  return "CLEFAIRY"
+end)
+```
+
+`ctx` is `{ save, game }`. With nothing wrapped the answer is `PIKACHU`. Return a species id; any other value keeps `PIKACHU`. The hook is asked on Yellow only, so Red and Blue always answer `PIKACHU`. The cry paths ask with no save, so `ctx.save` and `ctx.game` can be nil; answer from the mod's own state. The OT check still applies, so a gift or wild mon of the partner species from another mod is an ordinary mon. The title screen, the Oak speech demo and the follower sheet have their own seams.
 
 ## Gifts
 
@@ -735,7 +794,7 @@ the level) is read back.
   Day-Care egg. `species` is the species name, `speciesId` the number, and an
   egg's `level` is always 5.
 
-Under API 3, `species` is the portable id on every game. The script's own
+Under API 3, this hook receives the portable species ID. The script's own
 "received X" line prints before the gift is built, so it names the species
 the script asked for.
 
@@ -868,8 +927,11 @@ state it already has. On a claimed frame:
   it does not, and your pipeline draws them, for example with
   `FieldView.draw(ctx.game, ctx.vw, ctx.vh, { actorsOnly = true, billboard = true })`.
 - The returned canvas is the whole world: the engine's compositor blits it
-  and skips `worldCanvas` and `uprightCanvas`. A `render.compose` hook can
-  tell a claimed frame from `ctx.worldOverride`.
+  and skips `worldCanvas` and `uprightCanvas`. A canvas of `ctx.width` x
+  `ctx.height` is drawn 1:1; any other size is stretched over the view with
+  linear filtering, so a reduced-resolution scene can be returned as is. A
+  `render.compose` hook can tell a claimed frame from `ctx.worldOverride`,
+  which may be that smaller canvas.
 
 On Gen 3, `ctx` carries `claimed = true`, `level`, `actorMode`, `transition`, `game`,
 `vw`/`vh` (the field view in GBA pixels), `cam` (`x`, `y`: the field camera)
@@ -892,6 +954,12 @@ is a black field with no characters, and `Display.blankFrames` counts it. A
 retired pipeline is tried again the next time options are applied; until then
 the field stays black, with its error in the mod manager. Battles, full-screen
 menus and the map behind a shop's lists are unchanged.
+
+### Gen 4 and 5 field
+
+HeartGold, SoulSilver, Black and White take the same records. `drawWorld` needs `gen4 = true`
+or `gen5 = true` there, and its `ctx` describes a 3D camera. See
+[render pipelines](mod-api-ds.md#render-pipelines) in the DS guide.
 
 ## Variable-size overworld sprites
 
@@ -1150,7 +1218,7 @@ animation/messages, forced choices, and every phase that cannot safely be
 checkpointed remain excluded. Exceptions are contained by normal hook isolation
 and fall through without advancing a turn.
 
-Trainer encounters on every generation also expose `trainer.before_battle` after the
+Trainer encounters in Gen 1–3 also expose `trainer.before_battle` after the
 challenge text and immediately before battle construction. This lets a mod
 defer the encounter while it collects a player choice through a registered
 screen, then resume with a battle-local view of the save party:
@@ -1272,6 +1340,8 @@ without `POKEPORT_TOUCH` (synthesized `istouch` mouse twins are dropped, so
 a mobile touch fires once), and focus or visibility loss and input recovery
 deliver a `"cancelled"` for every pointer the hook saw pressed but not yet
 released. Return `true` without calling `next` to consume the event.
+In Generations 1–3, consuming a press prevents that tap or left click from
+starting a walk.
 
 `input.key` (RFC 0020) and `input.gamepad` (RFC 0020) deliver raw keyboard
 and gamepad events *before* anything else in the engine sees them --
@@ -1298,11 +1368,8 @@ navigation), calling `next` immediately otherwise.
 `input.wheel` (RFC 0020) delivers the mouse wheel. The callback receives
 `(next, game, dy)`, where `dy` is the same vertical delta
 `love.wheelmoved`'s second argument carries (the engine does not currently
-read the horizontal delta either). Contract-identical to `input.pointer`:
-return `true` without calling `next` to consume. As with `input.pointer`,
-no current engine behavior reads what the hook chain returns -- "consume"
-here means "stop other mods in the chain from also seeing this event," not
-"suppress the zoom," which today has no way to be gated at all.
+read the horizontal delta either). In Generations 1–3, call `next(game, dy)`
+to pass the event on to later handlers and the built-in zoom.
 
 `mod.input` presses GB buttons source-safely. `mod.input:tap(game, btn)`
 queues exactly one `wasPressed` edge for the next fixed step and holds
@@ -1549,6 +1616,31 @@ really quit -- for a platform host that owns its own "return to launcher"
 UI and would otherwise get looped straight back into the game it just
 quit.
 
+The `session.ending` event fires once with `{ game = game }` when a game
+session ends (EXIT GAME or any other return to the launcher), before
+the game is reset and while the mod runtime is still installed. A mod that
+starts `love.thread` workers must send them their quit and wait for them
+here. On iOS and macOS the launcher comes back through an in-process LOVE
+restart, and a worker still running keeps `love.filesystem` alive, so the
+next boot fails with "Failed to initialize filesystem: already
+initialized". On Android the process stays up between sessions, so workers
+not stopped here pile up across relaunches.
+
+The engine keeps track of every thread a mod starts through `love.thread`.
+After `session.ending` it waits up to a second for them to finish. A thread
+still running then is logged with the id of the mod that started it, and the
+engine rebuilds the launcher in process instead of restarting LOVE, since a
+restart with a live thread cannot boot again. A restart asked for later (from
+the launcher or a mod manager) is refused the same way while the thread runs.
+On Android the wait and the log line are the same, and the launcher is rebuilt
+in process as always. Threads started through `mod.job` are tracked too.
+
+Draw hooks (`render.*` and `battle.overlay`) run fenced: after each link
+returns or throws, the engine unwinds the `love.graphics` stack to the
+depth the link started at and rebinds the canvas it started with, and
+every frame ends on the screen with an empty stack before `present`.
+A link that leaves a push or a canvas behind gets one warning in the log.
+
 A manifest may also declare `force_enable_env`, an environment variable
 name that re-enables the mod regardless of a saved disable in
 `options.mods` when that variable is set to `"1"`. This is for a mod that
@@ -1654,8 +1746,9 @@ end
 ```
 
 `get(url, opts)` returns an opaque handle, or `nil` plus a reason. `opts`
-takes `accept` (a request Accept header) and `maxSeconds` (clamped to 30).
-`poll(handle)` returns `{ status, body, err, progress }` where `status` is
+takes `accept` (a request Accept header) and `maxSeconds` (clamped to 30),
+plus `method`, `body` and `contentType` for a POST (see below).
+`poll(handle)` returns `{ status, body, err, code, progress }` where `status` is
 `"pending"`, `"ok"`, `"error"` or `"cancelled"`; it is a copy, and it never
 blocks, so calling it every frame is the intended use. `release(handle)`
 frees a finished job - do it, or you will hit the ceiling. `cancel(handle)`
@@ -1672,9 +1765,21 @@ The rules worth knowing before you design around it:
   `get` returns `nil` and a reason until you release something.
 - **Handles are yours alone.** A handle from another mod, a fabricated
   table, or a guessed number all poll as `"error"`.
-- **Your mod id is in the User-Agent**, so a server operator can see who is
-  calling and a mod cannot pose as the launcher.
+- **The engine writes the User-Agent**:
+  `<id>/<version> (Gen1Recomp <engine version>; <OS>)`, so a server operator
+  can see which mod and version is calling and a mod cannot pose as the
+  launcher.
 - Jobs are released when your mod unloads.
+
+**POST.** `mod.fetch:request(url, { method = "POST", body = "...",
+contentType = "application/x-www-form-urlencoded" })` sends a body and returns
+the reply through the same handle, so credentials go in the body rather than
+the URL. POST is https only, and a redirect never drops to http. The body is a
+string up to 512 KiB, and `contentType` is
+`application/x-www-form-urlencoded` (the default), `application/json` or
+`text/plain`, optionally with `; charset=...`. `accept` and `maxSeconds` work
+as for `get`. A 4xx or 5xx reply still polls `"ok"`, so check `code`. The
+engine never logs a request body.
 
 This is deliberately not `love.thread`. A LÖVE thread is a fresh Lua state
 with a full standard library that the sandbox cannot reach, so handing one
@@ -1710,7 +1815,7 @@ polled and released through `mod.fetch:poll` / `mod.fetch:release`. `opts`
 is a closed list with one switch: `format`, either `"text"` (the default)
 or `"json"`. `json` wraps the body in an envelope of `{ ts, mod, format,
 body }` so a server can attribute and sort reports; any other key or value
-is refused before a job is submitted. The body is capped at 64 KB, the
+is refused before a job is submitted. The body is capped at 512 KiB, the
 transfer is bounded by the same worker ceilings as `mod.fetch`, and the
 response body is never returned to the mod.
 
@@ -1822,7 +1927,9 @@ engine-owned facility, not a compat shim -- for HTTP that facility is
 
 ## Portable API 3
 
-A mod opts in with `"api": 3` and lists the games it claims. One entry file then runs on every claimed game with the same names, record shapes and units. **Gen 1 is the source of truth**: Gen 2 and Gen 3 add capabilities and keep the inherited contracts. Shared names are registrable everywhere, but a feature only does something where the native game has it; the API never invents gameplay a cart lacks (no Gen 3 phone, radio or apricorns).
+A mod opts in with `"api": 3` and lists the games it supports. One entry
+file can handle several games. Check `mod:supports` for the capabilities
+you need on the active game.
 
 ```json
 {
@@ -1837,7 +1944,17 @@ A mod opts in with `"api": 3` and lists the games it claims. One entry file then
 
 `api` 1 and `api` 2 mods behave exactly as before; the sections above describe their contracts. The engine's `modApi` is 3 (`src/core/Version.lua`). API 3 is a per-manifest opt-in, not a rewrite of the `mod` object: `mod.content`, `mod.events`, `mod.hooks`, `mod.world` and `mod.battle` keep their names and are replaced by portable services for `api >= 3` mods only.
 
-[Gen 2 compatibility](mod-api-gen2-compat.md) and [Gen 3 compatibility](mod-api-gen3-compat.md) list what each generation serves, game by game.
+The examples below cover Gen 1–3. See [Gen 2 compatibility](mod-api-gen2-compat.md),
+[Gen 3 compatibility](mod-api-gen3-compat.md) and the [DS capability matrix](mod-api-ds.md)
+for the features each game provides.
+
+To target every DS game, use `"games": ["gen4", "gen5"]` or generate
+a starter with the command below. The [DS Step Journal](../mods/examples/example_ds_journal/)
+shows how to read a location, count steps and draw on the primary screen.
+
+```sh
+python3 tools/modkit.py scaffold my_journal --api 3 --games gen4,gen5
+```
 
 ### One entry file
 
@@ -1873,6 +1990,7 @@ The portable registries are `pokemon`, `moves`, `items`, `trainers` and `encount
 - Species: `baseStats.hp`, `attack`, `defense`, `speed`, `special`; `level1Moves`, `learnset = { { level = 9, move = "TACKLE" } }`, `evolutions = { { method = "LEVEL", level = 16, species = "CHARMELEON" } }`; string species, move, item, type and growth-rate IDs.
 - Gen 2 `levelMoves` and `into`, and Gen 3 numeric tables, are translated to that shape. Writing `special` sets both later Special stats; optional `specialAttack` and `specialDefense` carry the split, and Gen 1 requires them equal.
 - Species `battleScaleFront`, `battleScaleBack` and `battleTheme` are top-level fields on Gen 1 and Gen 2. Gen 3 refuses them with `nil, reason`. The other Gen 1 presentation fields (`icon`, `cry`, `palette`) and the Gen 1 move extras (`anim`, `highCrit`, `fixedDamage`, `multiHit`, `chargeText`, `semiInvulnerable`, `counterable`) are Gen 1 only.
+- Fields that one generation's records have are written as in that game, and refused elsewhere. Species: `eggGroups` and `cry` in Gen 2; `abilities`, `friendship` and `eggGroups` in Gen 3. Moves: `target` and `flags` in Gen 3. Items: `heldEffect`, `heldParameter`, `fieldMenu`, `battleMenu`, `canSelect`, `teaches`, `tmLabel` and `tmNumber` in Gen 2; `fieldUse`, `holdEffect`, `holdEffectParam`, `importance`, `registrability`, `battleUsage` and `secondaryId` in Gen 3.
 - Moves use Gen 1 effect IDs such as `NO_ADDITIONAL_EFFECT`.
 - Trainers: `parties = { { { species = "MEW", level = 5 } } }` plus `partyNames`. Encounter slots: `{ species = "MEW", level = 5 }`; a shared encounter write applies to every Gen 2 time of day.
 - Text keeps the Gen 1 control characters with symbolic placeholders such as `{PLAYER}`.
@@ -1887,13 +2005,17 @@ Registries whose Gen 2 or Gen 3 shape differs from Gen 1 and that have no canoni
 ```lua
 local ok, reason = mod:supports("content", "pokemon")
 local canFly = mod:supports("world", "flyTo")
+local canSubmit = mod:supports("battle", "submit")
 local hasHook = mod:supports("hooks", "core.logic_speed")
 local hasEvent = mod:supports("events", "world.stepped")
 ```
 
-Surfaces are `content`, `world`, `hooks` and `events`. Every content handle also has `supports()` and an `available` boolean. Content and world answers describe implemented interfaces; game state may still refuse a call.
+Surfaces are `content`, `world`, `battle`, `hooks` and `events`. Every content handle also has `supports()` and an `available` boolean. A supported call can still fail when the required game state is unavailable.
 
-For `hooks` and `events` the answer is **native per version**: a name returns true only on the versions that have a call site. Names with a call site in every generation (`pokemon.level_visible`, `battle.field_residual`, `core.logic_speed`, `trainer.before_battle`, `catch.nickname`, `battle.style`, `catch.party_full`, `pokemon.before_give`, `item.use`, `world.talk`) are true on every game, and a name raised in only some generations answers true for those generations alone (`transition.style` is Gen 1 and Gen 2; `mod.options_changed` is true everywhere); Gen 2 additions follow the cart (`phone.call_received`, `radio.channel`, `phone.contact_list` and the intro cinema are Gold, Silver and Crystal only; `shiny.roll`, `gender.roll`, `held_item.trigger`, `breeding.compatibility`, `egg.hatched`, `happiness.changed`, `pokerus.infected` and the roamer events are true on Gen 2 and Gen 3). Custom `mod.<id>.*` events are always true.
+For `hooks` and `events`, the answer depends on the active game. Both DS
+games raise `world.stepped` and offer `render.hud`. A hook available on
+Gen 1–3, such as `battle.style`, can be absent on both DS games.
+`partner.species` is Yellow only. Custom `mod.<id>.*` events are always supported.
 
 `hooks:wrap`, `events:on` and `events:once` accept any catalogued name on any game, so one source file loads everywhere; a subscription to a name the game does not raise simply never fires. Unknown names raise. Check `mod:supports` before relying on a callback.
 
@@ -1910,7 +2032,7 @@ mod.events:once("world.stepped", function()
 end)
 ```
 
-- `mod:<key>` flags are private booleans in the mod's save bucket on every generation. Symbolic native flags need authoritative constants for the version; Crystal does not reuse Gold's mapping.
+- Where `setFlag` is supported, `mod:<key>` flags are private booleans in the mod's save bucket. Symbolic native flags need authoritative constants for the version. Crystal has its own mapping.
 - `party()` returns detached Pokémon with `nickname`, `stats.special`, string IDs, short statuses (`SLP`, `PSN`, `BRN`, `FRZ`, `PAR`) and moves as `{ id, pp, maxPp }`.
 - `activeBlockAt(mapId, x, y)` returns a native block ID plus `tileSize`, `cellSize`, `coordinateBase` and `kind`. Blocks are 32 px on Gen 1 and 2 and 16 px on Gen 3, zero-based. It is never a collision byte.
 - `spawnNpc(mapId, objDef)` takes a detached `maps[].objects` shape and returns a session ID `mapId .. "_obj_" .. index`; `npc(mapId, id)` resolves it. Handles expose movement, facing, placement, passability and `setAppearance(spriteId)`. `removeNpc` removes only the calling mod's runtime NPCs. Runtime NPCs survive map reloads in a session but are not saved; respawn on load. A permanent NPC belongs in a map content patch.
@@ -1921,7 +2043,7 @@ end)
 
 `queueScript(rows, { onDone = function(ok, reason) end })` validates the whole list before running anything, waits for native completion between asynchronous rows, reports completion once and cancels with a replaced session. Rows are `{ verb, arg... }`; `text`, `setflag` and `clearflag` are aliases of `show_text`, `set_flag` and `clear_flag`. At most 1024 rows.
 
-Common rows, available on all three generations:
+The following script rows are available on Gen 1–3.
 
 | Group | Verbs |
 | --- | --- |
@@ -1948,7 +2070,7 @@ For single actions use `warpTo(mapId, x, y, facing, options)` or `startWildBattl
 
 ```lua
 local snapshot = mod.battle:snapshot()
-if snapshot and snapshot.prompt == "menu" then
+if snapshot and snapshot.prompt == "menu" and mod:supports("battle", "submit") then
   mod.battle:submit({ id = 1, revision = snapshot.revision, kind = "menu", choice = "fight" })
 end
 ```
@@ -1957,13 +2079,13 @@ Use a fresh, increasing intent ID per mod; native prompt, stale-revision and rep
 
 ### Hooks and events
 
-`mod.hooks:wrap(name, function(next, ...) end)` and `mod.events:on/once` keep their forms. API 3 converts record-valued payloads at the boundary (including mutable `pokemon.before_give`). Priorities, unsubscribe closures, owner rollback and the run-vanilla-at-most-once rule are unchanged. Game, battle and context handles stay native. A mod may subscribe to another mod's events but only emit under its own `mod.<id>.*` prefix; engine events cannot be forged. The start-menu hook exposes executable `onSelect` rows on every generation. `fieldmove.eligibility` returns nil or a member of `ctx.party` (or the matching `ctx.save.party` entry); any other table is an error and the downstream answer stands. A `trainer.party` row the mod builds needs `species`.
+`mod.hooks:wrap(name, function(next, ...) end)` and `mod.events:on/once` keep their forms. API 3 converts record-valued payloads at the boundary (including mutable `pokemon.before_give`). Priorities, unsubscribe closures, owner rollback and the run-vanilla-at-most-once rule are unchanged. Game, battle and context handles stay native. A mod may subscribe to another mod's events but only emit under its own `mod.<id>.*` prefix; engine events cannot be forged. In Gen 1–3 the start-menu hook exposes executable `onSelect` rows. `fieldmove.eligibility` returns nil or a member of `ctx.party` (or the matching `ctx.save.party` entry); any other table is an error and the downstream answer stands. A `trainer.party` row the mod builds needs `species`.
 
-`ui.party.submenu` receives `(game, items, mon, ctx)` and returns the rows to show. On the field list (`ctx.battle` false) a row `{ label = "CUT", move = "CUT" }` runs that field move for the selected Pokémon on all three generations, whether or not the Pokémon knows it; the badge, terrain and map checks still apply. `move` takes the move name with or without the `MOVE_` prefix. `label` defaults to the move's name, and a row that also carries `onSelect` stays an `onSelect` row (the move key is ignored). Gen 3 also accepts `{ label, action = <the game's field-move label> }`, and only takes moves that version's party menu has a field-move slot for (no DIVE or SECRET POWER on FireRed and LeafGreen). Battle and choose lists stay strict: they keep vanilla rows and `onSelect` rows, and on Gen 3 any other row makes the engine keep the vanilla list.
+`ui.party.submenu` receives `(game, items, mon, ctx)` and returns the rows to show. On the field list (`ctx.battle` false) a row `{ label = "CUT", move = "CUT" }` runs that field move for the selected Pokémon in Gen 1–3, whether or not the Pokémon knows it; the badge, terrain and map checks still apply. `move` takes the move name with or without the `MOVE_` prefix. `label` defaults to the move's name, and a row that also carries `onSelect` stays an `onSelect` row (the move key is ignored). Gen 3 also accepts `{ label, action = <the game's field-move label> }`, and only takes moves that version's party menu has a field-move slot for (no DIVE or SECRET POWER on FireRed and LeafGreen). Battle and choose lists stay strict: they keep vanilla rows and `onSelect` rows, and on Gen 3 any other row makes the engine keep the vanilla list.
 
 ### Screens on Gen 3
 
-`mod.ui.push(game, id, ...)` pushes a screen registered in `content.screens`. The Gen 3 bridge is what an `api` 3 mod gets from `mod.ui` (`ModUI.forApi`); `api` 1 and 2 mods keep the Screens-based `push` and the Gen 1 `TextBox`. Gen 3 has no builtin Gen 1 screens, so an unregistered id raises. A screen state table (`enter`, `update`, `draw`, `exit`, optional `isOpaque`) draws into the 160x144 interior of the 240x160 GBA frame, translated to (40, 8); set `gbaCanvas = true` on the state to draw in the full 240x160 space instead. `screen.pushed` and `screen.popped` are raised.
+`mod.ui.push(game, id, ...)` pushes a screen registered in `content.screens`. The Gen 3 bridge is what an `api` 3 mod gets from `mod.ui` (`ModUI.forApi`); `api` 1 and 2 mods keep the Screens-based `push` and the Gen 1 `TextBox` and `Font`. Gen 3 has no builtin Gen 1 screens, so an unregistered id raises. A screen state table (`enter`, `update`, `draw`, `exit`, optional `isOpaque`) draws into the 160x144 interior of the 240x160 GBA frame, translated to (40, 8); set `gbaCanvas = true` on the state to draw in the full 240x160 space instead. `screen.pushed` and `screen.popped` are raised. The screen's `update` reads `game.input` as it does on Gen 1 and Gen 2, and a press that pops the screen is spent on it, so B (or A on a close row) never also reaches the menu underneath, such as OPTION. On Gen 3 `mod.ui.Font` draws with the game's own font and window frame: `draw`, `width`, `drawBox` (the frame sits inside the box, as on Gen 1), `drawCode` for `Theme.cursor` and `Theme.moreArrow`, and `lineHeight()`. Gen 3 text is about 15 pixels tall, so lay rows out 16 pixels apart. Its other fields (`encode`, `split`, `advanceOf`, `spansFitting` and the rest) are the Gen 1 font's. The other widgets (`Menu`, `ListMenu`, `ChoiceBox`, `QuantityBox`, `NamingScreen`, `PicBox`) and a direct `require("src.render.Font")` draw with the Gen 1 tile font, which a Gen 3 game does not load, so their text does not show there.
 
 `mod.ui.TextBox.new(game, text, onDone, opts)` opens the native message window. `opts.choice` and `opts.stay` raise an error on Gen 3; use the `ask` or `choice` script rows for questions.
 

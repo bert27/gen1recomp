@@ -17,7 +17,7 @@ end
 -- kind "host"    = system curl (scrub both).
 function HostShell.curlEnvPrefix(kind)
   local unset = ""
-  if kind ~= "bundled" and os.getenv("APPIMAGE") then
+  if kind ~= "bundled" and (os.getenv("APPIMAGE") or os.getenv("FLATPAK_ID")) then
     unset = unset .. "-u LD_LIBRARY_PATH "
   end
   if os.getenv("LD_PRELOAD") then unset = unset .. "-u LD_PRELOAD " end
@@ -602,6 +602,10 @@ local function push(list, ...)
   for i = 1, select("#", ...) do list[#list + 1] = select(i, ...) end
 end
 
+-- Tells the staged files of one worker thread from those of another.
+local STAGE = {}
+local STAGE_ID = tostring(STAGE):match("(%x+)$") or "0"
+
 local function winStage(kind, text)
   local fs = love and love.filesystem
   if not (HostShell.isWindows() and fs and fs.write and fs.getSaveDirectory) then
@@ -609,7 +613,7 @@ local function winStage(kind, text)
   end
   local okDir, saveDir = pcall(fs.getSaveDirectory)
   if not okDir or type(saveDir) ~= "string" or saveDir == "" then return nil end
-  local name = ("gen1recomp-%s-%d-%d.tmp"):format(kind, os.time() % 1000000,
+  local name = ("gen1recomp-%s-%s-%d-%d.tmp"):format(kind, STAGE_ID, os.time() % 1000000,
     math.random(0, 999999))
   local okWrite, wrote = pcall(fs.write, name, text)
   if not okWrite or not wrote then return nil end
@@ -640,7 +644,8 @@ local function haveRequestBridge()
     return false
   end
   local osName = love.system.getOS and love.system.getOS()
-  return osName == "Android" or osName == "iOS" or osName == "UWP"
+  return osName == "Android" or osName == "iOS" or osName == "NX"
+    or osName == "UWP"
 end
 
 -- Is any transport available at all?  Callers gate on this, never on curl.
@@ -795,7 +800,7 @@ function HostShell.httpPost(url, body, contentType, userAgent, maxTime)
       local dir = os.getenv("TEMP") or os.getenv("TMP")
       if not dir or dir == "" then dir = os.getenv("TMPDIR") or "/tmp" end
       local sep = dir:find("\\") and "\\" or "/"
-      return dir .. sep .. ("gen1recomp-post-%d.tmp"):format(
+      return dir .. sep .. ("gen1recomp-post-%s-%d.tmp"):format(STAGE_ID,
         (os.time() % 1000000) * 100 + math.random(0, 99))
     end
     local bodyPath, removeBody = winStage("post", body)
@@ -932,8 +937,8 @@ local function requestStagingPath(kind)
   end
   local sep = dir:find("\\") and "\\" or "/"
   requestSeq = requestSeq + 1
-  return dir .. sep .. ("gen1recomp-req-%s-%d-%d-%d.tmp"):format(
-    kind, os.time() % 1000000, requestSeq, math.random(0, 999999))
+  return dir .. sep .. ("gen1recomp-req-%s-%s-%d-%d-%d.tmp"):format(
+    kind, STAGE_ID, os.time() % 1000000, requestSeq, math.random(0, 999999))
 end
 
 local function writeStagingFile(kind, text)
@@ -1008,6 +1013,7 @@ function HostShell.httpRequest(url, opts)
   end
 
   local argv = curlBase(false, 10, maxTime)
+  if url:match("^https://") then argv[5] = "=https" end
   push(argv, "-X", method, "-H", { abs = headerPath, prefix = "@" })
   if body then
     push(argv, "--data-binary", { abs = bodyPath, prefix = "@" })

@@ -19,6 +19,7 @@ local Collision = require("src.world.Collision")
 local Logger = require("src.core.Logger")
 local GameVersion = require("src.core.GameVersion")
 local ModRuntime = require("src.mods.Runtime")
+local Partner = require("src.world.Partner")
 
 local PikachuFollower = {}
 
@@ -67,7 +68,7 @@ function PikachuFollower.starterInParty(save, needHealthy)
 end
 
 function PikachuFollower.isStarterPikachu(save, mon)
-  if not (mon and mon.species == "PIKACHU") then return false end
+  if not (mon and Partner.is(mon.species, save)) then return false end
   local player = save.player or {}
   return mon.otId == player.id and mon.ot == player.name
 end
@@ -87,7 +88,7 @@ function PikachuFollower.modifyHappiness(save, reason, mon)
   if not row then return end
   if reason == "GYMLEADER" or reason == "WALKING" then
     if not PikachuFollower.starterInParty(save, true) then return end
-  elseif not (mon and mon.species == "PIKACHU") then
+  elseif not (mon and Partner.is(mon.species, save)) then
     return
   end
   local h = happiness(save)

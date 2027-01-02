@@ -402,6 +402,7 @@ local function drawEntry(e, camX, camY)
   love.graphics.draw(e.sheet.image, q, x + (e.a.hflip and fw or 0), y + (e.a.vflip and fh or 0), 0,
     e.a.hflip and -1 or 1, e.a.vflip and -1 or 1)
 end
+FxRse.drawEntry = drawEntry
 
 
 local function st()
@@ -996,10 +997,10 @@ end
 -- One record per effect / object, refilled each frame, drawn by a shared
 -- function that reads it (as FieldView's npcActors are): collectActors runs
 -- every frame over every object on the map.
-local entryActors = setmetatable({}, { __mode = "k" })
-local disguiseActors = setmetatable({}, { __mode = "k" })
-local berryActors = setmetatable({}, { __mode = "k" })
-local shadowActors = setmetatable({}, { __mode = "k" })
+local entryActors = setmetatable({}, { __mode = "kv" })
+local disguiseActors = setmetatable({}, { __mode = "kv" })
+local berryActors = setmetatable({}, { __mode = "kv" })
+local shadowActors = setmetatable({}, { __mode = "kv" })
 
 local function pushActor(pool, key, actors, sortY, elevation, x, y, draw)
   local a = pool[key]
@@ -1010,6 +1011,7 @@ local function pushActor(pool, key, actors, sortY, elevation, x, y, draw)
   a.elevation, a.sortY, a.x, a.y = elevation or 3, sortY, x, y
   a.i, a.draw = 95000 + #actors, draw
   a.priority, a.subpriority, a.fixedPriority, a.disguiseObject = nil, nil, nil, nil
+  a.anchorX, a.anchorY = nil, nil
   actors[#actors + 1] = a
   return a
 end
@@ -1079,6 +1081,7 @@ function FxRse.collectActors(actors, camX, camY)
           a.fxImage, a.fxQuad, a.fxObject, a.fxFade = sheet.image, q, eo, O.fadeAlpha
           -- pokeemerald/src/field_effect_helpers.c:1365
           a.disguiseObject = eo
+          a.anchorX, a.anchorY = ex, ey
         end
       end
       local bt = eo.berryTree
@@ -1093,6 +1096,7 @@ function FxRse.collectActors(actors, camX, camY)
           local y = ey + 16 - fr.h
           local a = pushActor(berryActors, eo, actors, ey, eo.elevation, x, y, drawObjectActor)
           a.fxImage, a.fxQuad, a.fxObject, a.fxFade = img, bt.quad, eo, O.fadeAlpha
+          a.anchorX, a.anchorY = ex, ey
         end
       end
       if eo.jumpArc and eo.jumpArc.shadow and not eo.invisible then

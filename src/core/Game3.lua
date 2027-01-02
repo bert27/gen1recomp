@@ -10,6 +10,8 @@ end
 local FixedStep = require("src.core.FixedStep")
 local Input = require("src.core.Input")
 local GameViewport = require("src.render.GameViewport")
+local TapWalk = require("src.world.TapWalk")
+local TapView = require("src.render.TapView")
 local SaveData = require("src.core.SaveData")
 local Schema = require("src.core.game3.save_schema_firered")
 local MapIds = require("src.core.game3.map_ids")
@@ -27,7 +29,6 @@ local QuestLog = require("src.ui.game3.quest_log")
 local QuestRecorder = require("src.core.game3.quest_log_recorder")
 local FieldModules = require("src.core.game3.field_modules")
 local ModRuntime = require("src.mods.Runtime")
-local GameViewport = require("src.render.GameViewport")
 
 local s9Warned = {}
 local function s9log(key, err)
@@ -412,6 +413,7 @@ function Game3:applyOptions(opts)
   try("src.render.Pipelines", "applyOptions", opts)
   try("src.render.Zoom", "applyOptions", opts)
   local shaderfxCleared = try("src.render.ShaderFX", "applyOptions", opts)
+  try("src.core.ds.Colors", "apply", opts, 3)
   try("src.core.VideoMode", "applyOptions", opts)
   try("src.core.Orientation", "applyOptions", opts)
   local FaithfulRes = lazyReq("src.core.FaithfulRes")
@@ -605,6 +607,7 @@ function Game3:fixedUpdate(dt)
     ModRuntime.call("input.step", noop, self, dt or FixedStep.STEP)
   end
   if self.input and self.input.step then self.input:step() end
+  if self.tapWalk then TapWalk.update(self) end
   if self.phase == "arena" then
     if self.session then Audio.applyOptions(self.session) end
     if self.arena then self.arena:update(dt) end
@@ -619,9 +622,7 @@ function Game3:fixedUpdate(dt)
   end
   if self.phase == "quest_log" then
     local p=self.questPlayback
-    local scene=p:current()
     Audio.applyOptions(self.session)
-    if scene and scene.song then Audio.playSong(scene.song) end
     Audio.pumpBgm()
     p:update({a=self.input:wasPressed("a"),b=self.input:wasPressed("b")})
     if p.done then
@@ -629,6 +630,8 @@ function Game3:fixedUpdate(dt)
       self.input:reset()
       self:cancelPointers()
       self:_enterField(self.session,"continue")
+      -- pokefirered/src/quest_log.c:1195
+      lazyReq("src.ui.game3.fade").clear()
     end
     return
   end
@@ -779,13 +782,24 @@ function Game3:zoomStep(delta)
   end
 end
 
+local function updateTilt(dt)
+  lazyReq("src.render.Tilt").update(dt)
+end
+
+local function updatePipelines(dt)
+  lazyReq("src.render.Pipelines").update(dt)
+end
+
+local function updatePresence(dt)
+  lazyReq("src.core.DiscordPresence").update(dt)
+end
+
 function Game3:update(dt)
   lazyReq("src.core.DeferredWrite").tick()
   local speed = self:logicSpeed()
   self._frameSpeed = speed
   FixedStep.maxAccum = FixedStep.catchupLimit(speed, dt)
   FixedStep:update(dt, speed)
-  lazyReq("src.render.Pipelines").update(dt)
   self._audioAccum = (self._audioAccum or 0) + dt
   local STEP = 1 / 60
   local guard = 0
@@ -796,11 +810,11 @@ function Game3:update(dt)
     if not okA then s9log("audio", errA) end
   end
   if self._audioAccum > 0.25 then self._audioAccum = 0 end
-  local okT, errT = pcall(function() lazyReq("src.render.Tilt").update(dt) end)
+  local okT, errT = pcall(updateTilt, dt)
   if not okT then s9log("tilt", errT) end
-  local okP, errP = pcall(function() lazyReq("src.render.Pipelines").update(dt) end)
+  local okP, errP = pcall(updatePipelines, dt)
   if not okP then s9log("pipelines", errP) end
-  pcall(function() lazyReq("src.core.DiscordPresence").update(dt) end)
+  pcall(updatePresence, dt)
   local okW, errW = pcall(Warm.step)
   if not okW then s9log("warm", errW) end
   Game3.stepGC()
@@ -839,10 +853,10 @@ function Game3:_drawHud(w, h)
     gameWidth = Display.W * scale, gameHeight = Display.H * (scaleY or scale),
     scale = scale,
   }
-  love.graphics.push("all")
-  local okR, errR = pcall(function() ModRuntime.call("render.hud", noop, self, viewport) end)
+  local okR, errR = pcall(require("src.render.GraphicsFence").call, function()
+    ModRuntime.call("render.hud", noop, self, viewport)
+  end)
   if not okR then s9log("render.hud", errR) end
-  love.graphics.pop()
 end
 
 function Game3:_drawFrame(w, h)
@@ -893,6 +907,17 @@ function Game3:draw()
   local w, h = GameViewport.dimensions()
   GameViewport.setTarget()
   self:_drawFrame(w, h)
+  local renderer = package.loaded["src.render.Renderer"]
+  local field = package.loaded["src.core.game3.field_view"]
+  self.tapView = self.phase == "field" and field and not Display.planesBroken
+    and renderer and renderer.tapView or nil
+  if self.tapView and field.tapMap then
+    self.tapView.camX, self.tapView.camY = field.tapX, field.tapY
+    self.tapView.map = field.tapMap
+    TapView.draw(self)
+  else
+    self.tapView = nil
+  end
   self:_drawHud(w, h)
   GameViewport.finish(self)
   -- Touch controls belong to the full OS window, outside the game viewport.
@@ -1109,16 +1134,7 @@ function Game3:mousepressed(x, y, button, istouch)
   if os.getenv("POKEPORT_TOUCH") == "1" then
     return self:touchpressed("mouse", x, y)
   end
-  if not ModRuntime.wantsHook("input.pointer") then return end
-  self.modPointers = self.modPointers or {}
-  local p = self.modPointers.mouse
-  if p then
-    p.held, p.x, p.y = (p.held or 1) + 1, x, y
-  else
-    self.modPointers.mouse = { source = "mouse", x = x, y = y,
-                               held = 1, button = button }
-  end
-  self:pointerEvent("pressed", "mouse", "mouse", x, y, 0, 0, nil, button)
+  TapWalk.press(self, 3, "mouse", "mouse", x, y, 0, 0, nil, button)
 end
 
 function Game3:mousemoved(x, y, dx, dy, istouch)
@@ -1172,11 +1188,8 @@ end
 
 function Game3:touchpressed(id, x, y, dx, dy, pressure)
   if self.touchControls and self.touchControls:touchpressed(id, x, y) then return end
-  if not ModRuntime.wantsHook("input.pointer") then return end
   local source = id == "mouse" and "mouse" or "touch"
-  self.modPointers = self.modPointers or {}
-  self.modPointers[id] = { source = source, x = x, y = y, pressure = pressure }
-  self:pointerEvent("pressed", source, id, x, y, dx, dy, pressure)
+  TapWalk.press(self, 3, source, id, x, y, dx, dy, pressure)
 end
 
 function Game3:touchmoved(id, x, y, dx, dy, pressure)
@@ -1201,7 +1214,8 @@ function Game3:touchreleased(id, x, y, dx, dy, pressure)
   end
 end
 
-function Game3:cancelPointers()
+function Game3:cancelPointers(keepWalk)
+  if not keepWalk then self.tapWalk = nil end
   local pointers = self.modPointers
   if not pointers then return end
   self.modPointers = nil
@@ -1284,9 +1298,9 @@ function Game3:joystickhat(joystick, hat, direction)
   if self.input and self.input.joystickhat then self.input:joystickhat(joystick, hat, direction) end
 end
 
-function Game3:_releaseModInput()
+function Game3:_releaseModInput(keepWalk)
   if self.mods and self.mods.releaseModInput then self.mods:releaseModInput() end
-  self:cancelPointers()
+  self:cancelPointers(keepWalk)
 end
 
 function Game3:joystickadded()
@@ -1301,7 +1315,7 @@ end
 function Game3:focus(f)
   if self.input then self.input:reset() end
   if self.touchControls then self.touchControls:reset() end
-  self:_releaseModInput()
+  self:_releaseModInput(TapWalk.keepOnFocus(f))
   if f then
     if self.input then self.input:reconcile() end
     Audio.onFocusGained()
@@ -1576,12 +1590,14 @@ function Game3:returnToTitle(opts)
 end
 
 function Game3:reset()
+  self.tapView = nil
   self:cancelPointers()
   lazyReq("src.core.DeferredWrite").flush("options")
   self.questPlayback = nil
   Help.reset()
   Audio.endSession()
   lazyReq("src.ui.game3.stack").clear()
+  lazyReq("src.core.ds.Colors").reset()
   clearFieldScreens()
   local WarpMod = package.loaded["src.core.game3.warp"]
   if WarpMod and WarpMod.clear then pcall(WarpMod.clear) end

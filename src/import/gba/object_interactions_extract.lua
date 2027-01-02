@@ -164,6 +164,7 @@ function E.readRse(rom,version)
   pack.tileBits=bits
   pack.behaviors={}
   pack.encounterTypes={}
+  pack.layers={}
   local attrs={}
   local function attributes(name)
     if attrs[name] then return attrs[name] end
@@ -182,11 +183,13 @@ function E.readRse(rom,version)
   for name,pair in pairs(pairsTbl) do
     local out={};pack.behaviors[name]=out
     local enc={};pack.encounterTypes[name]=enc
+    local lay={};pack.layers[name]=lay
     for _,part in ipairs({{pair.primary,0},{pair.secondary,F.numPrimaryMetatiles}}) do
       for mid,w in pairs(attributes(part[1])) do
         local beh=Mb.canon(F.behaviorOf(w))
         out[mid+part[2]]=beh
         enc[mid+part[2]]=encounterType(beh)
+        lay[mid+part[2]]=F.layerOf(w)
       end
     end
   end
@@ -202,6 +205,8 @@ function E.read(rom,version)
   Catalog.registerOrder(rom,version,order,entries)
   pack.behaviors={}
   pack.encounterTypes={}
+  pack.layers={}
+  local layerOf=require('src.import.gba.family').active().layerOf
   local attrs={}
   local function attributes(name)
     if attrs[name] then return attrs[name] end
@@ -214,13 +219,16 @@ function E.read(rom,version)
   for name,pair in pairs(version.tileset_pairs or V.TILESET_PAIRS) do
     local out={};pack.behaviors[name]=out
     local enc={};pack.encounterTypes[name]=enc
+    local lay={};pack.layers[name]=lay
     for mid,w in pairs(attributes(pair.primary)) do
       out[mid]=w%512
+      lay[mid]=layerOf(w)
       local e=math.floor(w/0x1000000)%8
       if e~=0 then enc[mid]=e end
     end
     for mid,w in pairs(attributes(pair.secondary)) do
       out[mid+640]=w%512
+      lay[mid+640]=layerOf(w)
       local e=math.floor(w/0x1000000)%8
       if e~=0 then enc[mid+640]=e end
     end

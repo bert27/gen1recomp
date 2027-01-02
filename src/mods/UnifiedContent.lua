@@ -1,5 +1,6 @@
 local Merge = require("src.mods.Merge")
 local Gen2ItemEffects = require("src.core.gen2.ItemEffects")
+local DSContent = require("src.mods.DSContent")
 local Schemas = require("src.mods.Schemas")
 local Ids = require("src.mods.UnifiedIds")
 local GameVersion = require("src.core.GameVersion")
@@ -117,7 +118,7 @@ function UnifiedContent.supports(name, generation, version)
   name = canonicalName(name)
   local spec = Schemas.REGISTRIES[name]
   if not spec then return false, UNSUPPORTED .. "unknown registry" end
-  if generation ~= 1 and generation ~= 2 and generation ~= 3 then
+  if generation ~= 1 and generation ~= 2 and generation ~= 3 and generation ~= 4 and generation ~= 5 then
     return false, UNSUPPORTED .. "unknown generation"
   end
   if version ~= nil and (not GameVersion.VERSIONS[version]
@@ -128,7 +129,7 @@ function UnifiedContent.supports(name, generation, version)
     return false, UNSUPPORTED .. name .. " has no native target"
   end
   if not CORE[name] and Schemas.hasShape(spec, generation) then
-    if not PASSTHROUGH[name] then
+    if not PASSTHROUGH[name] and not (generation >= 4 and (DSContent.NAMES[name] or DSContent.OWN[name])) then
       return false, UNSUPPORTED .. name .. " has no canonical record adapter"
     end
   end
@@ -158,6 +159,21 @@ local EXTRA_ENCOUNTERS = fields("fishGroups timeFishGroups treeSets treeMonsAsle
 local MAP_KINDS = { "grass", "water", "swarmGrass", "swarmWater", "trees", "rocks" }
 local MON_BATTLE_FIELDS = fields("battleScaleFront battleScaleBack battleTheme")
 
+-- Fields that only one generation's records have. They are written as they are,
+-- and a read has them here as well as under `native`.
+local OWN_FIELDS = {
+  [2] = { pokemon = fields("eggGroups cry"),
+    items = fields("heldEffect heldParameter fieldMenu battleMenu canSelect teaches tmLabel tmNumber") },
+  [3] = { pokemon = fields("abilities friendship eggGroups"), moves = fields("target flags"),
+    items = fields("fieldUse holdEffect holdEffectParam importance registrability battleUsage secondaryId") },
+}
+local function ownFields(name, generation) return (OWN_FIELDS[generation] or {})[name] or {} end
+local function withOwn(name, allowed, generation)
+  local out = copy(allowed)
+  for key in pairs(ownFields(name, generation)) do out[key] = true end
+  return out
+end
+
 local function coreFields(name, allowed, generation)
   if generation ~= 1 then
     if name ~= "pokemon" then return allowed end
@@ -177,7 +193,8 @@ local CORE_FIELDS = { pokemon = MON_FIELDS, moves = MOVE_FIELDS, items = ITEM_FI
   trainers = TRAINER_FIELDS, encounters = ENCOUNTER_FIELDS }
 
 fieldsFor = function(name, generation)
-  if CORE_FIELDS[name] then return coreFields(name, CORE_FIELDS[name], generation) end
+  if generation >= 4 and DSContent.NAMES[name] then return DSContent.fields(name, generation) end
+  if CORE_FIELDS[name] then return withOwn(name, coreFields(name, CORE_FIELDS[name], generation), generation) end
   return Schemas.shapeFor(name, Schemas.REGISTRIES[name], generation).fields or {}
 end
 
@@ -321,7 +338,7 @@ end
 
 local function monWrite(value, old, generation, patch)
   local allowed = coreFields("pokemon", MON_FIELDS, generation)
-  keys(value, allowed)
+  keys(value, withOwn("pokemon", allowed, generation))
   nativeExtension(value, old, allowed)
   local out = copy(value)
   out.native = nil
@@ -783,7 +800,14 @@ local function validate(name, id, value, mode, generation)
   expect(ok, reason or "schema mismatch")
 end
 
+local readShared
 local function readCore(name, value, generation)
+  local out = readShared(name, value, generation)
+  for key in pairs(out and ownFields(name, generation) or {}) do out[key] = copy(value[key]) end
+  return out
+end
+
+readShared = function(name, value, generation)
   if value == nil then return nil end
   if name == "pokemon" then return monRead(value, generation) end
   if name == "trainers" then return trainerRead(value, generation) end
@@ -812,7 +836,7 @@ local function writeCore(name, value, old, generation, patch)
   if name == "pokemon" then return monWrite(value, old, generation, patch) end
   if name == "trainers" then return trainerWrite(value, old, generation, patch) end
   local allowed = coreFields(name, name == "moves" and MOVE_FIELDS or ITEM_FIELDS, generation)
-  keys(value, allowed)
+  keys(value, withOwn(name, allowed, generation))
   nativeExtension(value, old, allowed)
   local out = copy(value)
   out.native = nil
@@ -1166,6 +1190,7 @@ local function accessor(loader, name, native, generation, version, mod)
     if not available then return nil, reason end
     expect(identifier(id), "registry id is required")
     id = nativeId(id)
+    if generation >= 4 and DSContent.NAMES[name] then return copy(native:get(id)) end
     if name == "encounters" then
       return Ids.record(encounterRead(id, native, generation), generation, false)
     end
@@ -1213,6 +1238,9 @@ local function accessor(loader, name, native, generation, version, mod)
     if not available then return nil, reason end
     expect(identifier(id), "registry id is required")
     finite(value)
+    if generation >= 4 and DSContent.NAMES[name] then
+      return DSContent.mutate(loader, name, mode, id, value, mod.manifest and mod.manifest.id or mod.id)
+    end
     if generation == 3 and name == "trainers" then
       local number = tonumber(id)
       if not integer(number, 0, 65535) or tostring(number) ~= id then
@@ -1221,6 +1249,7 @@ local function accessor(loader, name, native, generation, version, mod)
     end
     local registry = loader.content and loader.content[name]
     if registry and registry.frozen then error(name .. ": content is frozen after load", 0) end
+    if generation >= 4 and mode ~= "remove" then DSContent.check(loader, name, id, value) end
     id = nativeId(id)
     value = Ids.record(value, generation, true, containsSpecies, name == "pokemon")
     local old = native:get(id)

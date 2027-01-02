@@ -21,6 +21,7 @@
 -- Spec: docs/modding.md (rendering pipelines)
 
 local Data = require("src.core.Data")
+local Fence = require("src.render.GraphicsFence")
 local Logger = require("src.core.Logger")
 local Runtime = require("src.mods.Runtime")
 local Zoom = require("src.render.Zoom")
@@ -42,19 +43,23 @@ Pipelines.DEFAULT_LEVELS = { "OFF", "ON" }
 -- default -- Game.data is that very table -- and install() lets a headless
 -- caller (the SDK harness, a tool) point this at a dataset of its own.
 local source = Data
-local worldPass = true
+local worldFlag
 
-function Pipelines.install(data)
+function Pipelines.install(data, generation)
   source = data or Data
-  local Schemas = require("src.mods.Schemas")
-  worldPass = not Schemas.isGen3Data(source)
+  if generation == 4 or generation == 5 then
+    worldFlag = "gen" .. generation
+  else
+    local Schemas = require("src.mods.Schemas")
+    worldFlag = Schemas.isGen3Data(source) and "gen3" or nil
+  end
   Pipelines.reset()
 end
 
--- Gen 3 has no pipeline world pass unless a record says it knows Gen 3's ctx
--- (`gen3 = true`): a Gen 1 pipeline's drawWorld stays inert there.
+-- Gen 3 and the DS games run a drawWorld only when its record says it knows
+-- their ctx (`gen3`, `gen4` or `gen5` = true). It stays inert there otherwise.
 local function drawsWorld(def)
-  return def.drawWorld ~= nil and (worldPass or def.gen3 == true)
+  return def.drawWorld ~= nil and (worldFlag == nil or def[worldFlag] == true)
 end
 
 local function inert(def)
@@ -171,17 +176,11 @@ local function isCanvas(v)
   return false
 end
 
--- Dispatch a mod render callback with its GPU state fenced off: push("all")
--- before and pop() after, so a callback that returns cleanly but leaves a
--- shader bound, the canvas redirected, or blend/colour changed cannot corrupt
--- the engine composite that follows.  guard() catches a callback that throws;
--- this catches one that dirties state.  A pipeline already retired skips the
--- push/pop entirely, so the stack stays balanced.
 local function guardRender(id, fn, ...)
   if broken[id] then return nil end
-  love.graphics.push("all")
+  local depth, canvas = Fence.enter()
   local out = guard(id, fn, ...)
-  love.graphics.pop()
+  Fence.leave(depth, canvas)
   return out
 end
 
@@ -288,10 +287,12 @@ end
 function Pipelines.cycle(id, dir)
   local max = Pipelines.maxLevel(id)
   if max < 1 then return 0 end
-  local span = max + 1
-  local target = (Pipelines.level(id) + (dir or 1)) % span
+  local def = Pipelines.get(id)
+  local low = def and floorLevel(def) or 0
+  local span = max - low + 1
+  local target = (Pipelines.level(id) - low + (dir or 1)) % span
   if target < 0 then target = target + span end
-  return Pipelines.setLevel(id, target)
+  return Pipelines.setLevel(id, target + low)
 end
 
 -- Turning a world pipeline on must switch tilt off in the save too, not
@@ -425,9 +426,10 @@ function Pipelines.fieldOwner()
   return nil
 end
 
--- Who draws the field's actors under a Gen 3 world pipeline: "engine" (the
--- upright pass still runs, into Renderer.uprightCanvas) or "mod" (it does not;
--- the pipeline draws them itself, e.g. with FieldView.draw's actorsOnly).
+-- Who draws the field's actors under a Gen 3 or DS world pipeline: "engine"
+-- (the upright pass still runs, into ctx.renderer.uprightCanvas) or "mod" (it
+-- does not; the pipeline draws them itself, e.g. with FieldView.draw's
+-- actorsOnly on Gen 3 or ctx.drawActors on a DS game).
 -- A record's `actors` may be either string or (level) -> string.
 function Pipelines.actorMode(id)
   local def = Pipelines.get(id)
@@ -520,7 +522,7 @@ function Pipelines.rows(game)
   local rows = {}
   for _, entry in ipairs(Pipelines.list()) do
     local id = entry.id
-    rows[#rows + 1] = {
+    if not inert(entry.def) then rows[#rows + 1] = {
       id = "pipeline:" .. id,
       label = entry.def.label or id:upper(),
       value = function() return Pipelines.levelLabel(id) end,
@@ -535,7 +537,7 @@ function Pipelines.rows(game)
         end
         return true
       end,
-    }
+    } end
   end
   return rows
 end

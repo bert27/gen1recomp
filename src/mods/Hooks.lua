@@ -1,4 +1,5 @@
 local Logger = require("src.core.Logger")
+local Fence = require("src.render.GraphicsFence")
 
 local Hooks = {}
 Hooks.__index = Hooks
