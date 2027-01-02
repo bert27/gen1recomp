@@ -1209,7 +1209,7 @@ function Renderer:endFrame(zones, worldZones, frameOpts)
       end
     end
   end
-  if self.surroundDraw then
+  if self.surroundDraw and self.surroundDraw.surroundDraw then
     local geom = { x = vux, y = vuy, w = vuw, h = vuh,
       ox = uox, oy = uoy, pw = uvpw, ph = uvph }
     local okD, errD = pcall(self.surroundDraw.surroundDraw,
